@@ -131,6 +131,17 @@ struct LocalPlacement {
 
 LocalPlacement localPlacement(const game::Note& note, const game::JudgeLine& line,
     const LineFrame& frame, const NotePassParams& params) {
+  if (line.rpeDialect == game::RpeDialect::Next && !note.isHold) {
+    const auto modern = game::resolveRpeNotePlacement(note, line, frame.floorPosition, frame.bpm,
+        params.scrollSpeed, params.stageWidth, params.stageHeight, frame.inclineRadians, false);
+    LocalPlacement placement;
+    placement.controlHeight = modern.controlHeight;
+    placement.visualFp = modern.distancePx;
+    placement.transYFp = note.yOffset * params.stageHeight;
+    placement.offsetX = modern.alongLinePx;
+    placement.shear = modern.shear;
+    return placement;
+  }
   const float stageAspect = params.stageWidth / params.stageHeight;
   const double bpm = frame.bpm > 0.0 ? frame.bpm : 120.0;
   const double speed = note.speed * static_cast<double>(params.scrollSpeed);
@@ -454,6 +465,11 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
     const float cullSinAbs = static_cast<float>(std::abs(std::sin(cullRadians)));
     const bool hasNoteControls = !line.noteAlphaControls.empty() || !line.noteScaleControls.empty()
         || !line.noteXControls.empty() || !line.noteYControls.empty() || !line.noteSkewControls.empty();
+    const bool nextDialect = line.rpeDialect == game::RpeDialect::Next;
+    const bool rpeDialect = line.rpeDialect != game::RpeDialect::Auto;
+    // Parented modern notes scale their local space by max(W/1350, H/900), so the root-space
+    // floor bound would mis-cull them; only the cheap block/fast cull is disabled for them.
+    const bool parentedModern = nextDialect && line.father >= 0;
     // Notes of one type are kept time-sorted by the runtime preparation, so this pass visits
     // only its own type and starts after the entries whose fade window has already closed.
     const std::vector<game::Note*>* typedNotes = nullptr;
@@ -471,7 +487,7 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
     const std::size_t firstNote = firstNoteAtOrAfter(noteAt, typedCount,
         params.chartTimeSec - static_cast<double>(params.missFadeWindow));
     const auto* visibility = params.visibilityIndex != nullptr && typedNotes != nullptr &&
-            !reveal && line.noteYControls.empty()
+            !reveal && line.noteYControls.empty() && !parentedModern
         ? params.visibilityIndex->blocks(chart, static_cast<std::size_t>(lineIndex), noteType,
               typedNotes->data(), typedCount) : nullptr;
     const float minimum = frame.visibleMin - frame.visiblePad;
@@ -498,37 +514,45 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       const bool lineHiddenNote =
           reveal && frame.hideNotes;
       bool revealHidden = lineHiddenNote;
-      if (!lineHiddenNote &&
+      if (!lineHiddenNote && line.rpeDialect == game::RpeDialect::Auto &&
           isBeforeAppearTime(note.rpeGlobalBeat, params.chartGlobalBeat, frame.alphaRaw)) {
         if (!reveal) continue;
         revealHidden = true;
       }
 
       const bool above = note.isAbove;
+      game::RpeNotePlacement modern;
+      if (nextDialect) {
+        modern = game::resolveRpeNotePlacement(note, line, frame.floorPosition, frame.bpm,
+            params.scrollSpeed, params.stageWidth, params.stageHeight, frame.inclineRadians, false);
+      }
       const double speed = note.speed * static_cast<double>(params.scrollSpeed);
       const double baseFpD = (note.floorPosition - frame.floorPosition) * beatScale * speed;
-      const auto baseFpPx = static_cast<float>(baseFpD);
+      const auto baseFpPx = nextDialect ? modern.baseDistancePx : static_cast<float>(baseFpD);
       const float transYPx = note.yOffset * params.stageHeight *
           (params.officialFormat ? 1.0F : static_cast<float>(speed));
       // Without a y control curve and a per-note y offset the position used by the final cull
       // is exactly the cheap floor offset, so notes clearly outside the visible range can be
       // rejected before evaluating the control curves. Revealed hidden notes are the only
-      // case that draws something outside the range.
-      if (!reveal && line.noteYControls.empty() && note.yOffset == 0.0F) {
+      // case that draws something outside the range. Parented modern notes use a different
+      // local scale, so the root-space cheap bound does not apply to them.
+      if (!reveal && !parentedModern && line.noteYControls.empty() && note.yOffset == 0.0F) {
         if (baseFpPx < frame.visibleMin - frame.visiblePad
             || baseFpPx > frame.visibleMax + frame.visiblePad) {
           continue;
         }
       }
-      const float controlHeight = hasNoteControls
-          ? game::rpeControlHeightFromBasePx(baseFpPx, note.yOffset, speed, stageAspect, params.stageHeight)
-          : 0.0F;
+      const float controlHeight = nextDialect ? modern.controlHeight
+          : (hasNoteControls
+              ? game::rpeControlHeightFromBasePx(baseFpPx, note.yOffset, speed, stageAspect, params.stageHeight)
+              : 0.0F);
       const float yControl = params.officialFormat || note.isHold
           ? 1.0F : evalControl(line, kControlY, controlHeight);
       const float baseFpWithControl = applyYControlScale(baseFpPx, yControl);
-      const float visualFp = params.officialFormat
-          ? baseFpWithControl + transYPx
-          : applyYControlScale(baseFpPx + transYPx, yControl);
+      const float visualFp = nextDialect ? modern.distancePx
+          : (params.officialFormat
+              ? baseFpWithControl + transYPx
+              : applyYControlScale(baseFpPx + transYPx, yControl));
 
       if (!lineHiddenNote && params.officialFormat && note.sect > params.chartTimeSec &&
           visualFp < -0.001F) {
@@ -540,7 +564,8 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       if (lineHiddenNote) {
         noteAlpha = params.revealHiddenFloorAlpha * params.frameGlobalAlpha;
       } else {
-        noteAlpha = computeNoteRenderAlpha(note.alpha, frame.alphaRaw, params.officialFormat);
+        noteAlpha = line.rpeDialect != game::RpeDialect::Auto && frame.alphaRaw < 0.0F ? 0.0F
+            : computeNoteRenderAlpha(note.alpha, frame.alphaRaw, params.officialFormat);
         if (normalizeNoteAlpha01(note.alpha) <= 0.0F ||
             (frame.alphaRaw < 0.0F && noteAlpha <= 0.0F)) {
           if (reveal) revealHidden = true;
@@ -548,7 +573,7 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         noteAlpha *= params.frameGlobalAlpha;
 
         // A disappear value of exactly -2 hides notes that have crossed the line.
-        if (frame.alphaRaw < 0.0F && noteAlpha > 0.0F) {
+        if (line.rpeDialect == game::RpeDialect::Auto && frame.alphaRaw < 0.0F && noteAlpha > 0.0F) {
           const int mode = static_cast<int>(std::floor(-frame.alphaRaw));
           if (mode == 2) {
             if (above) {
@@ -564,7 +589,8 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         }
 
         const float beforeControl = noteAlpha;
-        noteAlpha *= hasNoteControls ? evalControl(line, kControlAlpha, controlHeight) : 1.0F;
+        noteAlpha *= nextDialect ? modern.alphaControl
+            : (hasNoteControls ? evalControl(line, kControlAlpha, controlHeight) : 1.0F);
         if (beforeControl > 0.0F && noteAlpha <= 0.0F && reveal) revealHidden = true;
 
         if (noteAlpha > 0.0F && note.visibleTime >= 0.0F &&
@@ -591,14 +617,18 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         continue;
       }
 
-      const float size = (!isFinite(note.size) || note.size == 0.0F) ? 1.0F : note.size;
-      const float xScale = (!isFinite(note.xScale) || note.xScale == 0.0F) ? 1.0F : note.xScale;
-      float scaleControl = hasNoteControls ? evalControl(line, kControlScale, controlHeight) : 1.0F;
-      if (!isFinite(scaleControl) || scaleControl == 0.0F) scaleControl = 1.0F;
+      const float size = (!isFinite(note.size) || (!rpeDialect && note.size == 0.0F)) ? 1.0F : note.size;
+      const float xScale = (!isFinite(note.xScale) || (!rpeDialect && note.xScale == 0.0F)) ? 1.0F : note.xScale;
+      float scaleControl = nextDialect ? modern.sizeControl
+          : (hasNoteControls ? evalControl(line, kControlScale, controlHeight) : 1.0F);
+      if (!isFinite(scaleControl) || (!rpeDialect && scaleControl == 0.0F)) scaleControl = 1.0F;
+      // A zero horizontal scale hides the note in the RPE dialects; official/PEC/plain keep
+      // the historical zero-as-default fallback.
+      if (rpeDialect && (xScale == 0.0F || scaleControl == 0.0F)) continue;
       const float skewControl = hasNoteControls ? evalControl(line, kControlSkew, controlHeight) : 0.0F;
       const float inclineSinr = combineInclineSinr(frame.inclineSinr, skewControl);
       float inclineValue = 1.0F;
-      if (params.officialFormat && isFinite(inclineSinr)) {
+      if (!nextDialect && params.officialFormat && isFinite(inclineSinr)) {
         inclineValue =
             game::calcInclineValue(inclineSinr, baseFpWithControl, transYPx, stageAspect, params.stageHeight);
       }
@@ -611,10 +641,16 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       const float noteWidth = baseWidth * xScale;
       const float noteHeight = (baseWidth / textureWidth) * textureHeight;
 
-      float offsetX = static_cast<float>(note.positionX * game::PGR_WIDTH * params.stageWidth);
+      float offsetX = nextDialect ? modern.alongLinePx
+          : static_cast<float>(note.positionX * game::PGR_WIDTH * params.stageWidth);
+      if (!nextDialect && !params.officialFormat && !note.isHold && isFinite(frame.inclineSinr)) {
+        const double angle = std::asin(std::clamp(frame.inclineSinr, -1.0F, 1.0F));
+        const float shift = std::tan(note.positionX * (75.375F / 675.0F) * static_cast<float>(angle));
+        offsetX -= shift * visualFp * (above ? 1.0F : -1.0F);
+      }
       const float xControl = hasNoteControls ? evalControl(line, kControlX, controlHeight) : 1.0F;
-      if (params.officialFormat) offsetX *= inclineValue;
-      if (isFinite(xControl) && xControl != 0.0F) offsetX *= xControl;
+      if (!nextDialect && params.officialFormat) offsetX *= inclineValue;
+      if (!nextDialect && isFinite(xControl) && (xControl != 0.0F || !params.officialFormat)) offsetX *= xControl;
       const float noteAtX = frame.x + offsetX * frame.cosLine;
       const float noteAtY = frame.y + offsetX * frame.sinLine;
       const float dirX = above ? frame.sinLine : -frame.sinLine;
@@ -625,8 +661,9 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       const float headX = noteAtX + visualFp * dirX;
       const float headY = noteAtY + visualFp * dirY;
       const float drawRotation = frame.rotateDeg + (above ? 0.0F : 180.0F);
-      const float shear = params.officialFormat
-          ? 0.0F : std::tan(note.positionX * 75.375F * skewControl * kPi / 180.0F);
+      const float shear = nextDialect ? modern.shear
+          : (params.officialFormat
+              ? 0.0F : std::tan(note.positionX * 75.375F * skewControl * kPi / 180.0F));
       if (!isNoteRectInArea(headX, headY,
               std::abs(noteWidth) + std::abs(noteHeight * shear), std::abs(noteHeight),
               cullCosAbs, cullSinAbs, params.cullBounds)) {
@@ -673,6 +710,8 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
     const float cullSinAbs = static_cast<float>(std::abs(std::sin(cullRadians)));
     const bool hasNoteControls = !line.noteAlphaControls.empty() || !line.noteScaleControls.empty()
         || !line.noteXControls.empty() || !line.noteYControls.empty() || !line.noteSkewControls.empty();
+    const bool nextDialect = line.rpeDialect == game::RpeDialect::Next;
+    const bool parentedModern = nextDialect && line.father >= 0;
     // Holds are kept in the hold-type list, sorted by start time. A hold can only still be
     // on screen when it started at most `maxHoldDurationSec` before the current time.
     const std::vector<game::Note*>* typedNotes = nullptr;
@@ -692,7 +731,7 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
     const double beatScale = static_cast<double>(game::PGR_HEIGHT) * (kBeatSeconds / bpm) *
         static_cast<double>(params.stageHeight);
     const auto* visibility = params.visibilityIndex != nullptr && typedNotes != nullptr &&
-            !reveal && line.noteYControls.empty()
+            !reveal && line.noteYControls.empty() && !parentedModern
         ? params.visibilityIndex->blocks(chart, static_cast<std::size_t>(lineIndex),
               game::NOTE_HOLD, typedNotes->data(), typedCount) : nullptr;
     const float minimum = frame.visibleMin - frame.visiblePad;
@@ -716,13 +755,21 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
 
       const bool lineHiddenNote = reveal && frame.hideNotes;
       bool revealHidden = lineHiddenNote;
-      if (!lineHiddenNote &&
+      if (!lineHiddenNote && line.rpeDialect == game::RpeDialect::Auto &&
           isBeforeAppearTime(note.rpeGlobalBeat, params.chartGlobalBeat, frame.alphaRaw)) {
         if (!reveal) continue;
         revealHidden = true;
       }
 
       const bool above = note.isAbove;
+      // A Next hold keeps the legacy start/clamp/body geometry; only its size control is
+      // ignored and its alpha control sampled on the modern raw distance (offset once started).
+      game::RpeNotePlacement modernHold;
+      if (nextDialect) {
+        const bool started = holdHasStarted(note.sect, params.chartTimeSec, params.officialFormat);
+        modernHold = game::resolveRpeNotePlacement(note, line, frame.floorPosition, frame.bpm,
+            params.scrollSpeed, params.stageWidth, params.stageHeight, frame.inclineRadians, started);
+      }
       // Holds marked with the official speed flag scroll at the base rate.
       const double speed = (note.useOfficialSpeed ? 1.0 : note.speed) *
           static_cast<double>(params.scrollSpeed);
@@ -734,7 +781,7 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       // Same fast cull as the head pass: with no y control curve and no y offset the head and
       // tail positions are plain floor offsets, so a hold entirely outside the visible range
       // can be rejected before evaluating the control curves or the collapse animation.
-      if (!reveal && line.noteYControls.empty() && note.yOffset == 0.0F
+      if (!reveal && !parentedModern && line.noteYControls.empty() && note.yOffset == 0.0F
           && note.sect > params.chartTimeSec) {
         float tailFastFp = baseFpPx;
         if (note.useOfficialSpeed) {
@@ -781,7 +828,8 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       if (lineHiddenNote) {
         noteAlpha = params.revealHiddenFloorAlpha * params.frameGlobalAlpha;
       } else {
-        noteAlpha = computeNoteRenderAlpha(note.alpha, frame.alphaRaw, params.officialFormat);
+        noteAlpha = line.rpeDialect != game::RpeDialect::Auto && frame.alphaRaw < 0.0F ? 0.0F
+            : computeNoteRenderAlpha(note.alpha, frame.alphaRaw, params.officialFormat);
         if (normalizeNoteAlpha01(note.alpha) <= 0.0F ||
             (frame.alphaRaw < 0.0F && noteAlpha <= 0.0F)) {
           if (reveal) revealHidden = true;
@@ -793,7 +841,7 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         noteAlpha *= params.frameGlobalAlpha;
         if (note.judgeResult == 3) noteAlpha *= 0.5F;
 
-        if (frame.alphaRaw < 0.0F && noteAlpha > 0.0F && note.sect > params.chartTimeSec) {
+        if (line.rpeDialect == game::RpeDialect::Auto && frame.alphaRaw < 0.0F && noteAlpha > 0.0F && note.sect > params.chartTimeSec) {
           const int mode = static_cast<int>(std::floor(-frame.alphaRaw));
           if (mode == 2) {
             const float topFp = std::max(visualFp, tailVisualFp);
@@ -811,7 +859,8 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         }
 
         const float beforeControl = noteAlpha;
-        noteAlpha *= hasNoteControls ? evalControl(line, kControlAlpha, controlHeight) : 1.0F;
+        noteAlpha *= nextDialect ? modernHold.alphaControl
+            : (hasNoteControls ? evalControl(line, kControlAlpha, controlHeight) : 1.0F);
         if (beforeControl > 0.0F && noteAlpha <= 0.0F && reveal) revealHidden = true;
 
         if (noteAlpha > 0.0F && note.visibleTime >= 0.0F &&
@@ -850,7 +899,7 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         drawTailFp = tailVisualFp;
       }
 
-      if (noteAlpha > 0.0F && frame.alphaRaw < 0.0F && headPassedLine) {
+      if (line.rpeDialect == game::RpeDialect::Auto && noteAlpha > 0.0F && frame.alphaRaw < 0.0F && headPassedLine) {
         const int mode = static_cast<int>(std::floor(-frame.alphaRaw));
         if (mode == 2) {
           const float topFp = std::max(drawHeadFp, drawTailFp);
@@ -880,7 +929,9 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
 
       const float size = (!isFinite(note.size) || note.size == 0.0F) ? 1.0F : note.size;
       const float xScale = (!isFinite(note.xScale) || note.xScale == 0.0F) ? 1.0F : note.xScale;
-      float scaleControl = hasNoteControls ? evalControl(line, kControlScale, controlHeight) : 1.0F;
+      // A Next hold ignores the size control curve; every other dialect keeps it.
+      float scaleControl = nextDialect ? 1.0F
+          : (hasNoteControls ? evalControl(line, kControlScale, controlHeight) : 1.0F);
       if (!isFinite(scaleControl) || scaleControl == 0.0F) scaleControl = 1.0F;
       const float skewControl = hasNoteControls ? evalControl(line, kControlSkew, controlHeight) : 0.0F;
       const float inclineSinr = combineInclineSinr(frame.inclineSinr, skewControl);

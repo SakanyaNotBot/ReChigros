@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -21,6 +22,16 @@
 #include <algorithm>
 
 namespace rechigros::render::asset {
+
+namespace {
+// File-backed textures key on the UTF-8 generic path, so a pack whose name carries characters
+// outside the ANSI code page still caches and prefetches under one stable key. Built-in asset
+// keys keep their own "asset:" namespace.
+std::string fileTextureKey(const std::filesystem::path& path) {
+  const auto text = path.generic_u8string();
+  return "file:" + std::string(text.begin(), text.end());
+}
+} // namespace
 
 // Per-asset cost of the startup texture load, so the largest block of the launch can be
 // attributed. Enabled with RECHIGROS_TEXTURE_LOG so a normal run pays nothing.
@@ -123,7 +134,7 @@ void TextureCache::beginPrefetchFiles(const std::vector<std::filesystem::path>& 
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
     for (const auto& path : requested) {
-      const std::string key = "file:" + path.generic_string();
+      const std::string key = fileTextureKey(path);
       if (!textures_.contains(key) && !decoded_.contains(key)) paths->push_back(path);
     }
   }
@@ -141,7 +152,7 @@ void TextureCache::beginPrefetchFiles(const std::vector<std::filesystem::path>& 
         if (index >= paths->size()) return;
         const auto& path = (*paths)[index];
         PendingTaskGuard guard{prefetchPending_};
-        const std::string key = "file:" + path.generic_string();
+        const std::string key = fileTextureKey(path);
         {
           std::lock_guard<std::mutex> guardLock(prefetchMutex_);
           if (decoded_.find(key) != decoded_.end()) continue;
@@ -234,7 +245,7 @@ gl::Texture* TextureCache::loadAssetDeferred(const std::string& relativePath) {
 }
 
 gl::Texture* TextureCache::loadFileDeferred(const std::filesystem::path& path) {
-  const std::string key = "file:" + path.generic_string();
+  const std::string key = fileTextureKey(path);
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
@@ -333,7 +344,7 @@ Image TextureCache::imageForFile(const std::filesystem::path& path) {
   Image image;
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
-    if (const auto ready = decoded_.find("file:" + path.generic_string()); ready != decoded_.end()) {
+    if (const auto ready = decoded_.find(fileTextureKey(path)); ready != decoded_.end()) {
       image = ready->second;
     }
   }
@@ -343,7 +354,7 @@ Image TextureCache::imageForFile(const std::filesystem::path& path) {
 }
 
 gl::Texture* TextureCache::loadFile(const std::filesystem::path& path, bool white) {
-  const std::string key = "file:" + path.generic_string() + (white ? "#w" : "");
+  const std::string key = fileTextureKey(path) + (white ? "#w" : "");
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
@@ -353,7 +364,7 @@ gl::Texture* TextureCache::loadFile(const std::filesystem::path& path, bool whit
   Image prefetched;
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
-    if (const auto ready = decoded_.find("file:" + path.generic_string()); ready != decoded_.end()) {
+    if (const auto ready = decoded_.find(fileTextureKey(path)); ready != decoded_.end()) {
       prefetched = std::move(ready->second);
       decoded_.erase(ready);
     }
@@ -434,31 +445,32 @@ bool TextureCache::isGifPath(const std::filesystem::path& path) {
 
 AnimatedTexture* TextureCache::loadGifFile(const std::filesystem::path& path) {
   if (path.empty()) return nullptr;
-  const auto key = path.string();
+  const auto key = fileTextureKey(path);
   if (const auto cached = animated_.find(key); cached != animated_.end()) {
     return cached->second.valid() ? &cached->second : nullptr;
   }
 
+  // A filesystem-aware stream opens the wide path directly; the narrow fopen path could not
+  // represent a pack name outside the ANSI code page.
   std::vector<std::uint8_t> bytes;
-  std::error_code error;
-  const auto size = std::filesystem::file_size(path, error);
-  if (error || size == 0) {
+  {
+    std::ifstream input(path, std::ios::binary);
+    if (input) {
+      input.seekg(0, std::ios::end);
+      const auto length = input.tellg();
+      input.seekg(0, std::ios::beg);
+      if (length > 0) {
+        bytes.resize(static_cast<std::size_t>(length));
+        input.read(reinterpret_cast<char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+        bytes.resize(static_cast<std::size_t>(input.gcount()));
+      }
+    }
+  }
+  if (bytes.empty()) {
     animated_.emplace(key, AnimatedTexture{});
     return nullptr;
   }
-  bytes.resize(static_cast<std::size_t>(size));
-  std::FILE* file = nullptr;
-#ifdef _MSC_VER
-  if (fopen_s(&file, path.string().c_str(), "rb") != 0) file = nullptr;
-#else
-  file = std::fopen(path.string().c_str(), "rb");
-#endif
-  if (file == nullptr) {
-    animated_.emplace(key, AnimatedTexture{});
-    return nullptr;
-  }
-  std::fread(bytes.data(), 1, bytes.size(), file);
-  std::fclose(file);
 
   platform::GifImage decoded;
   if (!platform::decodeGif(bytes, decoded) || decoded.frames.empty()) {

@@ -3,11 +3,20 @@
 #include "rechigros/app/Screens.hpp"
 #include "rechigros/app/UiLayout.hpp"
 #include "rechigros/app/UiStyle.hpp"
+#include "rechigros/chart/RpeChartParser.hpp"
+#include "rechigros/chart/RpePackage.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
+#include <imgui_internal.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <optional>
 #include <string>
 
 namespace rechigros::app {
@@ -413,7 +422,319 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Per-chart settings dialog
+// ---------------------------------------------------------------------------
+
+const char* dialectLabel(const std::string& dialect) {
+  if (dialect == "legacy") return "RPE 1.7";
+  if (dialect == "next") return "Next";
+  return "自动";
+}
+
+std::string nextDialect(const std::string& dialect) {
+  if (dialect.empty()) return "legacy";
+  if (dialect == "legacy") return "next";
+  return {};
+}
+
+// One chart identity: the probe result is only shown for the chart it was actually read from.
+struct ChartTarget {
+  std::filesystem::path path;
+  std::filesystem::path packRoot;
+  std::uint64_t size{};
+  std::int64_t mtime{};
+  std::string companionKey;
+  bool matches(const ChartTarget& other) const {
+    return path == other.path && packRoot == other.packRoot && size == other.size
+        && mtime == other.mtime && companionKey == other.companionKey;
+  }
+};
+
+// Draft state of the per-chart dialog plus a one-entry classification cache. The format probe
+// reads the whole chart once on a worker. `requested` is the chart the dialog currently shows;
+// `pending` is the chart an in-flight probe was started for; `inspected` is the chart the published
+// result belongs to. A result is published only when it matches the requested chart, so switching
+// charts mid-probe never shows one chart's format on another.
+struct LocalSettingsState {
+  bool open{};
+  bool justOpened{};
+  ImGuiID popupId{};
+  bool restoreDefaults{};
+  std::string chartId;
+
+  int offsetMs{};
+  bool offsetValid{true};
+  std::string dialect;
+  bool attachUiFix{true};
+  bool attachEdited{};
+  char offsetText[32]{};
+
+  ChartTarget requested;
+  ChartTarget pending;
+  ChartTarget inspected;
+  bool inspectedFailed{};
+  game::RpeFormatInfo formatInfo;
+  enum class Classify { Idle, Loading, Done, Failed };
+  Classify classify{Classify::Idle};
+  std::future<game::RpeFormatInfo> classifyFuture;
+};
+
+LocalSettingsState& localSettings() {
+  static LocalSettingsState state;
+  return state;
+}
+
+void syncOffsetText(LocalSettingsState& state) {
+  std::snprintf(state.offsetText, sizeof(state.offsetText), "%d", state.offsetMs);
+  state.offsetValid = true;
+}
+
+// Starts a probe for `target`. Only called when no future is in flight, so assigning the future
+// never blocks on a previous result.
+void beginProbe(LocalSettingsState& state, const ChartTarget& target) {
+  state.pending = target;
+  state.classify = LocalSettingsState::Classify::Loading;
+  state.classifyFuture = std::async(std::launch::async,
+      [target] { return chart::RpeChartParser::inspectFile(target.path, target.packRoot); });
+}
+
+// Ensures a probe is running (or a result cached) for the requested chart. An in-flight probe for
+// another chart is left to finish and be discarded by the poll, which then schedules this one.
+void ensureProbe(LocalSettingsState& state) {
+  if (state.classifyFuture.valid()) return;
+  // A published result for the requested chart is reused as-is; only a missing one is probed.
+  if (state.inspected.matches(state.requested)) {
+    return;
+  }
+  beginProbe(state, state.requested);
+}
+
+// Collects a finished background probe without blocking; called every frame so the future is
+// always consumed and never blocks on destruction. A result is published only for the requested
+// chart; a stale result (the dialog moved on) is discarded and the requested chart scheduled.
+void pollClassification(LocalSettingsState& state) {
+  if (!state.classifyFuture.valid()) return;
+  if (state.classifyFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+  game::RpeFormatInfo result;
+  bool failed = false;
+  try {
+    result = state.classifyFuture.get();
+  } catch (...) {
+    failed = true;
+  }
+  const ChartTarget probed = state.pending;
+  if (probed.matches(state.requested)) {
+    state.formatInfo = failed ? game::RpeFormatInfo{} : result;
+    state.inspected = probed;
+    state.inspectedFailed = failed;
+    state.classify = failed ? LocalSettingsState::Classify::Failed
+                            : LocalSettingsState::Classify::Done;
+  } else {
+    // Stale probe for a chart the dialog no longer shows; drop it and schedule the current one.
+    ensureProbe(state);
+  }
+}
+
+void openLocalSettings(LocalSettingsState& state, const ChartRecord& record) {
+  pollClassification(state);
+  state.chartId = record.id;
+  state.offsetMs = record.info.chartOffsetMs;
+  state.offsetValid = true;
+  state.dialect = record.info.rpeDialect;
+  // An unset flag keeps the chart's effective default (on); only a declared value overrides it.
+  state.attachUiFix = record.info.hasUseAttachUiFix ? record.info.useAttachUiFix : true;
+  state.attachEdited = false;
+  state.restoreDefaults = false;
+  if (state.inspectedFailed && !state.classifyFuture.valid()) state.inspected = {};
+  syncOffsetText(state);
+
+  std::error_code error;
+  const auto size = std::filesystem::file_size(record.chartFile, error);
+  const auto modified = std::filesystem::last_write_time(record.chartFile, error);
+  state.requested.path = record.chartFile;
+  state.requested.packRoot = record.rootDir;
+  state.requested.companionKey = chart::rpeCompanionKey(record.chartFile, record.rootDir);
+  state.requested.size = error ? 0 : static_cast<std::uint64_t>(size);
+  state.requested.mtime = error ? 0
+      : static_cast<std::int64_t>(modified.time_since_epoch().count());
+  // A published result for this exact chart shows immediately; otherwise the format controls stay
+  // hidden until a probe for it lands.
+  if (state.inspected.matches(state.requested)) {
+    state.classify = state.inspectedFailed ? LocalSettingsState::Classify::Failed
+                                           : LocalSettingsState::Classify::Done;
+  } else {
+    state.classify = LocalSettingsState::Classify::Loading;
+  }
+  ensureProbe(state);
+  state.open = true;
+  state.justOpened = true;
+}
+
+// Draws the per-chart settings popup. Returns while it stays open; the caller keeps its own open
+// flag in sync with the actions taken here.
+void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
+  LocalSettingsState& state = localSettings();
+  const ImGuiViewport* viewport = ImGui::GetMainViewport();
+  const ImVec2 center(viewport->WorkPos.x + viewport->WorkSize.x * 0.5F,
+      viewport->WorkPos.y + viewport->WorkSize.y * 0.5F);
+  const float scale = std::clamp(ui::canvas().scale * 0.62F, 0.7F, 1.6F);
+  // The panel never exceeds the viewport, so the rows below can size themselves to fit.
+  const float popupWidth = std::min(440.0F * scale, viewport->WorkSize.x * 0.92F);
+  ImGui::SetNextWindowSizeConstraints(ImVec2(0.0F, 0.0F),
+      ImVec2(viewport->WorkSize.x * 0.92F, viewport->WorkSize.y * 0.92F));
+
+  ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
+  ImGui::SetNextWindowSize(ImVec2(popupWidth, 0.0F), ImGuiCond_Appearing);
+  if (!ImGui::BeginPopupModal("##detail_local_settings", nullptr,
+          ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    return;
+  }
+  ImGui::SetWindowFontScale(scale);
+  ImGui::TextUnformatted("谱面设置");
+  ImGui::TextDisabled("%s", record.songName.c_str());
+  ImGui::Separator();
+
+  const float spacing = ImGui::GetStyle().ItemSpacing.x;
+  const float avail = ImGui::GetContentRegionAvail().x;
+
+  // Delay. Positive values push the chart later relative to the music. The input takes its own
+  // line and the steps sit in two rows of three, so every control keeps a touch-friendly width on
+  // a narrow screen instead of overflowing one long row.
+  ImGui::TextUnformatted("延迟 (ms)");
+  ImGui::TextDisabled("正值 = 谱面延后");
+  ImGui::SetNextItemWidth(std::min(avail, 220.0F));
+  if (ImGui::InputText("##local_offset", state.offsetText, sizeof(state.offsetText),
+          ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue)) {
+    int parsed = 0;
+    if (parseChartOffsetMs(state.offsetText, parsed)) {
+      state.offsetMs = parsed;
+      state.offsetValid = true;
+    } else {
+      state.offsetValid = false;
+    }
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit()) {
+    int parsed = 0;
+    if (parseChartOffsetMs(state.offsetText, parsed)) {
+      state.offsetMs = parsed;
+      syncOffsetText(state);
+    } else {
+      state.offsetValid = false;
+    }
+  }
+  if (!state.offsetValid) {
+    ImGui::TextColored(ImVec4(1.0F, 0.45F, 0.45F, 1.0F), "请输入整数毫秒（可带正负号）");
+  }
+  const float stepWidth = std::max(40.0F, (avail - spacing * 2.0F) / 3.0F);
+  const auto step = [&](int delta, const char* label) {
+    if (ImGui::Button(label, ImVec2(stepWidth, 0.0F))) {
+      const long long next = static_cast<long long>(state.offsetMs) + delta;
+      state.offsetMs = static_cast<int>(
+          std::clamp<long long>(next, -kChartOffsetLimitMs, kChartOffsetLimitMs));
+      syncOffsetText(state);
+    }
+  };
+  step(-50, "-50"); ImGui::SameLine();
+  step(-5, "-5"); ImGui::SameLine();
+  step(-1, "-1");
+  step(1, "+1"); ImGui::SameLine();
+  step(5, "+5"); ImGui::SameLine();
+  step(50, "+50");
+
+  const bool done = state.classify == LocalSettingsState::Classify::Done;
+  const bool showDialect = done && state.formatInfo.isRpe && state.formatInfo.ambiguous;
+  const bool showAttachUi = done && state.formatInfo.isRpe && state.formatInfo.hasAttachUi;
+
+  if (state.classify == LocalSettingsState::Classify::Loading) {
+    ImGui::TextDisabled("正在检测谱面格式…");
+  } else if (state.classify == LocalSettingsState::Classify::Failed) {
+    ImGui::TextDisabled("无法检测谱面格式");
+  }
+
+  if (showDialect) {
+    ImGui::Separator();
+    ImGui::TextUnformatted("RPE 特性");
+    ImGui::TextDisabled("来源不明的 RPE 谱面，选择按哪种特性解析");
+    if (ImGui::Button(dialectLabel(state.dialect), ImVec2(std::min(avail, 180.0F), 0.0F))) {
+      state.dialect = nextDialect(state.dialect);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("点击切换");
+  }
+
+  if (showAttachUi) {
+    ImGui::Separator();
+    if (ImGui::Checkbox("UI 绑定修正", &state.attachUiFix)) {
+      state.attachEdited = true;
+    }
+    ImGui::TextDisabled("修正绑定到暂停/连击/分数等 UI 的判定线");
+  }
+
+  ImGui::Separator();
+  bool close = false;
+  const float actionWidth = std::max(60.0F, (avail - spacing * 2.0F) / 3.0F);
+  // Defaults (delay 0, dialect auto, attach on) stay in the draft until saved.
+  if (ImGui::Button("恢复默认", ImVec2(actionWidth, 0.0F))) {
+    state.offsetMs = 0;
+    state.dialect.clear();
+    state.attachUiFix = true;
+    state.attachEdited = true;
+    state.restoreDefaults = true;
+    syncOffsetText(state);
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("取消", ImVec2(actionWidth, 0.0F))) {
+    close = true;
+  }
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!state.offsetValid);
+  if (ImGui::Button("保存", ImVec2(actionWidth, 0.0F))) {
+    // Only write the attach flag when the user actually changed the checkbox; a delay-only save
+    // leaves a stored (or unset) flag untouched.
+    std::optional<bool> attach;
+    if ((showAttachUi && state.attachEdited) || state.restoreDefaults) attach = state.attachUiFix;
+    if (context.library.updateLocalSettings(record.id, state.offsetMs, state.dialect, attach)) {
+      notify(context, "已保存谱面设置");
+      close = true;
+    } else {
+      notify(context, "保存失败");
+    }
+  }
+  ImGui::EndDisabled();
+
+  // Global settings stay reachable through their own clearly labelled entry.
+  ImGui::Separator();
+  if (ImGui::Button("打开全局设置", ImVec2(-1.0F, 0.0F))) {
+    close = true;
+    context.settingsTab = 0;
+    context.settingsReturn = Screen::Detail;
+    navigateTo(context, Screen::Settings);
+  }
+
+  if (close) {
+    state.open = false;
+    ImGui::CloseCurrentPopup();
+  }
+  ImGui::EndPopup();
+}
+
 } // namespace
+
+bool closeDetailSettings() {
+  auto& state = localSettings();
+  const bool open = state.open;
+  state.open = false;
+  state.justOpened = false;
+  if (auto* imgui = ImGui::GetCurrentContext()) {
+    for (int i = 0; i < imgui->OpenPopupStack.Size; ++i) {
+      if (imgui->OpenPopupStack[i].PopupId != state.popupId) continue;
+      ImGui::ClosePopupToLevel(i, false);
+      break;
+    }
+  }
+  return open;
+}
 
 void drawDetailScreen(AppContext& context) {
   const ui::Canvas canvas = detailCanvas();
@@ -422,6 +743,10 @@ void drawDetailScreen(AppContext& context) {
   ImDrawList* drawList = ImGui::GetWindowDrawList();
 
   const auto record = context.library.find(context.activeChartId);
+  LocalSettingsState& local = localSettings();
+  if (local.open && (!record || local.chartId != record->id)) {
+    closeDetailSettings();
+  }
   if (!record) {
     ui::drawBackdrop(drawList, viewport, context.nowSec);
     drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
@@ -447,6 +772,9 @@ void drawDetailScreen(AppContext& context) {
   static double dialogStartSec = -1.0;
   static double dialogCloseSec = -1.0;
   const bool dialogWasOpen = dialogOpen;
+
+  pollClassification(local);
+  const bool localWasOpen = local.open;
 
   // The page never owns a background: the GPU backdrop already draws the chart illustration
   // behind the grid (Application.cpp feeds it the active record). The reference adds the same
@@ -491,7 +819,7 @@ void drawDetailScreen(AppContext& context) {
   bool settingsPressed = false;
   bool startPressed = false;
   bool renderPressed = false;
-  if (!dialogWasOpen) {
+  if (!dialogWasOpen && !localWasOpen) {
     backPressed = ui::panelInteraction("##detail_back", canvas, backBox, backStyle).pressed;
     infoPressed = ui::panelInteraction("##detail_info", canvas, infoBox, topStyle).pressed;
     settingsPressed =
@@ -628,6 +956,16 @@ void drawDetailScreen(AppContext& context) {
     }
   }
 
+  // ---- per-chart settings dialog ----
+  if (local.open) {
+    if (local.justOpened) {
+      local.popupId = ImGui::GetID("##detail_local_settings");
+      ImGui::OpenPopup(local.popupId);
+      local.justOpened = false;
+    }
+    drawLocalSettingsDialog(context, *record);
+  }
+
   ui::endFullscreenWindow();
 
   if (infoPressed) {
@@ -637,9 +975,7 @@ void drawDetailScreen(AppContext& context) {
   }
   if (backPressed) navigateTo(context, Screen::Library);
   if (settingsPressed) {
-    context.settingsTab = 0;
-    context.settingsReturn = Screen::Detail;
-    navigateTo(context, Screen::Settings);
+    openLocalSettings(local, *record);
   }
   if (startPressed) startChartWithLoading(context, false);
   if (renderPressed) {

@@ -4,6 +4,7 @@
 #include "rechigros/game/Easing.hpp"
 #include "rechigros/game/EventUtils.hpp"
 #include "rechigros/game/GameConstants.hpp"
+#include "rechigros/game/RpeEventEasing.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -13,6 +14,7 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -208,16 +210,19 @@ void parseEasing(EasingSpec& target, const json& source, bool oneBasedType = fal
   target.left = static_cast<float>(number(source, {"easingLeft", "left", "clipStart"}, 0.0));
   target.right = static_cast<float>(number(source, {"easingRight", "right", "clipEnd"}, 1.0));
   target.bezier = boolean(source, {"bezier", "useBezier"}, false);
-  target.bezierPoints = {0.0F, 0.0F, 1.0F, 1.0F};
-  if (const auto* points = array(source, {"bezierPoints", "BezierPoints", "points"}); points && points->size() >= 4) {
-    for (std::size_t i = 0; i < 4; ++i) {
-      if ((*points)[i].is_number()) target.bezierPoints[i] = (*points)[i].get<float>();
+  target.bezierPoints.clear();
+  target.bezierLut.clear();
+  if (target.bezier) {
+    target.bezierPoints = {0.0F, 0.0F, 1.0F, 1.0F};
+    if (const auto* points = array(source, {"bezierPoints", "BezierPoints", "points"}); points && points->size() >= 4) {
+      for (std::size_t i = 0; i < 4; ++i) {
+        if ((*points)[i].is_number()) target.bezierPoints[i] = (*points)[i].get<float>();
+      }
     }
-  }
-  if (target.bezier && target.bezierPoints.size() >= 4) {
     target.bezierLut = Easing::buildBezierLut(target.bezierPoints[0], target.bezierPoints[1],
         target.bezierPoints[2], target.bezierPoints[3]);
   }
+  parseRpeCustomCurve(target, source);
 }
 
 template<class Event>
@@ -229,7 +234,10 @@ void ensureCoverage(std::vector<Event>& events, double fallback, bool extrapolat
     events.push_back(std::move(event));
   } else if (events.front().startTime > 0.0) {
     Event event; event.endTime = events.front().startTime;
-    event.start = extrapolate ? events.front().start : fallback; event.end = event.start;
+    const auto& first = events.front();
+    const double initial = first.customCurve
+        ? first.start + (first.end - first.start) * EventUtils::applyEasing(0.0, first) : first.start;
+    event.start = extrapolate ? initial : fallback; event.end = event.start;
     events.insert(events.begin(), std::move(event));
   }
 }
@@ -242,14 +250,17 @@ void ensureMoveCoverage(std::vector<MoveEvent>& events, double x = 0.0, double y
     event.start2 = event.end2 = y; events.push_back(std::move(event));
   } else if (events.front().startTime > 0.0) {
     MoveEvent event; event.endTime = events.front().startTime;
-    event.start = event.end = events.front().start;
-    event.start2 = event.end2 = events.front().start2;
+    const auto& first = events.front();
+    const double amount = first.customCurve ? EventUtils::applyEasing(0.0, first) : 0.0;
+    event.start = event.end = first.start + (first.end - first.start) * amount;
+    event.start2 = event.end2 = first.start2 + (first.end2 - first.start2) * amount;
     events.insert(events.begin(), std::move(event));
   }
 }
 
 std::vector<LineEvent> parseLineEvents(const json& source, const BpmConverter& bpm,
-    double timeBaseBpm, std::initializer_list<const char*> keys, bool alpha = false) {
+    double timeBaseBpm, std::initializer_list<const char*> keys, bool alpha = false,
+    RpeDialect dialect = RpeDialect::Legacy) {
   std::vector<LineEvent> result;
   const auto* events = array(source, keys);
   if (!events) return result;
@@ -262,8 +273,14 @@ std::vector<LineEvent> parseLineEvents(const json& source, const BpmConverter& b
     if (event.endTime < event.startTime) event.endTime = event.startTime;
     event.start = number(item, {"start", "startValue", "value", "v0"}, 0.0);
     event.end = number(item, {"end", "endValue", "v1"}, event.start);
+    parseEasing(event, item);
+    const bool customSource = rpeCustomScalar(item, event.start, event.end);
     if (alpha) {
-      auto normalize = [](double value) {
+      const auto normalize = [dialect, customSource](double value) {
+        if (dialect == RpeDialect::Next) {
+          return (customSource ? value : std::trunc(value)) / 255.0;
+        }
+        if (dialect == RpeDialect::Legacy) return std::trunc(value);
         if (value == -1.0) value = -255.0;
         else if (value == -2.0) value = -510.0;
         else value = std::trunc(value);
@@ -272,18 +289,22 @@ std::vector<LineEvent> parseLineEvents(const json& source, const BpmConverter& b
       };
       event.start = normalize(event.start); event.end = normalize(event.end);
     }
-    parseEasing(event, item);
     result.push_back(std::move(event));
   }
   return result;
 }
 
-std::vector<LineEvent> parseAlphaEvents(const json& source, const BpmConverter& bpm, double timeBaseBpm) {
-  auto events = parseLineEvents(source, bpm, timeBaseBpm, {"alphaEvents", "opacityEvents"}, true);
+std::vector<LineEvent> parseAlphaEvents(const json& source, const BpmConverter& bpm,
+    double timeBaseBpm, RpeDialect dialect) {
+  auto events = parseLineEvents(source, bpm, timeBaseBpm, {"alphaEvents", "opacityEvents"}, true, dialect);
   if (!events.empty()) return events;
   events = parseLineEvents(source, bpm, timeBaseBpm,
-      {"judgeLineDisappearEvents", "disappearEvents"}, true);
-  for (auto& event : events) { event.start = 1.0 - event.start; event.end = 1.0 - event.end; }
+      {"judgeLineDisappearEvents", "disappearEvents"}, true, RpeDialect::Auto);
+  const double unit = dialect == RpeDialect::Legacy ? 255.0 : 1.0;
+  for (auto& event : events) {
+    event.start = (1.0 - event.start) * unit;
+    event.end = (1.0 - event.end) * unit;
+  }
   return events;
 }
 
@@ -323,9 +344,13 @@ std::vector<MoveEvent> parseMoveEvents(const json& source, const BpmConverter& b
       startY = number(item, {"start2", "startY", "y0"}, 0.5);
       endY = number(item, {"end2", "endY", "y1"}, startY);
     }
-    event.start = startX / RPE_WIDTH; event.end = endX / RPE_WIDTH;
-    event.start2 = startY / RPE_HEIGHT; event.end2 = endY / RPE_HEIGHT;
-    parseEasing(event, item); result.push_back(std::move(event));
+    parseEasing(event, item);
+    std::array<double, 4> sourceStart{startX, startY, 0.0, 0.0};
+    std::array<double, 4> sourceEnd{endX, endY, 0.0, 0.0};
+    rpeCustomVector(item, 2, sourceStart, sourceEnd);
+    event.start = sourceStart[0] / RPE_WIDTH; event.end = sourceEnd[0] / RPE_WIDTH;
+    event.start2 = sourceStart[1] / RPE_HEIGHT; event.end2 = sourceEnd[1] / RPE_HEIGHT;
+    result.push_back(std::move(event));
   }
   std::stable_sort(result.begin(), result.end(),
       [](const MoveEvent& a, const MoveEvent& b) { return a.startTime < b.startTime; });
@@ -384,17 +409,51 @@ void attachTrajectories(const json& layerSource, JudgeLine::EventLayer& layer) {
     const auto* rawOptions = object(*trajectory, {"options"});
     if (rawOptions == nullptr) continue;
     auto compiled = std::make_shared<RpeTrajectory>(trajectoryOptions(*rawOptions));
-    x.trajectory = compiled;
-    x.trajectoryScale = 1.0 / RPE_WIDTH;
+
+    double domainLeft = 0.0, domainRight = 1.0;
+    if (const auto* domain = array(*trajectory, {"domain"});
+        domain != nullptr && domain->size() == 2
+        && (*domain)[0].is_number() && (*domain)[1].is_number()) {
+      const double a = (*domain)[0].get<double>();
+      const double b = (*domain)[1].get<double>();
+      if (std::isfinite(a) && std::isfinite(b) && a >= 0.0 && b <= 1.0 && a < b) {
+        domainLeft = a;
+        domainRight = b;
+      }
+    }
+    const auto* offsets = object(*trajectory, {"offsets"});
+    const bool inst = integer(item, {"inst"}, 0) != 0;
+    const auto axisOffset = [&offsets](const char* key, double& start, double& end) {
+      start = 0.0;
+      end = 0.0;
+      if (offsets == nullptr) return;
+      const auto* pair = array(*offsets, {key});
+      if (pair == nullptr || pair->size() < 2) return;
+      if ((*pair)[0].is_number()) start = (*pair)[0].get<double>();
+      if ((*pair)[1].is_number()) end = (*pair)[1].get<double>();
+    };
+    const auto configureAxis = [&](LineEvent& event, int axis, double scale, const char* key) {
+      event.trajectory = compiled;
+      event.trajectoryAxis = axis;
+      event.trajectoryScale = scale;
+      event.trajectoryDomainLeft = domainLeft;
+      event.trajectoryDomainRight = domainRight;
+      event.trajectoryInst = inst;
+      axisOffset(key, event.trajectoryOffsetStart, event.trajectoryOffsetEnd);
+      // The authored scalar endpoints only seed coverage; the trajectory's own first and
+      // last samples are what the line holds before and after the event.
+      event.start = EventUtils::rpeTrajectoryAxisValue(event, 0.0);
+      event.end = EventUtils::rpeTrajectoryAxisValue(event, 1.0);
+    };
+
+    configureAxis(x, 0, 1.0 / RPE_WIDTH, "x");
     layer.judgeLineMoveXEvents[index - 1] = x;
     auto y = x;
-    y.trajectoryAxis = 1;
-    y.trajectoryScale = 1.0 / RPE_HEIGHT;
+    configureAxis(y, 1, 1.0 / RPE_HEIGHT, "y");
     layer.judgeLineMoveYEvents.push_back(std::move(y));
     if (compiled->hasRotation()) {
       auto rotation = x;
-      rotation.trajectoryAxis = 2;
-      rotation.trajectoryScale = 1.0;
+      configureAxis(rotation, 2, 1.0, "rotation");
       layer.judgeLineRotateEvents.push_back(std::move(rotation));
     }
   }
@@ -421,6 +480,7 @@ RpeNoiseTrack parseNoiseTrack(const json& source, const BpmConverter& bpm,
     event.start = number(item, {"start", "startValue", "v0"}, 0.0);
     event.end = number(item, {"end", "endValue", "v1"}, event.start);
     parseEasing(event, item);
+    rpeCustomScalar(item, event.start, event.end);
     if (const auto* anchor = object(item, {"anchor"})) {
       event.hasAnchor = true;
       event.anchorX = number(*anchor, {"x"}, 0.0);
@@ -515,6 +575,8 @@ void parseEffectVariables(const json& vars, const BpmConverter& bpm, double fact
     PrprVariable variable;
     if (value.is_number()) {
       variable.values = {value.get<float>()};
+    } else if (value.is_boolean()) {
+      variable.values = {value.get<bool>() ? 1.0F : 0.0F};
     } else if (value.is_array() && !value.empty() && value.front().is_number()) {
       variable.values.clear();
       for (const auto& component : value) {
@@ -541,9 +603,19 @@ void parseEffectVariables(const json& vars, const BpmConverter& bpm, double fact
                 ? (*end)[static_cast<std::size_t>(index)].get<float>()
                 : event.from[static_cast<std::size_t>(index)];
           }
+          std::array<double, 4> sourceStart{}, sourceEnd{};
+          if (rpeCustomVector(item, static_cast<std::size_t>(event.count), sourceStart, sourceEnd)) {
+            for (int index = 0; index < event.count; ++index) {
+              event.from[static_cast<std::size_t>(index)] = static_cast<float>(sourceStart[static_cast<std::size_t>(index)]);
+              event.to[static_cast<std::size_t>(index)] = static_cast<float>(sourceEnd[static_cast<std::size_t>(index)]);
+            }
+          }
         } else {
-          event.from[0] = start != nullptr && start->is_number() ? start->get<float>() : 0.0F;
-          event.to[0] = end != nullptr && end->is_number() ? end->get<float>() : event.from[0];
+          double sourceStart = start != nullptr && start->is_number() ? start->get<double>() : 0.0;
+          double sourceEnd = end != nullptr && end->is_number() ? end->get<double>() : sourceStart;
+          rpeCustomScalar(item, sourceStart, sourceEnd);
+          event.from[0] = static_cast<float>(sourceStart);
+          event.to[0] = static_cast<float>(sourceEnd);
         }
         variable.vectorEvents.push_back(std::move(event));
       }
@@ -590,7 +662,9 @@ std::optional<PrprEffect> parseEffect(const json& source, const BpmConverter& bp
     const int index = shaderIndexByName(effect.shader);
     if (index >= 0 && index < 10) effect.shader += "_2";
   }
-  effect.startTime = effectBeatSeconds(field(source, {"startTime", "start", "time1"}), bpm, lineFactor);
+  const auto* start = field(source, {"startTime", "start", "time1"});
+  effect.startBeat = parseBeat(start) / 32.0;
+  effect.startTime = effectBeatSeconds(start, bpm, lineFactor);
   if (const auto* end = field(source, {"endTime", "end", "time2"})) {
     effect.endTime = effectBeatSeconds(end, bpm, lineFactor);
     if (effect.endTime < effect.startTime) effect.endTime = effect.startTime;
@@ -609,7 +683,7 @@ void appendShaderEffects(const json& root, Chart& chart, const BpmConverter& bpm
       if (field(source, {"line"}) == nullptr) {
         int index = -1;
         if (const auto* shader = field(source, {"shader", "shaderType", "name"})) {
-          if (shader->is_number()) index = integer(source, {"shader"}, -1);
+          if (shader->is_number()) index = shader->get<int>();
           else if (shader->is_string()) index = shaderIndexByName(shader->get<std::string>());
         }
         if (boolean(source, {"clone"}, false) && index >= 0 && index < 10) index += 10;
@@ -645,8 +719,9 @@ void appendShaderEffects(const json& root, Chart& chart, const BpmConverter& bpm
     }
   }
   std::stable_sort(chart.prprEffects.begin(), chart.prprEffects.end(),
-      [](const PrprEffect& a, const PrprEffect& b) {
-        return a.order != b.order ? a.order < b.order : a.startTime < b.startTime;
+      [modern = chart.rpeDialect == RpeDialect::Next](const PrprEffect& a, const PrprEffect& b) {
+        if (a.order != b.order) return a.order < b.order;
+        return modern ? a.startBeat < b.startBeat : a.startTime < b.startTime;
       });
 }
 
@@ -712,26 +787,29 @@ void ensureSpeedCoverage(std::vector<SpeedEvent>& events) {
     SpeedEvent event; event.endTime = EVENT_END; event.value = event.endValue = 1.0;
     events.push_back(std::move(event)); return;
   }
+  const auto boundary = [](const SpeedEvent& event, double progress) {
+    const double end = std::isfinite(event.endValue) ? event.endValue : event.value;
+    if (!event.customCurve) return progress == 0.0 ? event.value : end;
+    return event.value + (end - event.value) * EventUtils::applyEasing(progress, event);
+  };
   std::vector<SpeedEvent> covered;
   if (events.front().startTime > 0.0) {
     SpeedEvent event; event.endTime = events.front().startTime;
-    event.value = event.endValue = events.front().value; covered.push_back(std::move(event));
+    event.value = event.endValue = boundary(events.front(), 0.0); covered.push_back(std::move(event));
   }
   for (auto event : events) {
     if (!std::isfinite(event.endTime) || event.endTime < event.startTime) event.endTime = event.startTime;
     if (!std::isfinite(event.endValue)) event.endValue = event.value;
     if (!covered.empty() && covered.back().endTime < event.startTime) {
       SpeedEvent gap; gap.startTime = covered.back().endTime; gap.endTime = event.startTime;
-      gap.value = gap.endValue = std::isfinite(covered.back().endValue)
-          ? covered.back().endValue : covered.back().value;
+      gap.value = gap.endValue = boundary(covered.back(), 1.0);
       covered.push_back(std::move(gap));
     }
     covered.push_back(std::move(event));
   }
   if (covered.back().endTime < EVENT_END) {
     SpeedEvent tail; tail.startTime = covered.back().endTime; tail.endTime = EVENT_END;
-    tail.value = tail.endValue = std::isfinite(covered.back().endValue)
-        ? covered.back().endValue : covered.back().value;
+    tail.value = tail.endValue = boundary(covered.back(), 1.0);
     covered.push_back(std::move(tail));
   }
   events = std::move(covered);
@@ -759,6 +837,7 @@ double speedValueAtStart(const std::vector<SpeedEvent>& events, std::size_t& ind
     else break;
   }
   const auto& event = events[index];
+  if (event.customCurve) return EventUtils::speedAt(events, time);
   const auto start = event.startTime;
   const auto endValue = std::isfinite(event.endValue) ? event.endValue : event.value;
   if (std::isfinite(start) && time < start) return event.value;
@@ -789,6 +868,9 @@ double speedValueBefore(const std::vector<SpeedEvent>& events, std::size_t& inde
     else break;
   }
   const auto& event = events[index];
+  if (event.customCurve) {
+    return EventUtils::speedAt(events, std::nextafter(time, -std::numeric_limits<double>::infinity()));
+  }
   const auto start = event.startTime;
   const auto endValue = std::isfinite(event.endValue) ? event.endValue : event.value;
   if (std::isfinite(start) && time < start) return event.value;
@@ -1062,7 +1144,8 @@ void applyLegacySpeedHeightMode(std::vector<std::vector<SpeedEvent>>& speedLayer
     layer = buildLegacySpeedHeightLayer(layer, maxTime);
   }
 }
-std::vector<SpeedEvent> parseSpeedEvents(const json& source, const BpmConverter& bpm, double timeBaseBpm) {
+std::vector<SpeedEvent> parseSpeedEvents(const json& source, const BpmConverter& bpm,
+    double timeBaseBpm, RpeDialect dialect) {
   std::vector<SpeedEvent> result;
   const auto* events = array(source, {"speedEvents", "judgeLineSpeedEvents", "speed"});
   if (!events) return result;
@@ -1074,9 +1157,15 @@ std::vector<SpeedEvent> parseSpeedEvents(const json& source, const BpmConverter&
     const auto* end = eventTime(item, false);
     event.endTime = end ? bpm.normBeat(parseBeat(end), timeBaseBpm)
                         : std::numeric_limits<double>::quiet_NaN();
-    event.value = number(item, {"start", "startValue", "value", "speed", "v0", "s"}, 1.0) / 4.5;
-    event.endValue = number(item, {"end", "endValue", "endSpeed", "v1"}, event.value * 4.5) / 4.5;
-    parseEasing(event, item, true); result.push_back(std::move(event));
+    event.value = number(item, {"start", "startValue", "value", "speed", "v0", "s"}, 1.0);
+    event.endValue = number(item, {"end", "endValue", "endSpeed", "v1"}, event.value);
+    parseEasing(event, item, true);
+    event.ignoreSpeedBezier = dialect == RpeDialect::Legacy;
+    event.sampledIntegral = true;
+    rpeCustomScalar(item, event.value, event.endValue);
+    event.value /= 4.5;
+    event.endValue /= 4.5;
+    result.push_back(std::move(event));
   }
   std::stable_sort(result.begin(), result.end(),
       [](const auto& a, const auto& b) { return a.startTime < b.startTime; });
@@ -1084,7 +1173,7 @@ std::vector<SpeedEvent> parseSpeedEvents(const json& source, const BpmConverter&
     if (!std::isfinite(result[i].endTime)) result[i].endTime = i + 1 < result.size()
         ? result[i + 1].startTime : EVENT_END;
   }
-  ensureSpeedCoverage(result);
+  if (!result.empty()) ensureSpeedCoverage(result);
   return result;
 }
 
@@ -1150,7 +1239,8 @@ std::array<float, 3> rgb(const json* value, bool& valid) {
 
 // Zero-based type values shift into the one-based range; other values outside it are
 // discarded rather than silently turned into a tap.
-std::optional<Note> parseNote(const json& source, const BpmConverter& bpm, double timeBaseBpm) {
+std::optional<Note> parseNote(const json& source, const BpmConverter& bpm,
+    double timeBaseBpm, RpeDialect dialect) {
   Note note;
   auto type = integer(source, {"type", "noteType", "note"}, 0);
   // A zero-based spelling is only reinterpreted when the value is not already a valid
@@ -1178,16 +1268,17 @@ std::optional<Note> parseNote(const json& source, const BpmConverter& bpm, doubl
   }
   note.speed = number(source, {"speed", "noteSpeed"}, 1.0);
   if (!std::isfinite(note.speed)) note.speed = 1.0;
-  note.positionX = number(source, {"positionX", "x", "posX"}, 0.0) / (670.0 * (9.0 / 80.0));
+  const double horizontalUnit = dialect == RpeDialect::Next
+      ? static_cast<double>(PGR_WIDTH) * RPE_WIDTH : 670.0 * (9.0 / 80.0);
+  note.positionX = number(source, {"positionX", "x", "posX"}, 0.0) / horizontalUnit;
   note.isFake = boolean(source, {"isFake", "fake"}, false);
   // Size changes only the horizontal scale; zero-sized notes are valid and are not drawn.
   const auto widthScale = number(source, {"size", "width", "xScale"}, 1.0);
   note.size = 1.0F;
   note.xScale = static_cast<float>(std::isfinite(widthScale) ? widthScale : 1.0);
-  auto alpha = number(source, {"alpha", "opacity"}, 1.0);
-  if (!std::isfinite(alpha)) alpha = 1.0;
-  alpha = std::trunc(alpha);
-  if (alpha > 1.5 || alpha < -2.5) alpha /= 255.0;
+  auto alpha = number(source, {"alpha", "opacity"}, 255.0);
+  if (!std::isfinite(alpha)) alpha = 255.0;
+  alpha = std::trunc(alpha) / 255.0;
   if (alpha < 0.0) alpha = 0.0;
   if (alpha > 1.0) alpha = 1.0;
   note.alpha = static_cast<float>(alpha);
@@ -1229,18 +1320,18 @@ void parseNotes(const json& source, const BpmConverter& bpm, double timeBaseBpm,
   if (above != nullptr || below != nullptr) {
     if (above) for (const auto& item : *above) {
       if (!item.is_object()) continue;
-      if (auto note = parseNote(item, bpm, timeBaseBpm)) line.notesAbove.push_back(std::move(*note));
+      if (auto note = parseNote(item, bpm, timeBaseBpm, line.rpeDialect)) line.notesAbove.push_back(std::move(*note));
     }
     if (below) for (const auto& item : *below) {
       if (!item.is_object()) continue;
-      if (auto note = parseNote(item, bpm, timeBaseBpm)) line.notesBelow.push_back(std::move(*note));
+      if (auto note = parseNote(item, bpm, timeBaseBpm, line.rpeDialect)) line.notesBelow.push_back(std::move(*note));
     }
     return;
   }
   if (const auto* notes = array(source, {"notes", "noteList", "Notes"})) {
     for (const auto& item : *notes) {
       if (!item.is_object()) continue;
-      auto note = parseNote(item, bpm, timeBaseBpm);
+      auto note = parseNote(item, bpm, timeBaseBpm, line.rpeDialect);
       if (!note) continue;
       if (noteAbove(item, true)) line.notesAbove.push_back(std::move(*note));
       else line.notesBelow.push_back(std::move(*note));
@@ -1258,8 +1349,9 @@ int attachUiId(std::string value) {
 }
 
 std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter& bpm,
-                                          const std::filesystem::path& baseDirectory) {
+    const std::filesystem::path& baseDirectory, RpeDialect dialect) {
   auto line = std::make_unique<JudgeLine>();
+  line->rpeDialect = dialect;
   line->bpmfactor = number(source, {"bpmfactor", "bpmFactor", "BPMFactor"}, 1.0);
   if (!std::isfinite(line->bpmfactor) || line->bpmfactor <= 0.0) line->bpmfactor = 1.0;
   line->bpm = bpm.baseBpm() / line->bpmfactor; line->bpmTimeline = bpm.timeline(); line->invertRotation = false;
@@ -1295,7 +1387,7 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
     JudgeLine::EventLayer layer;
     layer.judgeLineRotateEvents = parseLineEvents(layerSource, bpm, timeBase,
         {"rotateEvents", "judgeLineRotateEvents", "rotationEvents", "rotEvents"});
-    layer.judgeLineDisappearEvents = parseAlphaEvents(layerSource, bpm, timeBase);
+    layer.judgeLineDisappearEvents = parseAlphaEvents(layerSource, bpm, timeBase, dialect);
     layer.judgeLineMoveXEvents = parseLineEvents(layerSource, bpm, timeBase,
         {"moveXEvents", "judgeLineMoveXEvents", "xEvents", "moveX"});
     layer.judgeLineMoveYEvents = parseLineEvents(layerSource, bpm, timeBase,
@@ -1306,12 +1398,12 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
       layer.judgeLineMoveEvents = parseMoveEvents(layerSource, bpm, timeBase);
     attachTrajectories(layerSource, layer);
     ensureCoverage(layer.judgeLineRotateEvents, 0.0);
-    ensureCoverage(layer.judgeLineDisappearEvents, 0.0, false);
+    ensureCoverage(layer.judgeLineDisappearEvents, 0.0);
     ensureCoverage(layer.judgeLineMoveXEvents, 0.0);
     ensureCoverage(layer.judgeLineMoveYEvents, 0.0);
     if (!layer.judgeLineMoveEvents.empty()) ensureMoveCoverage(layer.judgeLineMoveEvents);
     line->eventLayers.push_back(std::move(layer));
-    auto speeds = parseSpeedEvents(layerSource, bpm, timeBase);
+    auto speeds = parseSpeedEvents(layerSource, bpm, timeBase, dialect);
     if (!speeds.empty()) line->speedEventLayers.push_back(std::move(speeds));
   };
   if (const auto* layers = array(source, {"eventLayers", "EventLayers", "layers"}); layers && !layers->empty()) {
@@ -1326,7 +1418,7 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
   if (line->speedEvents.empty()) {
     SpeedEvent defaultSpeed;
     defaultSpeed.endTime = EVENT_END;
-    defaultSpeed.value = defaultSpeed.endValue = 1.0;
+    defaultSpeed.value = defaultSpeed.endValue = 0.0;
     line->speedEvents.push_back(defaultSpeed);
   }
 
@@ -1349,6 +1441,11 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
         event.end = end[0];
         event.end2 = end[1];
         parseEasing(event, item);
+        std::array<double, 4> sourceStart{event.start, event.start2, 0.0, 0.0};
+        std::array<double, 4> sourceEnd{event.end, event.end2, 0.0, 0.0};
+        rpeCustomVector(item, 2, sourceStart, sourceEnd);
+        event.start = sourceStart[0]; event.start2 = sourceStart[1];
+        event.end = sourceEnd[0]; event.end2 = sourceEnd[1];
         line->judgeLineScaleEvents.push_back(std::move(event));
       }
       if (!line->judgeLineScaleEvents.empty()) ensureMoveCoverage(line->judgeLineScaleEvents, 1.0, 1.0);
@@ -1370,6 +1467,15 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
         event.startR = startColor[0]; event.startG = startColor[1]; event.startB = startColor[2];
         event.endR = resolvedEnd[0]; event.endG = resolvedEnd[1]; event.endB = resolvedEnd[2];
         parseEasing(event, item);
+        std::array<double, 4> sourceStart{}, sourceEnd{};
+        if (rpeCustomVector(item, 3, sourceStart, sourceEnd)) {
+          event.startR = static_cast<float>(sourceStart[0] / 255.0);
+          event.startG = static_cast<float>(sourceStart[1] / 255.0);
+          event.startB = static_cast<float>(sourceStart[2] / 255.0);
+          event.endR = static_cast<float>(sourceEnd[0] / 255.0);
+          event.endG = static_cast<float>(sourceEnd[1] / 255.0);
+          event.endB = static_cast<float>(sourceEnd[2] / 255.0);
+        }
         line->judgeLineColorEvents.push_back(std::move(event));
       }
     }
@@ -1380,7 +1486,9 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
         event.endTime = bpm.normBeat(parseBeat(eventTime(item, false)), timeBase);
         event.text = start; event.endText = stringValue(item, {"end", "endValue", "endText"}, start);
         event.hasEndText = true;
-        parseEasing(event, item); line->judgeLineTextEvents.push_back(std::move(event));
+        parseEasing(event, item);
+        rpeCustomString(item, event.text, event.endText);
+        line->judgeLineTextEvents.push_back(std::move(event));
       }
     }
     if (const auto* gifs = array(*extended, {"gifEvents"})) {
@@ -1389,6 +1497,7 @@ std::unique_ptr<JudgeLine> parseJudgeLine(const json& source, const BpmConverter
         event.endTime = bpm.normBeat(parseBeat(eventTime(item, false)), timeBase);
         event.start = number(item, {"start", "startValue"}, 0.0);
         event.end = number(item, {"end", "endValue"}, 1.0); parseEasing(event, item);
+        rpeCustomScalar(item, event.start, event.end);
         line->gifEvents.push_back(std::move(event));
       }
     }
@@ -1427,17 +1536,29 @@ BpmConverter parseBpm(const json& root) {
 }
 
 Chart parseRoot(const json& root, const std::filesystem::path& baseDirectory,
-    const BpmConverter& bpm, bool prepareRuntime) {
+    const BpmConverter& bpm, bool prepareRuntime, const RpeFormatInfo& formatInfo,
+    RpeDialect requestedDialect, std::vector<std::unique_ptr<JudgeLine>>* preparedLines = nullptr) {
   if (!root.is_object()) throw std::invalid_argument("RPE chart root must be an object");
   Chart chart; chart.bpmTimeline = bpm.timeline();
+  chart.rpeFormat = true;
+  chart.rpeInfo = formatInfo;
+  chart.rpeInfo.isRpe = true;
+  chart.rpeDialect = chart.rpeInfo.resolve(requestedDialect);
+  chart.rpeHasRootEffects = array(root, {"effects"}) != nullptr;
   const auto* meta = object(root, {"META", "meta", "Meta"});
   chart.offset = number(meta ? *meta : root, {"offset", "Offset", "chartOffset"}, 0.0) / 1000.0;
   chart.rpeVersion = integer(meta ? *meta : root, {"RPEVersion", "rpeVersion", "version"}, 160);
   const auto* lines = array(root, {"judgeLineList", "JudgeLineList", "judgeLines", "judgeLinesList", "lines"});
-  if (lines) {
+  if (preparedLines != nullptr) {
+    chart.judgeLineList = std::move(*preparedLines);
+    for (std::size_t index = 0; index < chart.judgeLineList.size(); ++index) {
+      const int attach = chart.judgeLineList[index]->attachUiElementId;
+      if (attach >= 1 && attach <= 7) chart.attachUiLineIndex[static_cast<std::size_t>(attach)] = static_cast<int>(index);
+    }
+  } else if (lines) {
     chart.judgeLineList.reserve(lines->size());
     for (const auto& item : *lines) if (item.is_object()) {
-      auto line = parseJudgeLine(item, bpm, baseDirectory);
+      auto line = parseJudgeLine(item, bpm, baseDirectory, chart.rpeDialect);
       if (field(item, {"rotateWithFather", "rotWithFather", "rotateWithParent"}) == nullptr) {
         line->rotateWithFather = chart.rpeVersion >= 163;
       }
@@ -1465,9 +1586,6 @@ Chart parseRoot(const json& root, const std::filesystem::path& baseDirectory,
     layer.name = "default";
     chart.rpeNoiseLayers.push_back(std::move(layer));
   }
-  if (const auto* options = object(root, {"noiseAreaOptions"})) {
-    chart.rpeNoiseIgnoreTripleInversion = boolean(*options, {"ignoreTripleInversion"}, false);
-  }
   if (const auto* global = field(root, {"globalEvents"})) {
     if (global->is_object()) chart.rpeGlobalEventsJson = global->dump();
   }
@@ -1477,23 +1595,25 @@ Chart parseRoot(const json& root, const std::filesystem::path& baseDirectory,
   return chart;
 }
 
-Chart parseRoot(const json& root, const std::filesystem::path& baseDirectory) {
+Chart parseRoot(const json& root, const std::filesystem::path& baseDirectory,
+    const RpeFormatInfo& formatInfo, RpeDialect requestedDialect) {
   if (!root.is_object()) throw std::invalid_argument("RPE chart root must be an object");
   const auto bpm = parseBpm(root);
-  return parseRoot(root, baseDirectory, bpm, true);
+  return parseRoot(root, baseDirectory, bpm, true, formatInfo, requestedDialect);
 }
 
-Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDirectory) {
+Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDirectory,
+    const RpeFormatInfo& formatInfo, RpeDialect requestedDialect) {
   using Range = std::pair<std::size_t, std::size_t>;
   std::size_t linesBegin = 0, linesEnd = 0;
   if (!json_slice::findTopLevelValue(text,
           {"judgeLineList", "JudgeLineList", "judgeLines", "judgeLinesList", "lines"},
           linesBegin, linesEnd) || linesEnd <= linesBegin || text[linesBegin] != '[') {
-    return parseRoot(json::parse(text), baseDirectory);
+    return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
   }
   std::vector<Range> lineElements;
   if (!json_slice::splitArray(text, linesBegin, linesEnd, lineElements) || lineElements.empty()) {
-    return parseRoot(json::parse(text), baseDirectory);
+    return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
   }
 
   struct LineSlices {
@@ -1511,58 +1631,108 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
       lineSkeletons[index] = std::string(lineText);
       continue;
     }
-    std::size_t aboveBegin = 0, aboveEnd = 0, belowBegin = 0, belowEnd = 0;
-    const bool hasAbove = json_slice::findTopLevelValue(lineText,
-        {"notesAbove", "NotesAbove"}, aboveBegin, aboveEnd)
-        && aboveEnd > aboveBegin && lineText[aboveBegin] == '[';
-    const bool hasBelow = json_slice::findTopLevelValue(lineText,
-        {"notesBelow", "NotesBelow"}, belowBegin, belowEnd)
-        && belowEnd > belowBegin && lineText[belowBegin] == '[';
+    Range above{}, below{}, combined{};
+    if (!json_slice::forEachMember(lineText, [&](std::string_view key, std::size_t first, std::size_t last) {
+          if (first == last || lineText[first] != '[') return;
+          if (key == "notesAbove" || key == "NotesAbove") above = {first, last};
+          else if (key == "notesBelow" || key == "NotesBelow") below = {first, last};
+          else if (key == "notes" || key == "noteList" || key == "Notes") combined = {first, last};
+        })) return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
     std::vector<Range> replacements;
-    if (hasAbove || hasBelow) {
-      if (hasAbove) {
-        replacements.emplace_back(aboveBegin, aboveEnd);
-        line.above = {begin + aboveBegin, begin + aboveEnd};
-      }
-      if (hasBelow) {
-        replacements.emplace_back(belowBegin, belowEnd);
-        line.below = {begin + belowBegin, begin + belowEnd};
-      }
-    } else {
-      std::size_t combinedBegin = 0, combinedEnd = 0;
-      if (json_slice::findTopLevelValue(lineText, {"notes", "noteList", "Notes"},
-              combinedBegin, combinedEnd) && combinedEnd > combinedBegin
-          && lineText[combinedBegin] == '[') {
-        replacements.emplace_back(combinedBegin, combinedEnd);
-        line.combined = {begin + combinedBegin, begin + combinedEnd};
-      }
-    }
+    const auto retain = [&](Range range, Range& destination) {
+      if (range.first == range.second) return;
+      replacements.push_back(range);
+      destination = {begin + range.first, begin + range.second};
+    };
+    if (above.first != above.second || below.first != below.second) {
+      retain(above, line.above);
+      retain(below, line.below);
+    } else retain(combined, line.combined);
     lineSkeletons[index] = json_slice::buildSkeleton(lineText, std::move(replacements));
   }
 
+  std::size_t eventBytes = 0;
+  for (const auto& line : lineSkeletons) eventBytes += line.size();
+  const bool parallelEvents = lineElements.size() > 1 && eventBytes >= text.size() / 2;
+
   std::string skeleton;
-  skeleton.reserve(text.size() / 32 + 4096);
+  skeleton.reserve(parallelEvents ? 4096 : eventBytes + 4096);
   skeleton.append(text.substr(0, linesBegin));
   skeleton.push_back('[');
   for (std::size_t index = 0; index < lineSkeletons.size(); ++index) {
     if (index > 0) skeleton.push_back(',');
-    skeleton.append(lineSkeletons[index]);
+    if (parallelEvents) {
+      std::size_t extendedBegin{}, extendedEnd{}, paintsBegin{}, paintsEnd{};
+      const std::string_view lineText(lineSkeletons[index]);
+      if (slices[index].object && json_slice::findTopLevelValue(lineText,
+          {"extended", "Extended"}, extendedBegin, extendedEnd)
+          && json_slice::findTopLevelValue(lineText.substr(extendedBegin, extendedEnd - extendedBegin),
+              {"paintEvents"}, paintsBegin, paintsEnd)) {
+        skeleton.append("{\"extended\":{\"paintEvents\":");
+        skeleton.append(lineText.substr(extendedBegin + paintsBegin, paintsEnd - paintsBegin));
+        skeleton.append("}}");
+      } else skeleton.append(slices[index].object ? "{}" : "null");
+    } else skeleton.append(lineSkeletons[index]);
   }
   skeleton.push_back(']');
   skeleton.append(text.substr(linesEnd));
   const auto root = json::parse(skeleton, nullptr, false);
-  if (root.is_discarded() || !root.is_object()) return parseRoot(json::parse(text), baseDirectory);
+  if (root.is_discarded() || !root.is_object()) return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
   const auto bpm = parseBpm(root);
-  Chart chart = parseRoot(root, baseDirectory, bpm, false);
+  std::vector<std::unique_ptr<JudgeLine>> preparedLines;
+  if (parallelEvents) {
+    std::vector<std::unique_ptr<JudgeLine>> parsedLines(lineElements.size());
+    std::vector<std::exception_ptr> errors(lineElements.size());
+    std::atomic<std::size_t> nextLine{0};
+    const auto* meta = object(root, {"META", "meta", "Meta"});
+    const int version = integer(meta ? *meta : root, {"RPEVersion", "rpeVersion", "version"}, 160);
+    auto lineInfo = formatInfo;
+    lineInfo.isRpe = true;
+    const auto lineDialect = lineInfo.resolve(requestedDialect);
+    const auto work = [&]() {
+      for (;;) {
+        const auto index = nextLine.fetch_add(1, std::memory_order_relaxed);
+        if (index >= lineElements.size()) return;
+        if (!slices[index].object) continue;
+        try {
+          const auto source = json::parse(lineSkeletons[index]);
+          auto line = parseJudgeLine(source, bpm, baseDirectory, lineDialect);
+          if (field(source, {"rotateWithFather", "rotWithFather", "rotateWithParent"}) == nullptr) {
+            line->rotateWithFather = version >= 163;
+          }
+          parsedLines[index] = std::move(line);
+        } catch (...) {
+          errors[index] = std::current_exception();
+        }
+      }
+    };
+    const auto count = std::min<std::size_t>(8, std::min<std::size_t>(lineElements.size(),
+        std::max(1U, std::thread::hardware_concurrency())));
+    std::vector<std::thread> workers;
+    workers.reserve(count);
+    struct JoinWorkers {
+      std::vector<std::thread>& threads;
+      ~JoinWorkers() { for (auto& thread : threads) if (thread.joinable()) thread.join(); }
+    } joinWorkers{workers};
+    for (std::size_t i = 1; i < count; ++i) workers.emplace_back(work);
+    work();
+    for (auto& worker : workers) worker.join();
+    for (std::size_t index = 0; index < parsedLines.size(); ++index) {
+      if (errors[index]) std::rethrow_exception(errors[index]);
+      if (parsedLines[index]) preparedLines.push_back(std::move(parsedLines[index]));
+    }
+  }
+  Chart chart = parseRoot(root, baseDirectory, bpm, false, formatInfo, requestedDialect,
+      parallelEvents ? &preparedLines : nullptr);
 
   std::vector<JudgeLine*> lineByElement(lineElements.size(), nullptr);
   std::size_t compactIndex = 0;
   for (std::size_t index = 0; index < slices.size(); ++index) {
     if (!slices[index].object) continue;
-    if (compactIndex >= chart.judgeLineList.size()) return parseRoot(json::parse(text), baseDirectory);
+    if (compactIndex >= chart.judgeLineList.size()) return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
     lineByElement[index] = chart.judgeLineList[compactIndex++].get();
   }
-  if (compactIndex != chart.judgeLineList.size()) return parseRoot(json::parse(text), baseDirectory);
+  if (compactIndex != chart.judgeLineList.size()) return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
 
   const double timeBase = bpm.baseBpm();
 
@@ -1600,7 +1770,7 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
     append(slices[lineIndex].below, false, false);
     append(slices[lineIndex].combined, true, true);
   }
-  if (!slicesValid) return parseRoot(json::parse(text), baseDirectory);
+  if (!slicesValid) return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
 
   std::atomic<bool> failed{false};
   const unsigned workers = std::max(1U, std::min(8U, std::thread::hardware_concurrency()));
@@ -1622,7 +1792,7 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
           failed.store(true, std::memory_order_relaxed);
           return;
         }
-        if (auto note = parseNote(item, bpm, timeBase)) {
+        if (auto note = parseNote(item, bpm, timeBase, chart.rpeDialect)) {
           note->isAbove = slice.combined ? noteAbove(item, true) : slice.above;
           *slice.output = std::move(*note);
         }
@@ -1636,7 +1806,7 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
     for (unsigned worker = 0; worker < threadCount; ++worker) threads.emplace_back(work);
     for (auto& thread : threads) thread.join();
   }
-  if (failed.load(std::memory_order_relaxed)) return parseRoot(json::parse(text), baseDirectory);
+  if (failed.load(std::memory_order_relaxed)) return parseRoot(json::parse(text), baseDirectory, formatInfo, requestedDialect);
 
   for (std::size_t lineIndex = 0; lineIndex < slices.size(); ++lineIndex) {
     JudgeLine* line = lineByElement[lineIndex];
@@ -1672,6 +1842,10 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
 } // namespace
 
 game::Chart RpeChartParser::parse(const std::filesystem::path& path) {
+  return parseFile(path, RpeDialect::Auto);
+}
+
+game::Chart RpeChartParser::parseFile(const std::filesystem::path& path, RpeDialect dialect) {
   std::ifstream input(path, std::ios::binary);
   if (!input) throw std::runtime_error("Cannot open RPE chart: " + path.string());
   input.seekg(0, std::ios::end);
@@ -1681,15 +1855,20 @@ game::Chart RpeChartParser::parse(const std::filesystem::path& path) {
   if (length > 0) text.resize(static_cast<std::size_t>(length));
   if (!text.empty()) input.read(text.data(), static_cast<std::streamsize>(text.size()));
   text.resize(static_cast<std::size_t>(input.gcount()));
-  return parse(text, path.parent_path());
+  return parse(text, path.parent_path(), dialect);
 }
 
 game::Chart RpeChartParser::parse(std::string_view text,
-                                 const std::filesystem::path& baseDirectory) {
+    const std::filesystem::path& baseDirectory, RpeDialect dialect) {
+  return parse(text, baseDirectory, dialect, inspect(text));
+}
+
+game::Chart RpeChartParser::parse(std::string_view text,
+    const std::filesystem::path& baseDirectory, RpeDialect dialect, const RpeFormatInfo& formatInfo) {
   if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF
       && static_cast<unsigned char>(text[1]) == 0xBB
       && static_cast<unsigned char>(text[2]) == 0xBF) text.remove_prefix(3);
-  if (text.size() >= (1U << 20)) return parseStreaming(text, baseDirectory);
-  return parseRoot(json::parse(text), baseDirectory);
+  if (text.size() >= (1U << 20)) return parseStreaming(text, baseDirectory, formatInfo, dialect);
+  return parseRoot(json::parse(text), baseDirectory, formatInfo, dialect);
 }
 } // namespace rechigros::chart

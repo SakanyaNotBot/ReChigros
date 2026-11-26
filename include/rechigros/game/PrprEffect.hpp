@@ -41,6 +41,7 @@ struct PrprEffect {
   int order{};
   int lineIndex{-1};
   std::string sourceName;
+  double startBeat{};
 };
 
 // A storyboard video background. Times are absolute chart seconds; the video itself begins

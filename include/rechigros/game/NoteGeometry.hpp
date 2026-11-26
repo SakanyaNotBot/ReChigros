@@ -57,11 +57,29 @@ struct NoteGeometry {
   float alongLineOffsetPx{}; // signed offset along the line, incline and X control applied
 };
 
+struct RpeNotePlacement {
+  float controlHeight{};
+  float baseDistancePx{};
+  float distancePx{};
+  float alongLinePx{};
+  float shear{};
+  float sizeControl{1.0F};
+  float alphaControl{1.0F};
+};
+
+RpeNotePlacement resolveRpeNotePlacement(const Note& note, const JudgeLine& line,
+    double lineFloorPosition, double lineBpm, double scrollSpeed,
+    float stageWidth, float stageHeight, float inclineRadians,
+    bool holdStarted = false) noexcept;
+
 // Resolves every per-note geometry term. `stateInclineSinr` comes from
 // JudgeLine::fillState and may be NaN; `line` supplies the note control point lists.
+// A Next-dialect line uses the modern placement helper; `inclineRadians` carries the full
+// incline angle (no sine round-trip) and defaults to NaN for callers that only need the
+// legacy sine-space geometry.
 NoteGeometry resolveNoteGeometry(const Note& note, const JudgeLine& line, float stateInclineSinr,
     double lineFloorPosition, double lineBpm, double scrollSpeed,
-    float stageWidth, float stageHeight);
+    float stageWidth, float stageHeight, float inclineRadians = std::numeric_limits<float>::quiet_NaN());
 
 struct HoldHeadEffectPose {
   bool valid{false};

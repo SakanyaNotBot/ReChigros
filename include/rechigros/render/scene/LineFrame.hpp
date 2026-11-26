@@ -38,6 +38,7 @@ struct LineFrame {
   float anchorY{0.5F};
   float gifPosition{std::numeric_limits<float>::quiet_NaN()};
   float inclineSinr{std::numeric_limits<float>::quiet_NaN()};
+  float inclineRadians{std::numeric_limits<float>::quiet_NaN()};
 
   double floorPosition{};
   double bpm{120.0};

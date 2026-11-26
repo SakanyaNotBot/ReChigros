@@ -3,6 +3,7 @@
 #include "rechigros/render/gl/Gl.hpp"
 
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace rechigros::render::gl {
@@ -50,6 +51,8 @@ private:
   std::unordered_map<std::string, int> types_;
   std::string log_;
 };
+
+[[nodiscard]] bool declaresRpeScreenTexture(std::string_view source);
 
 // Normalises a shader body to the context version: strips any existing #version,
 // rewrites legacy attribute/varying/texture2D/gl_FragColor spellings and injects

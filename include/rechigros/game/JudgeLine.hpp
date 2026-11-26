@@ -4,6 +4,7 @@
 #include "rechigros/game/Event.hpp"
 #include "rechigros/game/EventCursor.hpp"
 #include "rechigros/game/Note.hpp"
+#include "rechigros/game/RpeCompatibility.hpp"
 
 #include <array>
 #include <cstdint>
@@ -35,6 +36,7 @@ public:
   struct State {
     float rotateDeg{}, xNorm{0.5F}, yNorm{0.5F}, alpha{}, scaleX{1}, scaleY{1};
     float inclineSinr{std::numeric_limits<float>::quiet_NaN()};
+    float inclineRadians{std::numeric_limits<float>::quiet_NaN()};
     float colorR{1}, colorG{1}, colorB{1}, anchorX{0.5F}, anchorY{0.5F};
     bool hideLine{}, hideNotes{};
     std::string text;
@@ -45,6 +47,7 @@ public:
 
   std::shared_ptr<BpmTimeline> bpmTimeline;
   double bpm{120.0}, bpmfactor{1.0};
+  RpeDialect rpeDialect{RpeDialect::Auto};
   std::vector<EventLayer> eventLayers;
   std::vector<std::vector<SpeedEvent>> speedEventLayers;
   std::vector<SpeedEvent> speedEvents;

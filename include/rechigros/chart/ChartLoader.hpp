@@ -16,6 +16,7 @@ public:
   // `songName` is the display name the caller already knows from the pack metadata.
   static std::unique_ptr<game::Chart> loadFromFile(const std::filesystem::path& path,
       const std::filesystem::path& assetRoot = {}, const std::string& songName = {},
-      bool storyMode = true);
+      bool storyMode = true, game::RpeDialect dialect = game::RpeDialect::Auto,
+      const std::filesystem::path& packRoot = {});
 };
 }

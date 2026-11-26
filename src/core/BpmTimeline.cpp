@@ -42,7 +42,9 @@ BpmTimeline::BpmTimeline(std::vector<double> beats, std::vector<double> bpms,
 }
 
 double BpmTimeline::beatToSec(double beat) const noexcept {
-  if (beat <= beats_.front()) return seconds_.front();
+  if (beat <= beats_.front()) {
+    return seconds_.front() + (beat - beats_.front()) * (PGR_BEAT / bpms_.front());
+  }
   const auto last = beats_.size() - 1;
   if (beat >= beats_[last]) {
     return seconds_[last] + (beat - beats_[last]) * (PGR_BEAT / bpms_[last]);
@@ -52,7 +54,9 @@ double BpmTimeline::beatToSec(double beat) const noexcept {
 }
 
 double BpmTimeline::secToBeat(double second) const noexcept {
-  if (second <= seconds_.front()) return beats_.front();
+  if (second <= seconds_.front()) {
+    return beats_.front() + (second - seconds_.front()) * (bpms_.front() / PGR_BEAT);
+  }
   const auto last = seconds_.size() - 1;
   if (second >= seconds_[last]) {
     return beats_[last] + (second - seconds_[last]) * (bpms_[last] / PGR_BEAT);

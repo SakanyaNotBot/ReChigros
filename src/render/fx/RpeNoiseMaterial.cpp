@@ -137,17 +137,24 @@ void RpeNoiseTouchTimeline::reset() {
 RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
     const std::vector<game::RpeNoiseArea>& areas, const std::string& layerId, double seconds,
     float stageX, float stageY, float stageWidth, float stageHeight, bool singleInversion,
-    const game::RpeCameraFrame* camera, float cameraViewScale) {
+    const game::RpeCameraFrame* camera, float cameraViewScale,
+    int padX, int padY, bool skinOnly, float viewportWidth, float viewportHeight) {
+  if (!(viewportWidth > 0.0F)) viewportWidth = stageWidth;
+  if (!(viewportHeight > 0.0F)) viewportHeight = stageHeight;
+  const int logicalWidth = std::max(1, width);
+  const int logicalHeight = std::max(1, height);
   RpeNoiseCoverage result;
-  result.width = std::max(1, width);
-  result.height = std::max(1, height);
+  result.width = logicalWidth + 2 * std::max(0, padX);
+  result.height = logicalHeight + 2 * std::max(0, padY);
   width = result.width;
   height = result.height;
   const std::size_t count = static_cast<std::size_t>(width) * height;
   result.skin.resize(count * 4U, 0U);
-  result.active.resize(count, 0U);
-  result.base.resize(count * 4U, 0U);
-  result.aux.resize(count * 4U, 0U);
+  if (!skinOnly) {
+    result.active.resize(count, 0U);
+    result.base.resize(count * 4U, 0U);
+    result.aux.resize(count * 4U, 0U);
+  }
   std::vector<Shape> shapes;
   for (const auto& area : areas) {
     if (area.layerId != layerId) continue;
@@ -166,6 +173,34 @@ RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
   for (auto& plane : covered) plane.resize(count);
   const bool perspective = camera != nullptr && camera->active;
   const double aspect = stageHeight > 0.0F ? stageWidth / stageHeight : 1.5;
+  // The perspective ray setup is constant for the whole frame: hoist the camera basis,
+  // focal length and per-axis screen offsets out of the per-pixel loop, and hoist each
+  // shape's rotation/extent out of the same loop. The arithmetic matches planeAt() and
+  // the zero-inset containment test exactly.
+  const bool perspectiveValid = perspective && cameraViewScale > 0.0F &&
+      std::isfinite(aspect) && aspect > 0.0;
+  std::array<std::array<double, 3>, 3> cameraAxes{};
+  double cameraX = 0.0, cameraY = 0.0, cameraZ = 0.0;
+  std::vector<double> rayDx, rayDy;
+  if (perspectiveValid) {
+    constexpr double pi = 3.14159265358979323846;
+    cameraAxes = camera->basis();
+    cameraX = camera->x;
+    cameraY = camera->y;
+    cameraZ = camera->z;
+    const double focal = 450.0 / std::tan(camera->fov * pi / 360.0);
+    const double denominator = static_cast<double>(cameraViewScale) * focal;
+    rayDx.resize(width);
+    rayDy.resize(height);
+    for (int x = 0; x < width; ++x) {
+      const double screenX = static_cast<double>((x - padX + 0.5F) / logicalWidth * viewportWidth - stageX);
+      rayDx[x] = (screenX - static_cast<double>(stageWidth) * 0.5) / denominator;
+    }
+    for (int y = 0; y < height; ++y) {
+      const double screenY = static_cast<double>((y - padY + 0.5F) / logicalHeight * viewportHeight - stageY);
+      rayDy[y] = -(screenY - static_cast<double>(stageHeight) * 0.5) / denominator;
+    }
+  }
   constexpr int kGroupOrder[3] = {1, 2, 0};
   for (const int group : kGroupOrder) {
     for (auto& plane : normal) std::fill(plane.begin(), plane.end(), 0);
@@ -177,14 +212,36 @@ RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
       if (!eligible) continue;
       auto& diff = shape.invert ? inverted[0] : normal[0];
       if (perspective) {
-        for (int y = 0; y < height; ++y) {
-          for (int x = 0; x < width; ++x) {
-            const auto point = camera->planeAt((x + 0.5F) / width * stageWidth,
-                (y + 0.5F) / height * stageHeight, stageWidth, stageHeight, cameraViewScale);
-            if (!point || !game::rpeNoiseContains(*shape.area, shape.sample,
-                    {(*point)[0], (*point)[1]}, 0.0, aspect)) continue;
-            ++diff[y * stride + x];
-            --diff[y * stride + x + 1];
+        if (perspectiveValid) {
+          const auto& area = *shape.area;
+          const auto& sample = shape.sample;
+          const double halfX = std::abs(area.right - area.left) * std::abs(sample.scaleX) * 0.5;
+          const double halfY = std::abs(area.top - area.bottom) * std::abs(sample.scaleY) * 0.5;
+          const double cosine = std::cos(sample.rotation);
+          const double sine = std::sin(sample.rotation);
+          const double centerX = sample.center.x;
+          const double centerY = sample.center.y;
+          for (int y = 0; y < height; ++y) {
+            const double dy = rayDy[y];
+            for (int x = 0; x < width; ++x) {
+              const double dx = rayDx[x];
+              const double dirX = cameraAxes[2][0] + dx * cameraAxes[0][0] + dy * cameraAxes[1][0];
+              const double dirY = cameraAxes[2][1] + dx * cameraAxes[0][1] + dy * cameraAxes[1][1];
+              const double dirZ = cameraAxes[2][2] + dx * cameraAxes[0][2] + dy * cameraAxes[1][2];
+              if (std::abs(dirZ) < 1.0e-7) continue;
+              const double distance = -cameraZ / dirZ;
+              if (distance < game::RPE_CAMERA_NEAR || distance > game::RPE_CAMERA_FAR) continue;
+              const double worldX = cameraX + dirX * distance;
+              const double worldY = cameraY + dirY * distance;
+              if (!std::isfinite(worldX) || !std::isfinite(worldY)) continue;
+              const double ddx = worldX - centerX;
+              const double ddy = worldY - centerY;
+              const double localX = cosine * ddx + sine * ddy;
+              const double localY = -sine * ddx + cosine * ddy;
+              if (std::abs(localX) > halfX || std::abs(localY) > halfY) continue;
+              ++diff[y * stride + x];
+              --diff[y * stride + x + 1];
+            }
           }
         }
         continue;
@@ -196,8 +253,8 @@ RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
         const auto& point = shape.points[i];
         points[i] = {stageX + stageWidth * 0.5F + static_cast<float>(point.x) * stageWidth / 1350.0F,
             stageY + stageHeight * 0.5F - static_cast<float>(point.y) * stageHeight / 900.0F};
-        points[i].x = points[i].x * width / stageWidth;
-        points[i].y = points[i].y * height / stageHeight;
+        points[i].x = points[i].x * logicalWidth / viewportWidth + padX;
+        points[i].y = points[i].y * logicalHeight / viewportHeight + padY;
         low = std::min(low, static_cast<float>(points[i].y));
         high = std::max(high, static_cast<float>(points[i].y));
       }
@@ -248,10 +305,12 @@ RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
   }
   for (std::size_t pixel = 0; pixel < count; ++pixel) {
     const auto i = pixel * 4U;
-    result.active[pixel] = covered[0][pixel];
-    result.base[i + 3] = covered[1][pixel];
-    result.aux[i] = covered[2][pixel];
-    result.aux[i + 2] = covered[1][pixel];
+    if (!skinOnly) {
+      result.active[pixel] = covered[0][pixel];
+      result.base[i + 3] = covered[1][pixel];
+      result.aux[i] = covered[2][pixel];
+      result.aux[i + 2] = covered[1][pixel];
+    }
     result.skin[i + 3] = 255;
     result.empty = result.empty && covered[2][pixel] == 0 && covered[1][pixel] == 0 &&
         covered[0][pixel] == 0;

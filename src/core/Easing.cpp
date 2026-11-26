@@ -32,21 +32,17 @@ double elasticIn(double x) {
 double bounceOut(double x) {
   constexpr double N1 = 7.5625;
   constexpr double D1 = 2.75;
-  const double xm = 1.0 - x;
-  double result;
-  if (xm < 1.0 / D1) {
-    result = N1 * xm * xm;
-  } else if (xm < 2.0 / D1) {
-    const double d = xm - 1.5 / D1;
-    result = N1 * d * d + 0.75;
-  } else if (xm < 2.5 / D1) {
-    const double d = xm - 2.25 / D1;
-    result = N1 * d * d + 0.9375;
-  } else {
-    const double d = xm - 2.625 / D1;
-    result = N1 * d * d + 0.984375;
+  if (x < 1.0 / D1) return N1 * x * x;
+  if (x < 2.0 / D1) {
+    const double d = x - 1.5 / D1;
+    return N1 * d * d + 0.75;
   }
-  return 1.0 - result;
+  if (x < 2.5 / D1) {
+    const double d = x - 2.25 / D1;
+    return N1 * d * d + 0.9375;
+  }
+  const double d = x - 2.625 / D1;
+  return N1 * d * d + 0.984375;
 }
 
 double bounceIn(double x) { return 1.0 - bounceOut(1.0 - x); }

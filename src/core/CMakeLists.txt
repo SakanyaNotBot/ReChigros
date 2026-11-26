@@ -14,7 +14,9 @@ add_library(rechigros_core STATIC
   OfficialLevelEffects.cpp
   PracticeJudgeWindows.cpp
   PrprEffect.cpp
+  RpeAnimationCurve.cpp
   RpeCamera.cpp
+  RpeEventEasing.cpp
   RpeNoiseArea.cpp
   RpeNoiseCoverage.cpp
   RpeTrajectory.cpp)

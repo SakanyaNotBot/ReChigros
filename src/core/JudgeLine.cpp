@@ -16,7 +16,7 @@
 namespace rechigros::game {
 namespace {
 constexpr double PI = 3.14159265358979323846;
-template<class T> void sortEvents(std::vector<T>& events){ std::stable_sort(events.begin(),events.end(),[](const T&a,const T&b){return a.startTime<b.startTime;}); }
+template<class T> void sortEvents(std::vector<T>& events){ const auto byStart=[](const T&a,const T&b){return a.startTime<b.startTime;};if(!std::is_sorted(events.begin(),events.end(),byStart))std::stable_sort(events.begin(),events.end(),byStart); }
 }
 
 double JudgeLine::sec2beat(double second)const noexcept{return second/(PGR_BEAT/std::max(1e-9,bpm));}
@@ -42,7 +42,14 @@ void JudgeLine::normalize(){
   sortEvents(judgeLineScaleEvents);sortEvents(judgeLineScaleXEvents);sortEvents(judgeLineScaleYEvents);sortEvents(judgeLineInclineEvents);sortEvents(judgeLineColorEvents);sortEvents(judgeLineTextEvents);sortEvents(gifEvents);
   auto sortControls=[](auto& list){std::stable_sort(list.begin(),list.end(),[](const auto&a,const auto&b){return a.y<b.y;});};
   sortControls(noteAlphaControls);sortControls(noteScaleControls);sortControls(noteXControls);sortControls(noteYControls);sortControls(noteSkewControls);sortControls(noteJudgeAreaControls);
-  EventUtils::initSpeedEvents(speedEvents);for(auto& layer:speedEventLayers)EventUtils::initSpeedEvents(layer);
+  const auto prepareSpeed=[this](auto& events){
+    EventUtils::initSpeedEvents(events);
+    if(rpeDialect!=RpeDialect::Auto&&!events.empty()&&events.front().startTime<0.0){
+      const double zero=EventUtils::getFloorPosition(0.0,events);
+      if(std::isfinite(zero)&&zero!=0.0)for(auto& event:events)event.floorPosition-=zero;
+    }
+  };
+  prepareSpeed(speedEvents);for(auto& layer:speedEventLayers)prepareSpeed(layer);
 }
 void JudgeLine::initSpeedEventsPhi()noexcept{
   if(speedEvents.empty())return;
@@ -88,11 +95,17 @@ JudgeLine::State JudgeLine::fillState(double second,float aspect){
       if(!std::isfinite(ly))ly=0.0F;
       cx+=lx;
       cy+=ly;
-      const float layerAlpha=static_cast<float>(EventUtils::getEventVal(beat,layer.judgeLineDisappearEvents,layer.curDisappear));
-      alphaSum+=std::isfinite(layerAlpha)?layerAlpha:0.0F;
+      const double layerAlpha=EventUtils::getEventVal(beat,layer.judgeLineDisappearEvents,layer.curDisappear);
+      if(std::isfinite(layerAlpha)){
+        if(rpeDialect==RpeDialect::Legacy){
+          alphaSum=static_cast<float>(std::trunc(static_cast<double>(alphaSum)+layerAlpha));
+        }else{
+          alphaSum+=static_cast<float>(layerAlpha);
+        }
+      }
     }
     rotate=invertRotation?-rotateSum:rotateSum;
-    alpha=alphaSum;
+    alpha=rpeDialect==RpeDialect::Legacy?alphaSum/255.0F:alphaSum;
   }else{
     rotate=static_cast<float>(EventUtils::getEventVal(beat,judgeLineRotateEvents,curRotate_));
     if(invertRotation)rotate=-rotate;
@@ -125,9 +138,13 @@ JudgeLine::State JudgeLine::fillState(double second,float aspect){
   if(!std::isfinite(sy))sy=1.0F;
 
   float inclineSinr=std::numeric_limits<float>::quiet_NaN();
+  float inclineRadians=std::numeric_limits<float>::quiet_NaN();
   if(!judgeLineInclineEvents.empty()){
     const double angle=EventUtils::getEventVal(beat,judgeLineInclineEvents,curIncline_);
-    if(std::isfinite(angle))inclineSinr=static_cast<float>(std::sin(angle));
+    if(std::isfinite(angle)){
+      inclineSinr=static_cast<float>(std::sin(angle));
+      inclineRadians=static_cast<float>(angle);
+    }
   }
 
   float r=PERFECT_COLOR[0];
@@ -172,10 +189,11 @@ JudgeLine::State JudgeLine::fillState(double second,float aspect){
   state.rotateDeg=rotate;
   state.xNorm=static_cast<float>(cx+0.5);
   state.yNorm=static_cast<float>(0.5-cy);
-  state.alpha=alpha;
+  state.alpha=rpeDialect!=RpeDialect::Auto?std::min(alpha,1.0F):alpha;
   state.scaleX=sx;
   state.scaleY=sy;
   state.inclineSinr=inclineSinr;
+  state.inclineRadians=inclineRadians;
   state.colorR=r;
   state.colorG=g;
   state.colorB=b;
@@ -184,9 +202,8 @@ JudgeLine::State JudgeLine::fillState(double second,float aspect){
   state.text=std::move(resolvedText);
   state.hasColorEvent=hasColorEvent;
   state.gifPosition=resolvedGifPosition;
-  // A negative alpha in [-1,-2) is the authored "hide" encoding; other negatives only carry
-  // their integer part as metadata for chart extensions.
-  if(state.alpha<0.0F&&static_cast<int>(std::floor(-state.alpha))==1)state.hideLine=state.hideNotes=true;
+  if(state.alpha<0.0F&&(rpeDialect!=RpeDialect::Auto
+      ||static_cast<int>(std::floor(-state.alpha))==1))state.hideLine=state.hideNotes=true;
   lastState_=state;lastStateTimeSec_=second;return state;
 }
 float JudgeLine::calcNoteControl(float height,int type,float fallback)const noexcept{
@@ -237,6 +254,22 @@ void Chart::prepareRuntime(){
   blockWindowTimeSec_=-1.0e300;blockWindowReady_=false;
   const bool official=formatVersion>0;
   for(std::size_t i=0;i<judgeLineList.size();++i){auto& line=*judgeLineList[i];line.index=static_cast<int>(i);line.bpmTimeline=bpmTimeline;line.resolveFather(judgeLineList);}
+  // Each ancestor chain is visited once; the edge closing a cycle is detached before sampling.
+  std::vector<std::uint8_t> fatherState(judgeLineList.size(),0);
+  std::vector<JudgeLine*> fatherPath;
+  for(auto& line:judgeLineList){
+    JudgeLine* current=line.get();
+    while(current!=nullptr&&fatherState[static_cast<std::size_t>(current->index)]==0){
+      fatherState[static_cast<std::size_t>(current->index)]=1;
+      fatherPath.push_back(current);
+      current=current->fatherLine;
+    }
+    if(current!=nullptr&&fatherState[static_cast<std::size_t>(current->index)]==1&&!fatherPath.empty()){
+      fatherPath.back()->fatherLine=nullptr;
+    }
+    for(const auto* member:fatherPath)fatherState[static_cast<std::size_t>(member->index)]=2;
+    fatherPath.clear();
+  }
   struct LineRuntimeData{
     std::vector<Note*> allNotes;
     std::vector<Note*> visibleNotes;

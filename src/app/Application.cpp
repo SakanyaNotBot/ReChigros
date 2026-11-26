@@ -1894,6 +1894,7 @@ void Application::handleEvent(const SDL_Event& event, bool& running) {
 
 void Application::handleKeyDown(const SDL_Event& event) {
   const SDL_Keycode key = event.key.key;
+  if (key == SDLK_AC_BACK && app_->screen == Screen::Detail && closeDetailSettings()) return;
   if (key == SDLK_F11) {
     const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
     SDL_SetWindowFullscreen(window_, (flags & SDL_WINDOW_FULLSCREEN) == 0);
@@ -1914,7 +1915,9 @@ void Application::handleKeyDown(const SDL_Event& event) {
       }
       case Screen::Calibration: break; // Handled by the screen itself.
       case Screen::Library: navigateTo(*app_, Screen::Home); break;
-      case Screen::Detail: navigateTo(*app_, Screen::Library); break;
+      case Screen::Detail:
+        if (!closeDetailSettings()) navigateTo(*app_, Screen::Library);
+        break;
       case Screen::Result: gameQuitToMenu(*app_); break;
       default: break;
     }

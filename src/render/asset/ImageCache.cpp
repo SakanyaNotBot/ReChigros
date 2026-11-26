@@ -277,7 +277,8 @@ Image decodeImage(const std::filesystem::path& path) {
   const auto bytes = platform::readBinaryFile(path);
   if (bytes.empty()) return {};
   const auto hash = sourceHash(bytes);
-  const auto key = path.generic_string();
+  const auto utf8 = path.generic_u8string();
+  const std::string key(utf8.begin(), utf8.end());
   auto lock = pathLock(key);
   std::lock_guard<std::mutex> guard(*lock);
   if (Image cached = readCachedImage(path, hash); cached.valid()) return cached;

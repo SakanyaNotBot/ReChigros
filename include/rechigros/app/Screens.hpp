@@ -34,6 +34,8 @@ void startAdhocReplay(AppContext& context, const std::filesystem::path& chartFil
 void drawHomeScreen(AppContext& context);
 void drawLibraryScreen(AppContext& context);
 void drawDetailScreen(AppContext& context);
+// Discards the open per-chart settings draft; returns true when it consumed a close action.
+bool closeDetailSettings();
 void drawSettingsScreen(AppContext& context);
 // Loads the chart the recording page describes, so the page can start a render without a play
 // session having been started first. Returns false when the chart cannot be loaded.

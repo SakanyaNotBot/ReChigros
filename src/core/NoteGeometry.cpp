@@ -78,11 +78,60 @@ float sanitizeJudgeArea(float area) noexcept {
   return std::max(1e-4F, area);
 }
 
+RpeNotePlacement resolveRpeNotePlacement(const Note& note, const JudgeLine& line,
+    double lineFloorPosition, double lineBpm, double scrollSpeed,
+    float stageWidth, float stageHeight, float inclineRadians, bool holdStarted) noexcept {
+  RpeNotePlacement placement;
+  if (!(stageWidth > 1e-6F) || !(stageHeight > 1e-6F)) return placement;
+  const double bpm = lineBpm > 0.0 ? lineBpm : 120.0;
+  const double base = (note.floorPosition - lineFloorPosition) * PGR_HEIGHT
+      * (PGR_BEAT / bpm) * RPE_HEIGHT;
+  const double distance = (note.isHold && holdStarted ? 0.0 : base) + note.yOffset * RPE_HEIGHT;
+  placement.controlHeight = static_cast<float>(distance);
+  const bool parented = line.father >= 0;
+  const double scaleX = parented ? std::max(stageWidth / RPE_WIDTH, stageHeight / RPE_HEIGHT)
+      : stageWidth / RPE_WIDTH;
+  const double scaleY = parented ? scaleX : stageHeight / RPE_HEIGHT;
+  const double speed = note.speed * scrollSpeed;
+  const double rawX = note.positionX * static_cast<double>(PGR_WIDTH) * RPE_WIDTH;
+  const float pos = note.isHold ? 1.0F
+      : line.calcNoteControl(placement.controlHeight, JudgeLine::NOTE_CTRL_X, 1.0F);
+  const float y = note.isHold ? 1.0F
+      : line.calcNoteControl(placement.controlHeight, JudgeLine::NOTE_CTRL_Y, 1.0F);
+  double horizontal = rawX * pos;
+  if (!note.isHold && std::isfinite(inclineRadians) && std::abs(inclineRadians) > 0.01 * PI / 180.0) {
+    horizontal -= std::tan(rawX / 675.0 * inclineRadians) * distance * speed
+        * (note.isAbove ? 1.0 : -1.0);
+  }
+  placement.baseDistancePx = static_cast<float>(base * speed * scaleY);
+  placement.distancePx = static_cast<float>(distance * speed * y * scaleY);
+  placement.alongLinePx = static_cast<float>(horizontal * scaleX);
+  placement.sizeControl = note.isHold ? 1.0F
+      : line.calcNoteControl(placement.controlHeight, JudgeLine::NOTE_CTRL_SCALE, 1.0F);
+  placement.alphaControl = line.calcNoteControl(placement.controlHeight, JudgeLine::NOTE_CTRL_ALPHA, 1.0F);
+  if (!note.isHold) {
+    const float skew = line.calcNoteControl(placement.controlHeight, JudgeLine::NOTE_CTRL_SKEW, 0.0F);
+    placement.shear = static_cast<float>(std::tan(rawX * skew * PI / 180.0));
+  }
+  return placement;
+}
+
 NoteGeometry resolveNoteGeometry(const Note& note, const JudgeLine& line, float stateInclineSinr,
     double lineFloorPosition, double lineBpm, double scrollSpeed,
-    float stageWidth, float stageHeight) {
+    float stageWidth, float stageHeight, float inclineRadians) {
   NoteGeometry geometry;
   if (!(stageHeight > 1e-6F)) return geometry;
+  if (line.rpeDialect == RpeDialect::Next && !note.isHold) {
+    const auto placement = resolveRpeNotePlacement(note, line, lineFloorPosition, lineBpm,
+        scrollSpeed, stageWidth, stageHeight, inclineRadians, false);
+    geometry.baseDistancePx = placement.baseDistancePx;
+    geometry.transYPx = note.yOffset * stageHeight;
+    geometry.controlHeight = placement.controlHeight;
+    geometry.visualDistancePx = placement.distancePx;
+    geometry.inclineValue = 1.0F;
+    geometry.alongLineOffsetPx = placement.alongLinePx;
+    return geometry;
+  }
   const auto stageAspect = stageWidth / stageHeight;
   const auto bpm = lineBpm > 0.0 ? lineBpm : 120.0;
   const auto speed = static_cast<double>(controlSpeed(note, scrollSpeed));
@@ -178,6 +227,25 @@ HoldHeadEffectPose resolveHoldHeadEffectPose(const Note& note, const JudgeLine& 
 HoldHeadEffectPose resolveNoteHeadEffectPose(const Note& note, const JudgeLine& line,
     const JudgeLine::State& state, double timeSec, double scrollSpeed,
     float stageX, float stageY, float stageWidth, float stageHeight) noexcept {
+  if (line.rpeDialect == RpeDialect::Next && !note.isHold && stageHeight > 1e-6F) {
+    const auto placement = resolveRpeNotePlacement(note, line, state.floorPosition, line.bpm,
+        scrollSpeed, stageWidth, stageHeight, state.inclineRadians, false);
+    const float lineX = stageX + state.xNorm * stageWidth;
+    const float lineY = stageY + state.yNorm * stageHeight;
+    const double radians = static_cast<double>(state.rotateDeg) * PI / 180.0;
+    const float cosLine = static_cast<float>(std::cos(radians));
+    const float sinLine = static_cast<float>(std::sin(radians));
+    const float noteX = lineX + placement.alongLinePx * cosLine;
+    const float noteY = lineY + placement.alongLinePx * sinLine;
+    const float dirX = note.isAbove ? sinLine : -sinLine;
+    const float dirY = note.isAbove ? -cosLine : cosLine;
+    HoldHeadEffectPose pose;
+    pose.valid = true;
+    pose.x = noteX + placement.distancePx * dirX;
+    pose.y = noteY + placement.distancePx * dirY;
+    pose.rotationDeg = state.rotateDeg + (note.isAbove ? 0.0F : 180.0F);
+    return pose;
+  }
   return resolveHeadEffectPose(note, line, state, timeSec, scrollSpeed,
       stageX, stageY, stageWidth, stageHeight, false);
 }

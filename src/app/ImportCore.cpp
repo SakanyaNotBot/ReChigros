@@ -3,6 +3,7 @@
 #include "rechigros/app/ChartLibrary.hpp"
 #include "rechigros/app/InfoFile.hpp"
 #include "rechigros/app/Replay.hpp"
+#include "rechigros/chart/RpePackage.hpp"
 #include "rechigros/platform/Archive.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 #include "rechigros/render/asset/ImageCache.hpp"
@@ -293,17 +294,31 @@ ImportOutcome importLooseChartFiles(ChartLibrary& library,
   std::filesystem::create_directories(staging, error);
   if (error) return {false, "处理压缩包失败：无法创建临时目录", {}};
 
-  // The staging names are fixed by role. The song name is taken from the chart metadata,
-  // with the audio file name as the fallback used by charts that carry no metadata block.
+  try {
+    for (const auto& relative : chart::collectRpeAssets(chartFile)) {
+      const auto target = staging / relative;
+      std::filesystem::create_directories(target.parent_path());
+      std::filesystem::copy_file(chartFile.parent_path() / relative, target);
+    }
+  } catch (const std::exception& exception) {
+    platform::removeRecursively(staging);
+    return {false, failureMessage("收集谱面资源失败：", exception), {}};
+  }
+
+  // Role files share the chart directory with authored resources and use a free filename.
+  // Metadata chooses the selected audio and illustration explicitly.
   const auto meta = readInfoFromChartFile(chartFile);
   ChartInfo info;
   info.name = meta.name.empty() ? platform::pathToUtf8(musicFile.stem()) : meta.name;
   bool copyFailed = false;
   const auto copy = [&](const std::filesystem::path& source, const char* stem) {
-    const auto target = staging / (std::string(stem) + source.extension().string());
+    const auto extension = source.extension().string();
+    auto target = staging / (std::string(stem) + extension);
+    for (unsigned suffix = 1; std::filesystem::exists(target); ++suffix) {
+      target = staging / (std::string(stem) + "-" + std::to_string(suffix) + extension);
+    }
     std::error_code copyError;
-    std::filesystem::copy_file(source, target,
-        std::filesystem::copy_options::overwrite_existing, copyError);
+    std::filesystem::copy_file(source, target, std::filesystem::copy_options::none, copyError);
     if (copyError) copyFailed = true;
     return target;
   };

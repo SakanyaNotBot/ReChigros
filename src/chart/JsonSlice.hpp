@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <cctype>
 #include <cstddef>
 #include <string>
@@ -8,21 +10,58 @@
 #include <utility>
 #include <vector>
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rechigros::chart::json_slice {
 
 inline bool skipString(std::string_view text, std::size_t& index) {
   if (index >= text.size() || text[index] != '"') return false;
   ++index;
   while (index < text.size()) {
-    const char character = text[index];
-    if (character == '\\') {
-      index += 2;
-      continue;
-    }
-    if (character == '"') return true;
-    ++index;
+    const auto quote = text.find('"', index);
+    if (quote == std::string_view::npos) { index = text.size(); return false; }
+    auto escapes = quote;
+    while (escapes > index && text[escapes - 1] == '\\') --escapes;
+    if ((quote - escapes) % 2 == 0) { index = quote; return true; }
+    index = quote + 1;
   }
   return false;
+}
+
+inline std::size_t nextStructural(std::string_view text, std::size_t index) {
+  while (text.size() - index >= 16) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t*>(text.data() + index));
+    auto matches = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('{')), vceqq_u8(bytes, vdupq_n_u8('}')));
+    matches = vorrq_u8(matches, vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('[')), vceqq_u8(bytes, vdupq_n_u8(']'))));
+    matches = vorrq_u8(matches, vceqq_u8(bytes, vdupq_n_u8('"')));
+    const auto words = vreinterpretq_u64_u8(matches);
+    const auto first = vgetq_lane_u64(words, 0);
+    const auto second = vgetq_lane_u64(words, 1);
+    if (first != 0) return index + std::countr_zero(first) / 8;
+    if (second != 0) return index + 8 + std::countr_zero(second) / 8;
+#elif defined(__SSE2__) || defined(_M_X64)
+    const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + index));
+    auto matches = _mm_or_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8('{')), _mm_cmpeq_epi8(bytes, _mm_set1_epi8('}')));
+    matches = _mm_or_si128(matches, _mm_or_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8('[')), _mm_cmpeq_epi8(bytes, _mm_set1_epi8(']'))));
+    matches = _mm_or_si128(matches, _mm_cmpeq_epi8(bytes, _mm_set1_epi8('"')));
+    const auto mask = static_cast<unsigned>(_mm_movemask_epi8(matches));
+    if (mask != 0) return index + std::countr_zero(mask);
+#else
+    break;
+#endif
+    index += 16;
+  }
+  while (index < text.size()) {
+    const char c = text[index];
+    if (c == '{' || c == '}' || c == '[' || c == ']' || c == '"') return index;
+    ++index;
+  }
+  return index;
 }
 
 inline bool skipValue(std::string_view text, std::size_t& index) {
@@ -38,6 +77,8 @@ inline bool skipValue(std::string_view text, std::size_t& index) {
   if (text[index] == '{' || text[index] == '[') {
     int depth = 0;
     while (index < text.size()) {
+      index = nextStructural(text, index);
+      if (index == text.size()) return false;
       const char character = text[index];
       if (character == '"') {
         if (!skipString(text, index)) return false;
@@ -145,6 +186,33 @@ inline bool splitArray(std::string_view text, std::size_t begin, std::size_t end
     if (index < closing) return false;
   }
   return true;
+}
+
+template<class Visitor>
+inline bool forEachMember(std::string_view text, Visitor&& visitor) {
+  std::size_t index = 0;
+  const auto spaces = [&]() {
+    while (index < text.size() && std::isspace(static_cast<unsigned char>(text[index]))) ++index;
+  };
+  spaces();
+  if (index == text.size() || text[index++] != '{') return false;
+  for (;;) {
+    spaces();
+    if (index == text.size()) return false;
+    if (text[index] == '}') return true;
+    const auto keyStart = index;
+    if (!skipString(text, index)) return false;
+    const auto keyEnd = index++;
+    spaces();
+    if (index == text.size() || text[index++] != ':') return false;
+    spaces();
+    const auto begin = index;
+    if (!skipValue(text, index)) return false;
+    visitor(text.substr(keyStart + 1, keyEnd - keyStart - 1), begin, index);
+    spaces();
+    if (index < text.size() && text[index] == ',') { ++index; continue; }
+    return index < text.size() && text[index] == '}';
+  }
 }
 
 inline std::string buildSkeleton(std::string_view text,

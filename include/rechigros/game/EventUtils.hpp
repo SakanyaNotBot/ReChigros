@@ -21,6 +21,10 @@ double applyEasing(double progress, const LineEvent& event) noexcept;
 double applyEasing(double progress, const MoveEvent& event) noexcept;
 double applyEasing(double progress, const ColorEvent& event) noexcept;
 
+// Samples a trajectory event on its axis, applying the cropped domain, per-axis offsets
+// and the inst pin. The result is in the event's normalized units (trajectoryScale applied).
+double rpeTrajectoryAxisValue(const LineEvent& event, double progress) noexcept;
+
 double getEventVal(double time, const std::vector<LineEvent>& events) noexcept;
 double getEventVal(double time, const std::vector<LineEvent>& events, EventCursor& cursor) noexcept;
 double getMoveEventVal1(double time, const std::vector<MoveEvent>& events) noexcept;

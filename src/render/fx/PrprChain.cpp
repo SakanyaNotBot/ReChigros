@@ -36,6 +36,10 @@ std::string lowercase(std::string text) {
   return text;
 }
 
+bool isWordChar(char character) {
+  return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
+}
+
 bool portablePrSource(const game::PrprEffect& effect) {
   const std::string source = lowercase(effect.sourceName);
   return source.find("_pr.glsl") != std::string::npos
@@ -123,19 +127,10 @@ void main() {
 )";
 
 void setUniformArray(gl::ShaderProgram& program, const std::string& name,
-    const std::vector<float>& values) {
+    const std::vector<float>& values, bool raw) {
   const int location = program.uniform(name.c_str());
   if (location < 0 || values.empty()) return;
-  float adjusted[4]{values[0], values.size() > 1 ? values[1] : 0.0F,
-      values.size() > 2 ? values[2] : 0.0F, values.size() > 3 ? values[3] : 0.0F};
-  if (values.size() == 4) {
-    const bool byteColor = name == "color" || name.ends_with("Color")
-        || std::any_of(values.begin(), values.end(), [](float value) { return std::abs(value) > 1.0F; });
-    if (byteColor && std::any_of(values.begin(), values.end(),
-            [](float value) { return std::abs(value) > 1.0F; })) {
-      for (float& value : adjusted) value /= 255.0F;
-    }
-  }
+  const std::array<float, 4> adjusted = normaliseRpeUniformVec4(name, values, !raw);
   const int type = program.uniformType(name.c_str());
   if (type == GL_INT || type == GL_BOOL || type == GL_SAMPLER_2D) {
     glUniform1i(location, static_cast<int>(adjusted[0]));
@@ -277,6 +272,45 @@ UniformDefaults parseUniformDefaults(const std::string& source) {
     defaults.emplace(name, std::move(values));
   }
   return defaults;
+}
+
+bool rpeShaderPortable(std::string_view source) {
+  return gl::declaresRpeScreenTexture(source);
+}
+
+bool rpeShaderBuiltinMarker(std::string_view source) {
+  constexpr std::string_view kMarker = "// @rpen-builtin";
+  std::size_t lineStart = 0;
+  while (lineStart <= source.size()) {
+    std::size_t lineEnd = source.find('\n', lineStart);
+    if (lineEnd == std::string_view::npos) lineEnd = source.size();
+    std::string_view line = source.substr(lineStart, lineEnd - lineStart);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.compare(0, kMarker.size(), kMarker) == 0 &&
+        (line.size() == kMarker.size() || !isWordChar(line[kMarker.size()]))) {
+      return true;
+    }
+    if (lineEnd == source.size()) break;
+    lineStart = lineEnd + 1;
+  }
+  return false;
+}
+
+std::array<float, 4> normaliseRpeUniformVec4(const std::string& name,
+    const std::vector<float>& values, bool builtin) {
+  std::array<float, 4> adjusted{!values.empty() ? values[0] : 0.0F,
+      values.size() > 1 ? values[1] : 0.0F,
+      values.size() > 2 ? values[2] : 0.0F,
+      values.size() > 3 ? values[3] : 0.0F};
+  if (builtin && values.size() == 4) {
+    const bool overOne = std::any_of(values.begin(), values.end(),
+        [](float value) { return std::abs(value) > 1.0F; });
+    const bool byteColor = name == "color" || name.ends_with("Color") || overOne;
+    if (byteColor && overOne) {
+      for (float& value : adjusted) value /= 255.0F;
+    }
+  }
+  return adjusted;
 }
 
 const UniformDefaults& rpeUniformDefaults() {
@@ -489,7 +523,7 @@ void PrprChain::setAuxTextures(gl::Texture* glitchMap, gl::Texture* glitchDogMap
 
 void PrprChain::prepare(const std::filesystem::path& assetRoot,
     const std::unordered_map<std::string, std::string>& chartSources,
-    const std::vector<game::PrprEffect>& effects) {
+    const std::vector<game::PrprEffect>& effects, game::RpeDialect dialect) {
   assetRoot_ = assetRoot;
   programs_.clear();
 
@@ -537,11 +571,15 @@ void PrprChain::prepare(const std::filesystem::path& assetRoot,
     std::string source;
     // A pack may reference its own shader with or without the leading slash the format
     // allows, so both spellings are tried before falling back to the bundled presets.
+    // A chart-provided source is user code even when its name matches a bundled preset.
+    bool userSource = false;
     if (const auto it = chartSources.find(authoredName); it != chartSources.end()) {
       source = it->second;
+      userSource = true;
     } else if (authoredName.size() > 1 && authoredName.front() == '/') {
       if (const auto it = chartSources.find(authoredName.substr(1)); it != chartSources.end()) {
         source = it->second;
+        userSource = true;
       }
     }
     if (source.empty() && portable) {
@@ -576,6 +614,8 @@ void PrprChain::prepare(const std::filesystem::path& assetRoot,
 
     auto program = std::make_unique<Program>();
     program->defaults = parseUniformDefaults(source);
+    program->rawUniforms = dialect == game::RpeDialect::Next && userSource
+        && rpeShaderPortable(source) && !rpeShaderBuiltinMarker(source);
     if (!key.starts_with("official_")) {
       for (const auto& [name, values] : rpeUniformDefaults()) {
         program->defaults.emplace(name, values);
@@ -672,10 +712,10 @@ void PrprChain::applyPass(const game::PrprEffect& effect, Program& program, gl::
   glActiveTexture(GL_TEXTURE0);
 
   for (const auto& [name, values] : program.defaults) {
-    setUniformArray(shader, name, values);
+    setUniformArray(shader, name, values, program.rawUniforms);
   }
   for (const auto& [name, variable] : effect.variables) {
-    setUniformArray(shader, name, variable.evaluate(chartTimeSec));
+    setUniformArray(shader, name, variable.evaluate(chartTimeSec), program.rawUniforms);
   }
 
   FullscreenQuad::instance().draw();
@@ -758,10 +798,10 @@ void PrprChain::applyPassScissored(const game::PrprEffect& effect, Program& prog
   glActiveTexture(GL_TEXTURE0);
 
   for (const auto& [name, values] : program.defaults) {
-    setUniformArray(shader, name, values);
+    setUniformArray(shader, name, values, program.rawUniforms);
   }
   for (const auto& [name, variable] : effect.variables) {
-    setUniformArray(shader, name, variable.evaluate(chartTimeSec));
+    setUniformArray(shader, name, variable.evaluate(chartTimeSec), program.rawUniforms);
   }
 
   FullscreenQuad::instance().draw();

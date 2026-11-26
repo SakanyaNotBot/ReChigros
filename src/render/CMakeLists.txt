@@ -35,6 +35,8 @@ add_library(rechigros_render STATIC
   fx/PauseBackdropPass.cpp
   fx/PrprChain.cpp
   fx/RpeNoisePass.cpp
+  fx/RpeNoiseShader.cpp
+  fx/RpeNoiseCompatibility.cpp
   fx/RpeNoiseMaterial.cpp
   scene/BackgroundBlur.cpp
   scene/PauseHudBlur.cpp

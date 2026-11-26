@@ -10,6 +10,7 @@
 #include "rechigros/game/GameplaySession.hpp"
 #include "rechigros/game/PracticeJudgeWindows.hpp"
 #include "rechigros/game/PlayResult.hpp"
+#include "rechigros/game/RpeCompatibility.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -38,10 +39,18 @@ struct PlaySetup {
   std::string songName;
   std::string difficulty;
   std::filesystem::path chartFile;
+  std::filesystem::path chartRoot;
   std::filesystem::path musicFile;
   std::filesystem::path bgFile;
   int chartOffsetMs{};
   int audioOffsetMs{};
+  // Per-chart RPE dialect the run is parsed under. It is part of the chart cache identity, so a
+  // change re-parses instead of reusing a chart built for the other dialect.
+  game::RpeDialect rpeDialect{game::RpeDialect::Auto};
+  // Per-chart attach-UI correction. Applied to the loaded chart at run start so a toggle takes
+  // effect without re-parsing; only meaningful when the pack declared it.
+  bool useAttachUiFix{true};
+  bool hasUseAttachUiFix{};
   bool practice{};
   bool replayMode{};
   std::filesystem::path replayFile;

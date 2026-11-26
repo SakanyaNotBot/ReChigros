@@ -11,6 +11,7 @@
 #include <future>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 
 namespace rechigros::app {
@@ -29,6 +30,22 @@ std::string readHead(const std::filesystem::path& file, std::size_t maximum) {
   input.read(head.data(), static_cast<std::streamsize>(head.size()));
   head.resize(static_cast<std::size_t>(input.gcount()));
   return head;
+}
+
+// Moves one extracted entry out of a wrapper directory. A freshly written file can be held for
+// a moment by another process, which makes the move fail with a transient access/sharing error;
+// a few short retries absorb that without abandoning the fold. Only the move is retried, and the
+// total wait is bounded so an import never stalls on it.
+bool moveChildWithRetry(const std::filesystem::path& from, const std::filesystem::path& to) {
+  std::error_code error;
+  for (int attempt = 0;; ++attempt) {
+    std::filesystem::rename(from, to, error);
+    if (!error) return true;
+    const bool transient = error == std::errc::permission_denied
+        || error == std::errc::device_or_resource_busy;
+    if (!transient || attempt >= 3) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
 }
 
 bool foldSingleWrapperDirectory(const std::filesystem::path& root) {
@@ -54,18 +71,23 @@ bool foldSingleWrapperDirectory(const std::filesystem::path& root) {
   for (const auto& child : children) {
     if (std::filesystem::exists(root / child.filename(), error)) return false;
   }
+  // Entries are moved one at a time; a move that still fails after its retries leaves the
+  // remaining entries inside the wrapper, so nothing is dropped or overwritten.
   for (const auto& child : children) {
-    std::filesystem::rename(child, root / child.filename(), error);
-    if (error) return false;
+    if (!moveChildWithRetry(child, root / child.filename())) return false;
   }
   std::filesystem::remove(wrapper, error);
   return !error;
 }
 
-void foldSingleWrapperDirectories(const std::filesystem::path& root) {
+} // namespace
+
+void ChartLibrary::foldWrapperDirectories(const std::filesystem::path& root) {
   for (int depth = 0; depth < 32 && foldSingleWrapperDirectory(root); ++depth) {
   }
 }
+
+namespace {
 
 std::string relativize(const std::filesystem::path& base, const std::filesystem::path& file) {
   std::error_code error;
@@ -412,6 +434,7 @@ DetectedPack detectPack(const std::filesystem::path& root,
   // Resolve the references the metadata file declares; when a declared path does not exist,
   // look for the file by name and then for any matching file beside the metadata file.
   bool infoHasBg = false;
+  bool infoHasMusic = false;
   if (!pack.infoFile.empty()) {
     const auto info = readInfoFile(pack.infoFile);
     const auto infoDir = pack.infoFile.parent_path();
@@ -429,10 +452,14 @@ DetectedPack detectPack(const std::filesystem::path& root,
     const auto musicFromInfo = resolveRelative(infoDir, info.music);
     if (!musicFromInfo.empty() && platform::fileExists(musicFromInfo)) {
       pack.musicFile = musicFromInfo;
+      infoHasMusic = true;
     } else if (!musicFromInfo.empty()) {
       auto found = findByInfoName(root, info.music, isAudioCandidate);
       if (found.empty()) found = findPackAudio(root, infoDir);
-      if (!found.empty()) pack.musicFile = found;
+      if (!found.empty()) {
+        pack.musicFile = found;
+        infoHasMusic = true;
+      }
     }
 
     const auto bgFromInfo = resolveRelative(infoDir, info.illustration);
@@ -469,13 +496,14 @@ DetectedPack detectPack(const std::filesystem::path& root,
       }
     }
 
-    if (pack.musicFile.empty() || !platform::fileExists(pack.musicFile)) {
+    // The chart's own music reference outranks a name-based guess when the info file did
+    // not declare a track, so a custom hit sound is not mistaken for the song.
+    if (!infoHasMusic) {
       const auto musicFromMeta = resolveRelative(chartDir, meta.music);
       if (!musicFromMeta.empty() && platform::fileExists(musicFromMeta)) {
         pack.musicFile = musicFromMeta;
       } else if (!musicFromMeta.empty()) {
         auto found = findByInfoName(root, meta.music, isAudioCandidate);
-        if (found.empty()) found = findPackAudio(root, chartDir);
         if (!found.empty()) pack.musicFile = found;
       }
     }
@@ -652,6 +680,7 @@ std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& i
 
   const auto infoFile = findInfoFile(root);
   ChartInfo info = infoFile.empty() ? ChartInfo{} : readInfoFile(infoFile);
+  const bool infoDeclaredMusic = !info.music.empty();
 
   auto chartFile = resolveRelative(root, info.chart);
   if (!chartFile.empty() && !platform::fileExists(chartFile)) chartFile.clear();
@@ -715,6 +744,19 @@ std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& i
     fill(info.illustrator, meta.illustrator);
     fill(info.music, meta.music);
     fill(info.illustration, meta.illustration);
+    // When the info file left the track out, the chart's own music reference outranks the
+    // generic audio scan so a custom hit sound is not mistaken for the song.
+    if (!infoDeclaredMusic && !meta.music.empty()) {
+      auto metaMusic = resolveRelative(root, meta.music);
+      if (metaMusic.empty() || !platform::fileExists(metaMusic)) {
+        metaMusic = findByInfoNameIn(listing(), meta.music, isAudioCandidate);
+      }
+      if (!metaMusic.empty() && platform::fileExists(metaMusic)) {
+        musicFile = metaMusic;
+        info.music = relativize(root, metaMusic);
+        needsWrite = true;
+      }
+    }
   }
   if (info.name.empty()) {
     info.name = chartFile.empty() ? id : platform::pathToUtf8(chartFile.stem());
@@ -766,7 +808,7 @@ ChartLibrary::ImportResult ChartLibrary::importZip(const std::filesystem::path& 
   if (error) throw std::runtime_error("Cannot create import directory");
   try {
     platform::extractArchive(archive, temporary);
-    foldSingleWrapperDirectories(temporary);
+    foldWrapperDirectories(temporary);
     return installDirectory(temporary, id, platform::pathToUtf8(archive.stem()), requireComplete);
   } catch (...) {
     platform::removeRecursively(temporary);
@@ -796,7 +838,7 @@ ChartLibrary::ImportResult ChartLibrary::importDirectory(const std::filesystem::
         std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
         error);
     if (error) throw std::runtime_error("Cannot copy chart directory");
-    foldSingleWrapperDirectories(temporary);
+    foldWrapperDirectories(temporary);
     return installDirectory(temporary, id, platform::pathToUtf8(absolute.filename()), false);
   } catch (...) {
     platform::removeRecursively(temporary);
@@ -884,6 +926,35 @@ bool ChartLibrary::updateInfo(const std::string& id, const std::string& name,
   info.hasChartOffset = true;
   if (!writeInfoJson(record->rootDir / "info.json", info)) return false;
   invalidate();
+  return true;
+}
+
+bool ChartLibrary::updateLocalSettings(const std::string& id, int chartOffsetMs,
+    const std::string& rpeDialect, std::optional<bool> useAttachUiFix) {
+  finishWarmUp();
+  auto record = loadRecordInternal(id);
+  if (!record) return false;
+  // Only the per-chart play settings change; the name, difficulty and credits already resolved
+  // into `info` are written back untouched.
+  auto info = record->info;
+  info.chartOffsetMs = chartOffsetMs;
+  info.hasChartOffset = true;
+  info.rpeDialect = rpeDialect;
+  if (useAttachUiFix.has_value()) {
+    info.useAttachUiFix = *useAttachUiFix;
+    info.hasUseAttachUiFix = true;
+  }
+  if (!writeInfoJson(record->rootDir / "info.json", info)) return false;
+  // Refresh the cached record in place so the detail page and the next run see the new values
+  // without rescanning the whole library.
+  if (loaded_) {
+    for (auto& indexed : records_) {
+      if (indexed.id != id) continue;
+      indexed.info = info;
+      indexed.chartOffsetMs = info.chartOffsetMs;
+      break;
+    }
+  }
   return true;
 }
 

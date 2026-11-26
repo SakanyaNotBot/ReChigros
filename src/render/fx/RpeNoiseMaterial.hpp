@@ -61,7 +61,9 @@ struct RpeNoiseCoverage {
 RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
     const std::vector<game::RpeNoiseArea>& areas, const std::string& layerId, double seconds,
     float stageX, float stageY, float stageWidth, float stageHeight, bool singleInversion,
-    const game::RpeCameraFrame* camera, float cameraViewScale);
+    const game::RpeCameraFrame* camera, float cameraViewScale,
+    int padX = 0, int padY = 0, bool skinOnly = false,
+    float viewportWidth = 0.0F, float viewportHeight = 0.0F);
 
 class RpeNoiseMaterial final {
 public:

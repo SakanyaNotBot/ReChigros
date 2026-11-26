@@ -6,6 +6,7 @@
 
 #include "rechigros/audio/AudioEngine.hpp"
 #include "rechigros/chart/ChartLoader.hpp"
+#include "rechigros/chart/RpePackage.hpp"
 #include "rechigros/platform/AssetManager.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 #include "rechigros/game/GameConstants.hpp"
@@ -1626,15 +1627,19 @@ std::unique_ptr<game::Chart> gCachedChart;
 std::string gCachedChartKey;
 std::string gRunChartKey;
 
-std::string chartCacheKey(const std::filesystem::path& path, bool storyMode) {
+std::string chartCacheKey(const std::filesystem::path& path, bool storyMode,
+    game::RpeDialect dialect, const std::filesystem::path& packRoot) {
   std::error_code error;
   const auto size = std::filesystem::file_size(path, error);
   if (error) return {};
   const auto modified = std::filesystem::last_write_time(path, error);
   if (error) return {};
-  return path.generic_string() + "|" + std::to_string(size) + "|"
+  // The dialect is part of the identity: a chart parsed for one dialect must not be reused for
+  // the other. The delay and the attach-UI flag are applied at run start and do not re-parse.
+  return platform::pathToUtf8(path) + "|" + std::to_string(size) + "|"
       + std::to_string(static_cast<long long>(modified.time_since_epoch().count())) + "|"
-      + (storyMode ? "1" : "0");
+      + (storyMode ? "1" : "0") + "|" + game::rpeDialectName(dialect)
+      + "|" + platform::pathToUtf8(packRoot) + "|" + chart::rpeCompanionKey(path, packRoot);
 }
 
 } // namespace
@@ -1653,7 +1658,8 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   if (!context.textures.blurredBackdropReady(context.play.bgFile)) {
     (void)context.textures.blurredBackdropFor(context.play.bgFile);
   }
-  gRunChartKey = chartCacheKey(context.play.chartFile, context.settings.storyMode);
+  gRunChartKey = chartCacheKey(context.play.chartFile, context.settings.storyMode,
+      context.play.rpeDialect, context.play.chartRoot);
   if (context.ensureRenderer) context.ensureRenderer();
   // The gameplay targets are allocated here, with the loading panel already on screen, instead
   // of on a home-screen frame: a full-screen set of framebuffers is the one part of renderer
@@ -1682,6 +1688,11 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   game.loadingPanelPresentedAt = loadingPanelPresentedAt;
   game.loadingPanelPresented = loadingPanelPresented;
   game.chart = std::move(chart);
+  // The pack's attach-UI choice is applied here so a toggle takes effect on a cached chart
+  // without re-parsing it.
+  if (context.play.hasUseAttachUiFix) {
+    game.chart->useAttachUiFix = context.play.useAttachUiFix;
+  }
   game.loaded = true;
   game.started = true;
   game.autoplay = context.play.autoplay;
@@ -1707,9 +1718,13 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   gLastPauseTapMs = 0.0;
   gLastPauseTapX = 0.0F;
   gLastPauseTapY = 0.0F;
-  game.userOffsetSec =
-      static_cast<double>(context.play.chartOffsetMs + context.play.audioOffsetMs) / 1000.0;
+  game.userOffsetSec = (static_cast<double>(context.play.chartOffsetMs)
+      + static_cast<double>(context.play.audioOffsetMs)) / 1000.0;
   game.chartOffsetSec = game.chart->offset;
+  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+      "run-format: rpe=%d dialect=%s localOffsetMs=%d audioOffsetMs=%d chartOffsetSec=%.6f",
+      game.chart->rpeFormat ? 1 : 0, game::rpeDialectName(game.chart->rpeDialect),
+      context.play.chartOffsetMs, context.play.audioOffsetMs, game.chartOffsetSec);
   if (game.chart->levelEffects != nullptr) game.chart->levelEffects->resetChallenge();
   game.session.setChart(game.chart.get(), game.challenge);
   game.session.setAutoplay(game.autoplay);
@@ -1806,7 +1821,7 @@ bool gameEnter(AppContext& context) {
     // chart. Passing it here rather than filtering at draw time is what keeps the chain, the
     // HUD suppression and the challenge state from leaking into a plain run.
     chart = chart::ChartLoader::loadFromFile(context.play.chartFile, platform::assetRoot(),
-        context.play.songName, context.settings.storyMode);
+        context.play.songName, context.settings.storyMode, context.play.rpeDialect, context.play.chartRoot);
   } catch (const std::exception& exception) {
     context.loadError = exception.what();
     return false;
@@ -1844,10 +1859,12 @@ void gameEnterWithLoading(AppContext& context) {
   // The file and the name are copied into the worker: the context's play setup may be replaced
   // by another navigation while the parse is still running.
   const auto chartFile = context.play.chartFile;
+  const auto chartRoot = context.play.chartRoot;
   const auto songName = context.play.songName;
   const auto musicFile = context.play.musicFile;
   const bool storyMode = context.settings.storyMode;
-  const auto cacheKey = chartCacheKey(chartFile, storyMode);
+  const auto dialect = context.play.rpeDialect;
+  const auto cacheKey = chartCacheKey(chartFile, storyMode, dialect, chartRoot);
   std::unique_ptr<game::Chart> cachedChart;
   if (gCachedChart != nullptr && gCachedChartKey == cacheKey) {
     cachedChart = std::move(gCachedChart);
@@ -1860,7 +1877,7 @@ void gameEnterWithLoading(AppContext& context) {
   if (context.audio != nullptr) sampleRate = context.audio->outputSampleRate();
   auto failure = std::make_shared<std::string>();
   game.chartLoad = std::async(std::launch::async,
-      [chartFile, songName, musicFile, sampleRate, storyMode, failure, reuseMusic,
+      [chartFile, chartRoot, songName, musicFile, sampleRate, storyMode, dialect, failure, reuseMusic,
        cachedChart = std::move(cachedChart)]() mutable -> GameRuntime::LoadedRun {
         GameRuntime::LoadedRun loaded;
         if (cachedChart != nullptr) {
@@ -1875,19 +1892,25 @@ void gameEnterWithLoading(AppContext& context) {
           return !musicFile.empty() && sampleRate > 0
               ? audio::Decoder::decodeFile(musicFile, sampleRate) : audio::AudioBuffer{};
         });
+        const auto chartLoadStarted = std::chrono::steady_clock::now();
         try {
           // Sampled when the load starts, like the rest of the run's settings.
           loaded.chart = chart::ChartLoader::loadFromFile(chartFile, platform::assetRoot(),
-              songName, storyMode);
+              songName, storyMode, dialect, chartRoot);
         } catch (const std::exception& exception) {
           *failure = exception.what();
         } catch (...) {
           *failure = "未知错误";
         }
+        const auto chartLoadFinished = std::chrono::steady_clock::now();
         if (musicLoad.valid()) {
           loaded.music = musicLoad.get();
           loaded.musicDecoded = !loaded.music.empty();
         }
+        const auto musicLoadFinished = std::chrono::steady_clock::now();
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "run-load: chart=%.1f ms audioWait=%.1f ms",
+            std::chrono::duration<double, std::milli>(chartLoadFinished - chartLoadStarted).count(),
+            std::chrono::duration<double, std::milli>(musicLoadFinished - chartLoadFinished).count());
         // Chart-specific hit sounds decode on this worker too. The frame that starts the
         // run then installs finished buffers instead of reading and decoding each file.
         if (loaded.chart != nullptr && sampleRate > 0) {
@@ -1976,7 +1999,7 @@ void pollChartLoad(AppContext& context) {
       loaded.musicDecoded ? &loaded.music : nullptr, &loaded.hitSounds);
   const auto elapsed = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - startMark).count();
-  std::printf("run-start: deferred=%.1f ms entered=%d\n", elapsed, entered ? 1 : 0);
+  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "run-start: deferred=%.1f ms entered=%d", elapsed, entered ? 1 : 0);
   if (!entered) {
     notify(context, context.loadError.empty() ? "谱面加载失败" : context.loadError);
     navigateTo(context, Screen::Library);
