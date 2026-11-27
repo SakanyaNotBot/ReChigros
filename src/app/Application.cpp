@@ -83,9 +83,10 @@ GpuTimerApi& gpuTimerApi() {
 
 } // namespace
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-// Defined below; registered as an SDL event watcher during initialization.
-static bool SDLCALL iosLifecycleWatch(void* userdata, SDL_Event* event);
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__OHOS__)
+// Defined below; registered as an SDL event watcher during initialization. Both platforms
+// deliver the app-level lifecycle events to watchers only, never to the polled queue.
+static bool SDLCALL mobileLifecycleWatch(void* userdata, SDL_Event* event);
 #endif
 
 Application::Application(int argc, char** argv) {
@@ -267,10 +268,10 @@ bool Application::initialize() {
     std::cerr << "SDL_Init: " << SDL_GetError() << '\n';
     return false;
   }
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__OHOS__)
   // The app-level lifecycle events reach watchers only, never the polled queue, so this is what
-  // runs suspend/resume and the graphics recovery on iOS.
-  SDL_AddEventWatch(iosLifecycleWatch, this);
+  // runs suspend/resume and the graphics recovery on the packaged platforms.
+  SDL_AddEventWatch(mobileLifecycleWatch, this);
 #endif
   reportLaunchStage("SDL_Init", launchStart, launchFrequency);
   std::uint64_t launchStage = launchMark();
@@ -306,10 +307,9 @@ bool Application::initialize() {
   // Android locks the orientation in the manifest; the flag only matches the window the
   // initial release created.
   windowFlags |= SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN;
-#elif defined(__APPLE__) && TARGET_OS_IPHONE
-  // A packaged iOS build owns the whole screen and the platform decides the size;
-  // advertising a resizable window there made SDL report every orientation as supported,
-  // which let the interface follow the device into portrait.
+#elif (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__OHOS__)
+  // A packaged build owns the whole screen and the platform decides the size; a resizable
+  // window would let the interface follow a device rotation that the package forbids.
   windowFlags |= SDL_WINDOW_FULLSCREEN;
 #else
   windowFlags |= SDL_WINDOW_RESIZABLE;
@@ -760,6 +760,15 @@ int Application::run() {
       SDL_Delay(10);
       continue;
     }
+
+#if defined(__OHOS__)
+    // OHAudio reports route changes, interruptions and stream errors through an atomic queue
+    // owned by the backend. Draining it here, on the control thread and outside the audio
+    // callback, is what lets the backend rebuild the device without touching it from the
+    // real-time callback. Every screen shares this loop, so the poll covers the home screen,
+    // the library and gameplay alike.
+    if (audio_ != nullptr) audio_->pollDeviceEvents();
+#endif
 
     syncWindowMetrics();
     // Move decoded images to the GPU once per frame. Prewarmed screen artwork therefore
@@ -1773,11 +1782,11 @@ void Application::feedTouchToImGui(const SDL_Event& event) {
 #endif
 }
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__OHOS__)
 // SDL hands the app-level lifecycle events to watchers synchronously rather than queueing them
-// (SDL_SendAppEvent), so the polled handleEvent never sees them on this SDL version. This watcher
-// is what actually runs the suspend/resume and graphics-recovery logic on iOS.
-static bool SDLCALL iosLifecycleWatch(void* userdata, SDL_Event* event) {
+// (SDL_SendAppEvent), so the polled handleEvent never sees them. This watcher is what actually
+// runs the suspend/resume and graphics-recovery logic on the packaged platforms.
+static bool SDLCALL mobileLifecycleWatch(void* userdata, SDL_Event* event) {
   auto* application = static_cast<Application*>(userdata);
   switch (event->type) {
     case SDL_EVENT_WILL_ENTER_BACKGROUND: application->onEnterBackground(); break;
@@ -1959,8 +1968,8 @@ void Application::updateAudioFromSettings() {
 }
 
 void Application::shutdown() noexcept {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-  SDL_RemoveEventWatch(iosLifecycleWatch, this);
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__OHOS__)
+  SDL_RemoveEventWatch(mobileLifecycleWatch, this);
 #endif
   ui::fontCache().shutdown();
   if (context_ != nullptr) shutdownGpuTimer();

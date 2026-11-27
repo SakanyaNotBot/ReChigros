@@ -3,10 +3,18 @@ include(FetchContent)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "Do not update dependencies after first download")
 
 set(RECHIGROS_SDL_SOURCE "" CACHE PATH "Optional local SDL3 source tree")
+# SDL's HarmonyOS port lives on upstream main and is not part of a release tag yet, so the
+# package target is pinned to a commit archive. Each archive is verified with the hash of the
+# bytes GitHub serves for that commit.
+set(RECHIGROS_SDL_HARMONYOS_COMMIT "3ebae2a704f945edd51e204d96a059d3946cb58e")
+set(RECHIGROS_SDL_HARMONYOS_SHA256 "219a1424bba92a31e0e8b8cea62ca9b64fa00f1a4abff0397ddfef3287d528c0")
 if(NOT RECHIGROS_BUILD_APP)
   # Core and chart layers only need header-only dependencies.
   set(RECHIGROS_SDL_TARGET "")
-elseif(ANDROID)
+elseif(ANDROID OR OHOS)
+  # SDL hands the HarmonyOS XComponent surface to the shared library named by the ArkTS
+  # page (`libraryname: 'SDL3'`), and the Android activity loads it the same way, so both
+  # packaged targets need libSDL3.so rather than the static archive.
   set(SDL_SHARED ON CACHE BOOL "" FORCE)
   set(SDL_STATIC OFF CACHE BOOL "" FORCE)
   set(RECHIGROS_SDL_TARGET SDL3::SDL3)
@@ -29,9 +37,16 @@ elseif(RECHIGROS_USE_SYSTEM_SDL)
     set(RECHIGROS_SDL_TARGET SDL3::SDL3)
   endif()
 else()
-  FetchContent_Declare(SDL3
-    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
-    URL_HASH SHA256=9C75CF16330322C217DEDD2E0609F1124F1B54B8633E763467B4684D0F4334A3)
+  if(OHOS)
+    FetchContent_Declare(SDL3
+      URL https://github.com/libsdl-org/SDL/archive/${RECHIGROS_SDL_HARMONYOS_COMMIT}.tar.gz
+      URL_HASH SHA256=${RECHIGROS_SDL_HARMONYOS_SHA256}
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  else()
+    FetchContent_Declare(SDL3
+      URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
+      URL_HASH SHA256=9C75CF16330322C217DEDD2E0609F1124F1B54B8633E763467B4684D0F4334A3)
+  endif()
   FetchContent_MakeAvailable(SDL3)
 endif()
 
@@ -116,18 +131,23 @@ if(RECHIGROS_BUILD_APP)
     "${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp")
   target_include_directories(imgui PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
   target_link_libraries(imgui PUBLIC ${RECHIGROS_SDL_TARGET})
-  if(IOS)
-    # The desktop loader embedded in the backend opens OpenGL.framework, which does not
-    # exist on iOS. Compiling the ES3 branch uses the OpenGLES headers and entry points
-    # directly, matching the renderer's own GLES build.
+  if(IOS OR OHOS)
+    # The desktop loader embedded in the backend opens OpenGL.framework (iOS) or
+    # libGL.so (Linux), neither of which exists in a packaged build. Compiling the ES3
+    # branch uses the platform's GLES headers and entry points directly.
     target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_ES3=1)
+  endif()
+  if(OHOS)
+    target_link_libraries(imgui PUBLIC GLESv3)
   endif()
 endif()
 
 # SDL3_ttf and SDL3_image: the interface framework renders text through SDL_ttf and decodes
 # its bitmap resources through SDL_image. They are built from source next to SDL3 so the
 # application never depends on a system copy that may be a different SDL3 major version.
-if(RECHIGROS_BUILD_APP)
+# The HarmonyOS package builds without ObjectivelyMVC, so neither library has a consumer
+# there and the vendored FreeType cross-build is skipped.
+if(RECHIGROS_BUILD_APP AND NOT OHOS)
   # SDL3 can come from a local source tree, a system package or FetchContent, and each of
   # those spells its targets differently. SDL_ttf/SDL_image require the canonical
   # SDL3::SDL3 and SDL3::Headers names, so they are aliased onto whatever this tree got.
@@ -222,7 +242,7 @@ if(RECHIGROS_BUILD_APP)
     "${CMAKE_BINARY_DIR}/third_party/SDL3_image")
 endif()
 
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OHOS)
   set(GLAD_BASE "${JSDELIVR}/JoeyDeVries/LearnOpenGL@master")
   rechigros_download("glad/include/glad/glad.h" "${GLAD_BASE}/includes/glad/glad.h" "83AC58D5E5C25042ED2512418F0920F2BFF74C3B9561EA8A77CA614490CF81C2")
   rechigros_download("glad/include/KHR/khrplatform.h" "${GLAD_BASE}/includes/KHR/khrplatform.h" "FE7725728DC40D46134D9838D29E3BBBC95A70E77A1182A2BE9DED6470A2378D")

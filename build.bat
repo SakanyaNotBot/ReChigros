@@ -4,6 +4,7 @@ rem   build.bat                          desktop Release (defaults)
 rem   build.bat desktop Release
 rem   build.bat desktop Debug -SkipTests
 rem   build.bat android Release
+rem   build.bat harmonyos Release
 rem   build.bat core Release
 rem   build.bat verify-ios
 rem   build.bat verify-render

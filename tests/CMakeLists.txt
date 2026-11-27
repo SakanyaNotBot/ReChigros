@@ -60,6 +60,28 @@ if(TARGET rechigros_audio)
   endif()
 endif()
 
+# Exercise the packaged audio backend on the host with real miniaudio conversion.
+if(TARGET miniaudio_headers AND NOT ANDROID AND NOT IOS AND NOT OHOS)
+  find_package(Threads REQUIRED)
+  add_executable(rechigros_ohaudio_tests
+    ohaudio/OHAudioTests.cpp
+    ohaudio/MiniaudioTestImpl.c
+    ../src/audio/OHAudioBackend.cpp)
+  target_include_directories(rechigros_ohaudio_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/ohaudio"
+    "${PROJECT_SOURCE_DIR}/src/audio")
+  target_compile_definitions(rechigros_ohaudio_tests PRIVATE
+    MA_ENABLE_ONLY_SPECIFIC_BACKENDS MA_ENABLE_CUSTOM MA_NO_NULL)
+  target_compile_features(rechigros_ohaudio_tests PRIVATE cxx_std_20)
+  target_link_libraries(rechigros_ohaudio_tests PRIVATE
+    miniaudio_headers Threads::Threads ${CMAKE_DL_LIBS})
+  if(UNIX)
+    target_link_libraries(rechigros_ohaudio_tests PRIVATE m)
+  endif()
+  add_test(NAME rechigros_ohaudio_tests COMMAND rechigros_ohaudio_tests)
+  set_tests_properties(rechigros_ohaudio_tests PROPERTIES TIMEOUT 30)
+endif()
+
 if(TARGET rechigros_render)
   add_executable(rechigros_rpe_effect_tests RpeEffectTests.cpp RpeNoiseIntegrationTests.cpp)
   target_link_libraries(rechigros_rpe_effect_tests PRIVATE rechigros_render)

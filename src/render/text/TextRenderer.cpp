@@ -671,6 +671,12 @@ bool TextRenderer::initialize(const std::filesystem::path& assetRoot) {
       "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
       "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
       "/system/fonts/NotoSansSymbols-Regular.ttf", "/system/fonts/NotoSansCJK-Regular.ttc"};
+#elif defined(__OHOS__)
+  candidates = {"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+      "/system/fonts/NotoSansSymbols2-Regular.ttf",
+      "/system/fonts/NotoSansSymbols-Regular.ttf",
+      "/system/fonts/NotoSansCJK-Regular.ttc",
+      "/system/fonts/HarmonyOS_Sans_Regular.ttf"};
 #elif defined(__APPLE__)
 #if TARGET_OS_IPHONE
   candidates = {"/System/Library/Fonts/Core/AppleSymbols.ttf",

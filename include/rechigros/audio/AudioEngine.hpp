@@ -33,6 +33,8 @@ public:
   bool initialize();
   /// Releases the device and every decoded buffer.
   void shutdown();
+  /// Processes pending native device events on the application control thread.
+  void pollDeviceEvents();
 
   /// Decodes the effect assets below `assetRoot`, preferring files in `skinDirectory` when it
   /// names a directory. For every bank the skin's click/drag/flick file replaces the built-in

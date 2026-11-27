@@ -6,6 +6,10 @@
 
 #include <miniaudio.h>
 
+#if defined(__OHOS__)
+#include "OHAudioBackend.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -217,6 +221,9 @@ struct AudioEngine::Impl final {
     config.notificationCallback = &Impl::notificationCallback;
     config.pUserData = this;
     config.noClip = MA_TRUE; // Every mixed frame is clamped here.
+#if defined(__OHOS__)
+    config.noFixedSizedCallback = MA_TRUE; // OHAudio reports its negotiated callback size.
+#endif
     config.aaudio.usage = ma_aaudio_usage_game;
     config.aaudio.contentType = ma_aaudio_content_type_music;
     config.opensl.streamType = ma_opensl_stream_type_media;
@@ -238,6 +245,11 @@ struct AudioEngine::Impl final {
       static constexpr ma_backend kAppleBackends[] = {ma_backend_coreaudio};
       const ma_result contextResult = ma_context_init(
           kAppleBackends, 1, &contextConfig, &context_);
+#elif defined(__OHOS__)
+      contextConfig.custom.onContextInit = &detail::initializeOHAudioBackend;
+      static constexpr ma_backend kHarmonyBackends[] = {ma_backend_custom};
+      const ma_result contextResult = ma_context_init(
+          kHarmonyBackends, 1, &contextConfig, &context_);
 #else
       const ma_result contextResult = ma_context_init(nullptr, 0, &contextConfig, &context_);
 #endif
@@ -358,8 +370,19 @@ struct AudioEngine::Impl final {
 
   /// Reopens the device after it was lost, restoring the previous run state.
   void repairDevice() {
+#if defined(__OHOS__)
+    {
+      std::lock_guard<std::mutex> lock{deviceMutex_};
+      if (deviceOpen_) detail::dispatchOHAudioNotifications(ohaudioDevice_);
+    }
+#endif
     if (!deviceLost_.exchange(false, std::memory_order_acq_rel)) return;
+#if defined(__OHOS__)
+    const bool wasRunning = playing_.load(std::memory_order_acquire)
+        && !suspended_.load(std::memory_order_acquire);
+#else
     const bool wasRunning = running_.load(std::memory_order_acquire);
+#endif
     closeDevice();
     if (openDevice() && wasRunning) startDevice();
   }
@@ -446,10 +469,17 @@ struct AudioEngine::Impl final {
         self->running_.store(false, std::memory_order_release);
         break;
       case ma_device_notification_type_rerouted:
+#if !defined(__OHOS__)
       case ma_device_notification_type_interruption_began:
+#endif
         self->running_.store(false, std::memory_order_release);
         self->deviceLost_.store(true, std::memory_order_release);
         break;
+#if defined(__OHOS__)
+      case ma_device_notification_type_interruption_began:
+        self->running_.store(false, std::memory_order_release);
+        break;
+#endif
       default:
         break;
     }
@@ -674,7 +704,12 @@ struct AudioEngine::Impl final {
 
   mutable std::mutex deviceMutex_;
   mutable std::mutex stateMutex_;
+#if defined(__OHOS__)
+  detail::OHAudioDevice ohaudioDevice_{};
+  ma_device& device_{ohaudioDevice_.device};
+#else
   ma_device device_{};
+#endif
   ma_context context_{};
   bool deviceOpen_{};
   bool contextOpen_{};
@@ -749,6 +784,12 @@ AudioEngine& AudioEngine::operator=(AudioEngine&&) noexcept = default;
 bool AudioEngine::initialize() {
   impl_->repairDevice();
   return impl_->openDevice();
+}
+
+void AudioEngine::pollDeviceEvents() {
+#if defined(__OHOS__)
+  impl_->repairDevice();
+#endif
 }
 
 void AudioEngine::shutdown() {

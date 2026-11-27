@@ -1623,7 +1623,11 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
   std::vector<LineSlices> slices(lineElements.size());
   std::vector<std::string> lineSkeletons(lineElements.size());
   for (std::size_t index = 0; index < lineElements.size(); ++index) {
-    const auto [begin, end] = lineElements[index];
+    // Two named locals instead of a structured binding: a binding cannot be captured by the
+    // lambda below on every C++20 front end.
+    const Range lineRange = lineElements[index];
+    const std::size_t begin = lineRange.first;
+    const std::size_t end = lineRange.second;
     const std::string_view lineText = text.substr(begin, end - begin);
     auto& line = slices[index];
     line.object = !lineText.empty() && lineText.front() == '{';
