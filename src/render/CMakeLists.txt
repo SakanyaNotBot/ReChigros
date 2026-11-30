@@ -52,7 +52,7 @@ target_include_directories(rechigros_render PUBLIC "${PROJECT_SOURCE_DIR}/includ
 target_include_directories(rechigros_render PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/text")
-target_link_libraries(rechigros_render PUBLIC rechigros_core rechigros_platform rechigros_image_cache imgui stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(rechigros_render PUBLIC rechigros_core rechigros_platform rechigros_image_cache stb_headers nlohmann_json::nlohmann_json)
 if(ANDROID)
   target_link_libraries(rechigros_render PUBLIC GLESv3)
   target_compile_definitions(rechigros_render PUBLIC RECHIGROS_GLES=1)

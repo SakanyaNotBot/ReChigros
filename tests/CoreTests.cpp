@@ -397,6 +397,43 @@ int main(){
   JudgementEngine::FlickTracker flick(0,0);const auto flickThreshold=JudgementEngine::flickJudgeSpeed(380);flick.move(0.16F,0);flick.advanceFrame(1.0F/60.0F,flickThreshold);require(!flick.newFlick(),"first flick frame");flick.move(0.32F,0);flick.advanceFrame(1.0F/60.0F,flickThreshold);require(flick.newFlick(),"two frame flick");
   GameplaySession::Viewport viewport{1600,900,16.0F/9.0F,1,380};
   auto tapChart=singleNoteChart(NOTE_TAP);GameplaySession tapSession;tapSession.setViewport(viewport);tapSession.setChart(&tapChart);tapSession.touchDown(1,800,450);tapSession.update(0.95,1.0F/60.0F);require(tapChart.allNotesSorted[0]->judgeResult==0&&tapSession.judgement().score()==1000000,"tap session perfect");const auto tapSounds=tapSession.takeSoundEvents();require(tapSounds.size()==1&&tapSounds[0]==NOTE_TAP,"tap sound event");require(tapSession.takeSoundEvents().empty(),"tap sound event drains once");
+  {
+    for (const int type : {NOTE_TAP, NOTE_HOLD}) {
+      auto manualChart = singleNoteChart(type, 1.0);
+      auto autoChart = singleNoteChart(type, 1.0);
+      manualChart.allNotesSorted[0]->hitSound = "custom-hit.wav";
+      autoChart.allNotesSorted[0]->hitSound = "custom-hit.wav";
+      GameplaySession manual;
+      manual.setViewport(viewport);
+      manual.setChart(&manualChart);
+      GameplaySession scheduled;
+      scheduled.setViewport(viewport);
+      scheduled.setChart(&autoChart);
+      scheduled.setAutoplay(true);
+      manual.update(0.90, 1.0F / 120.0F);
+      scheduled.update(0.90, 1.0F / 120.0F);
+      require(manual.takeDetailedSoundEvents().empty()
+              && scheduled.takeDetailedSoundEvents().empty(),
+          "neither play mode emits an unjudged effect");
+      manual.touchDown(1, 800, 450);
+      manual.update(0.95, 1.0F / 120.0F);
+      const auto manualEvents = manual.takeDetailedSoundEvents();
+      require(manualEvents.size() == 1 && manualEvents[0].type == NOTE_TAP
+              && manualEvents[0].hitSound == "custom-hit.wav",
+          "a manual tap or hold head submits its complete effect in the hit update");
+      scheduled.update(0.95, 1.0F / 120.0F);
+      require(scheduled.takeDetailedSoundEvents().empty(),
+          "scheduled sound waits for note time instead of predicting a manual press");
+      scheduled.update(1.0, 1.0F / 120.0F);
+      const auto autoEvents = scheduled.takeDetailedSoundEvents();
+      require(autoEvents.size() == 1 && autoEvents[0].type == manualEvents[0].type
+              && autoEvents[0].hitSound == manualEvents[0].hitSound,
+          "manual and scheduled hits select the same effect and custom PCM");
+      manual.update(1.0, 1.0F / 120.0F);
+      require(manual.takeDetailedSoundEvents().empty(),
+          "a manual effect is not deferred or replayed at the note's scheduled time");
+    }
+  }
   // A hold's body feedback runs on chart time. Slowing playback must stretch the real
   // interval, not multiply the number of bursts the same hold emits.
   {

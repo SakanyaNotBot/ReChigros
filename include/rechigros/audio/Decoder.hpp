@@ -27,6 +27,8 @@ public:
 
   void clear() noexcept;
   void assign(std::vector<float> interleavedStereo, std::uint32_t sampleRate);
+  /// Converts cached PCM when the output route negotiates a different rate.
+  void resample(std::uint32_t sampleRate);
 
 private:
   std::vector<float> samples_;

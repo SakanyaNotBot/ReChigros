@@ -197,6 +197,10 @@ void notify(AppContext& context, std::string message) {
 
 void navigateTo(AppContext& context, Screen screen) {
   if (context.screen == Screen::Settings) commitSettings(context);
+  if (context.screen != screen) {
+    if (context.screen == Screen::Settings) leaveSettingsScreen();
+    if (context.screen == Screen::Library) leaveLibraryScreen();
+  }
   if (context.screen == Screen::Game && screen != Screen::Game) gameLeave(context);
   // The recording page is the only screen that holds a chart without a play session behind it,
   // so it is the only one that has to give it back on the way out.
@@ -277,6 +281,7 @@ void openChartDetail(AppContext& context, const std::string& chartId) {
   if (context.detailReturn != Screen::Library && context.detailReturn != Screen::Result) {
     context.detailReturn = Screen::Library;
   }
+  if (context.screen == Screen::Library) leaveLibraryScreen();
   context.screen = Screen::Detail;
   // The release that opened the card ends the list's gesture; the detail page starts with
   // nothing pressed.
@@ -449,13 +454,13 @@ void handleIncomingPath(AppContext& context, const std::filesystem::path& path) 
 
 void drawHomeScreen(AppContext& context) {
   const ui::Canvas canvas = ui::canvas();
-  const ImVec2 viewport(canvas.viewport.x, canvas.viewport.y);
-  ui::beginFullscreenWindow("##home");
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  const ui::Point viewport(canvas.viewport.x, canvas.viewport.y);
+
+  ui::Paint* drawList = ui::paint();
   // Fallback artwork behind the interface. The GPU backdrop draws the same scene when it
   // is available, in which case this call is suppressed.
   ui::drawBackdrop(drawList, viewport, context.nowSec);
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
 
   // Title block: 280 x 92 design units, 22 units below the top edge, horizontally centred.
   const ui::Box titleBox{(ui::kDesignWidth - 280.0F) * 0.5F, 22.0F,
@@ -518,7 +523,7 @@ void drawHomeScreen(AppContext& context) {
         + std::round((canvas.units(kStartWidth) - meowSize) * 0.5F) - std::round(canvas.units(14.0F));
     const float top = menuPixels.min.y + canvas.units(kStartHeight) - meowSize + outset;
     ui::drawImage(drawList,
-        ui::PxRect{ImVec2(left, top), ImVec2(left + meowSize, top + meowSize)}, meowTexture,
+        ui::PxRect{ui::Point(left, top), ui::Point(left + meowSize, top + meowSize)}, meowTexture,
         meowTextureWidth, meowTextureHeight, ui::ImageFit::Fill);
   }
 
@@ -572,25 +577,22 @@ void drawHomeScreen(AppContext& context) {
       const ui::PxRect pixels = ui::toPixels(canvas, markBox);
       const float inset = canvas.dp(2.0F);
       ui::PxRect content;
-      content.min = ImVec2(pixels.min.x + inset, pixels.min.y + inset);
-      content.max = ImVec2(pixels.max.x - inset, pixels.max.y - inset);
+      content.min = ui::Point(pixels.min.x + inset, pixels.min.y + inset);
+      content.max = ui::Point(pixels.max.x - inset, pixels.max.y - inset);
       const int alpha = mark.hovered ? 255 : 214;
       ui::drawImage(drawList, content, markTexture, markWidth, markHeight,
-          ui::ImageFit::FitCenter, IM_COL32(255, 255, 255, alpha));
+          ui::ImageFit::FitCenter, ui::color(255, 255, 255, alpha));
     }
     if (mark.pressed) notify(context, "项目主页");
   }
 
-  ui::endFullscreenWindow();
 
   if (start.pressed) {
-    context.libraryTab = 0;
     // The list is opened from the cached records. Only an import, a delete or a recorded
     // score changes them, and each of those invalidates explicitly; rescanning here made
     // entering the list from the home screen stall on a large library.
     navigateTo(context, Screen::Library);
   } else if (sidePressed == 0) {
-    context.settingsTab = 0;
     context.settingsReturn = Screen::Home;
     navigateTo(context, Screen::Settings);
   } else if (sidePressed == 1) {
@@ -606,7 +608,7 @@ void drawHomeScreen(AppContext& context) {
 void drawToast(AppContext& context) {
   if (context.toastText.empty() || context.nowSec > context.toastDeadlineSec) return;
   const ui::Canvas canvas = ui::canvas();
-  ImDrawList* drawList = ImGui::GetForegroundDrawList();
+  ui::Paint* drawList = ui::paint(ui::Layer::Overlay);
   if (drawList == nullptr) return;
   constexpr float kTextSizeDp = 16.0F;
   const float textWidth = ui::labelWidth(canvas, context.toastText, kTextSizeDp, false);
@@ -620,8 +622,8 @@ void drawToast(AppContext& context) {
       ui::Box{(ui::kDesignWidth - width) * 0.5F, bottom - height,
           (ui::kDesignWidth + width) * 0.5F, bottom});
   const float radius = canvas.dp(8.0F);
-  drawList->AddRectFilled(panel.min, panel.max, IM_COL32(20, 24, 30, 235), radius);
-  drawList->AddRect(panel.min, panel.max, IM_COL32(255, 255, 255, 40), radius);
+  drawList->fillRect(panel.min, panel.max, ui::color(20, 24, 30, 235), radius);
+  ui::drawRect(drawList, panel.min, panel.max, ui::color(255, 255, 255, 40), radius);
   ui::TextStyle style;
   style.sizeDp = kTextSizeDp;
   style.bold = false;

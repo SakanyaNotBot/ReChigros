@@ -256,7 +256,7 @@ std::filesystem::path publishMedia(const std::filesystem::path& file, const char
   // photo library is what makes it appear in the Photos app like a native recording. The file
   // itself stays where it was written, so the reported path remains valid either way.
   (void)category;
-  (void)saveVideoToPhotos(file);
+  requestVideoToPhotos(file);
   return file;
 #else
   // The desktop writes the shared folder directly, so there is nothing to hand over.

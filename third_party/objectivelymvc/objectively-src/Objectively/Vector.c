@@ -344,7 +344,21 @@ static void resize(Vector *self, size_t capacity) {
   self->count = min(self->count, self->capacity);
 }
 
-#if defined(__APPLE__)
+#if defined(__ANDROID__)
+
+#include <SDL3/SDL_stdinc.h>
+
+/* Android portability: SDL supplies the context-aware sort missing from bionic. */
+static int SDLCALL _sort(void *data, const void *a, const void *b) {
+  const Comparator comparator = *((const Comparator *) data);
+  return comparator((const ident) a, (const ident) b);
+}
+
+static void sort(Vector *self, Comparator comparator) {
+  SDL_qsort_r(self->elements, self->count, self->size, _sort, &comparator);
+}
+
+#elif defined(__APPLE__)
 
 /**
  * @brief qsort_r comparator.

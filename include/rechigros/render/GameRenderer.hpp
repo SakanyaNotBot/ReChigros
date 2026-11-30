@@ -2,11 +2,13 @@
 
 #include "rechigros/game/HoldBodyBurst.hpp"
 #include "rechigros/game/JudgementEvent.hpp"
+#include "rechigros/render/NotePresentation.hpp"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -135,6 +137,7 @@ struct RenderFrameInput {
     float outroProgress{0.0F};
     // Wall clock and the age of the last pause-button touch (negative when idle).
     double visualTimeSec{0.0};
+    double judgementTimeSec{std::numeric_limits<double>::quiet_NaN()};
     double pauseRingAgeSec{-1.0};
     // Caller-side mirrors for hit testing. Rendering resolves the authoritative state above.
     bool revealCameraActive{false};
@@ -164,6 +167,7 @@ struct RenderFrameInput {
   bool replayPlayback{false};
   std::vector<game::JudgementEvent> judgementEvents;
   bool judgementEventsAuthoritative{};
+  std::span<const NotePresentation> presentedNotes;
 
   // Hold-body hit bursts produced since the previous frame. The gameplay session owns the
   // timing (one burst every half beat while a hold is active); the hit-effect pass draws one
@@ -212,8 +216,11 @@ public:
   // Starts decoding every storyboard line texture on a worker thread. A chart that walks a
   // sequence of images would otherwise decode each one on the frame it first appears.
   void prefetchChartTextures(const game::Chart& chart);
+  void retryFailedTextures();
   // True once all texture decodes started by prefetchGameplayTextures have finished.
   [[nodiscard]] bool gameplayTexturesReady() const;
+  // Advances pending GPU uploads and chart preparation while the loading panel is visible.
+  [[nodiscard]] bool prepareGameplay(game::Chart* chart, bool disableChartShader);
   // Discards the animated score/accuracy readout so the next frame starts it over. A seek
   // replaces the run's position outright, so the displayed value has to follow it instead of
   // sliding toward it from wherever the previous position left it.
@@ -231,6 +238,8 @@ public:
   // loading screen), or releases it when antialiasing is off. Rendering allocates it
   // lazily when this was not called.
   void prepareAntialias(bool enabled) noexcept;
+  // Prepares the backdrop and HUD in a scratch target while the loading panel is visible.
+  void prepareGameplayFrame(const RenderFrameInput& input);
 
   // Renders one gameplay frame into the currently bound target.
   void render(const RenderFrameInput& input, game::Chart* chart,

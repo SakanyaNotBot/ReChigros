@@ -175,7 +175,7 @@ TextureCache::Decoded TextureCache::decode(const Pending& task) {
   decoded.generation = task.generation;
   const auto root = platform::assetRoot();
   const auto bytes = platform::AssetManager::readBinary(root,
-      task.path.lexically_relative(root).generic_string());
+      platform::pathToUtf8(task.path.lexically_relative(root)));
   auto image = bytes.empty() ? rechigros::render::asset::decodeImage(task.path)
                             : rechigros::render::asset::decodeImageMemory(bytes.data(), bytes.size());
   if (!image.valid()) {
@@ -273,16 +273,16 @@ void TextureCache::enqueue(const std::filesystem::path& image, const std::string
 
 void TextureCache::prefetch(const std::filesystem::path& image, int maxSize) {
   if (image.empty()) return;
-  enqueue(image, image.generic_string() + "#" + std::to_string(maxSize), maxSize, false);
+  enqueue(image, platform::pathToUtf8(image) + "#" + std::to_string(maxSize), maxSize, false);
 }
 
 bool TextureCache::textureReady(const std::filesystem::path& image, int maxSize) const {
-  return image.empty() || entries_.contains(image.generic_string() + "#" + std::to_string(maxSize));
+  return image.empty() || entries_.contains(platform::pathToUtf8(image) + "#" + std::to_string(maxSize));
 }
 
 std::uint64_t TextureCache::textureFor(const std::filesystem::path& image, int maxSize) {
   if (image.empty()) return 0;
-  const std::string key = image.generic_string() + "#" + std::to_string(maxSize);
+  const std::string key = platform::pathToUtf8(image) + "#" + std::to_string(maxSize);
   if (const auto found = entries_.find(key); found != entries_.end()) {
     return found->second.failed ? 0 : found->second.texture;
   }
@@ -445,16 +445,16 @@ void TextureCache::drainDecoded(const std::string& preferredKey) {
 
 void TextureCache::prefetchBlurredBackdrop(const std::filesystem::path& image) {
   if (image.empty()) return;
-  enqueue(image, image.generic_string() + "#settlement-blur", 0, true);
+  enqueue(image, platform::pathToUtf8(image) + "#settlement-blur", 0, true);
 }
 
 bool TextureCache::blurredBackdropReady(const std::filesystem::path& image) const {
-  return image.empty() || entries_.contains(image.generic_string() + "#settlement-blur");
+  return image.empty() || entries_.contains(platform::pathToUtf8(image) + "#settlement-blur");
 }
 
 std::uint64_t TextureCache::blurredBackdropFor(const std::filesystem::path& image) {
   if (image.empty()) return 0;
-  const std::string key = image.generic_string() + "#settlement-blur";
+  const std::string key = platform::pathToUtf8(image) + "#settlement-blur";
   if (const auto iterator = entries_.find(key); iterator != entries_.end()) {
     return iterator->second.failed ? 0 : iterator->second.texture;
   }

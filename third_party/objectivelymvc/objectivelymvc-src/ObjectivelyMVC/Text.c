@@ -672,10 +672,14 @@ static void render(View *self, Renderer *renderer) {
       return;
     }
 
+    if (this->texture && this->textureWrapWidth != wrapWidth) {
+      invalidate(this);
+    }
+
     if (this->texture == NULL) {
       SDL_Surface *surface = NULL;
 
-      if (hasEscapes(text)) {
+      if (!this->plainText && hasEscapes(text)) {
         TextSpan *spans = NULL;
         size_t count = 0;
 
@@ -720,6 +724,7 @@ static void render(View *self, Renderer *renderer) {
       };
 
       this->texture = $(renderer->device, createTexture, &texInfo, surface->pixels);
+      this->textureWrapWidth = wrapWidth;
 
       SDL_DestroySurface(surface);
     }
@@ -862,7 +867,7 @@ static SDL_Size sizeText(const Text *self, const char *text) {
 
   if (self->font->bitmap.surface) {
     $(self->font, sizeBitmapCharacters, text, 0, icons, &size.w, &size.h);
-  } else if (hasEscapes(text)) {
+  } else if (!self->plainText && hasEscapes(text)) {
     char *layout = MVC_LayoutText(self->font, text, self->color, icons, NULL, NULL);
     $(self->font, sizeCharacters, layout, &size.w, &size.h);
     free(layout);

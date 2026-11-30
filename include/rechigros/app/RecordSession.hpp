@@ -3,6 +3,8 @@
 #include "rechigros/app/VideoEncoder.hpp"
 #include "rechigros/render/GameRenderer.hpp"
 
+#include <atomic>
+#include <future>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -76,10 +78,12 @@ public:
   [[nodiscard]] float progress() const noexcept;
   [[nodiscard]] int renderedFrames() const noexcept { return renderedFrames_; }
   [[nodiscard]] int totalFrames() const noexcept { return totalFrames_; }
+  [[nodiscard]] bool finalizing() const noexcept { return finalization_.valid(); }
   [[nodiscard]] bool preparingAudio() const noexcept;
   [[nodiscard]] float audioProgress() const noexcept;
 
 private:
+  void releaseCapture(AppContext& context) noexcept;
   void releaseResources(AppContext& context) noexcept;
   // Deletes the output file of a run that did not finish. An encoder killed before it writes the
   // container index leaves a file no player can open, so it is removed rather than left beside
@@ -148,6 +152,15 @@ private:
   double encoderWriteMs_{};
   // True once the encoder has been opened for planar input, which is the fast path.
   bool encoderUsesPlanar_{};
+  bool captureReleased_{};
+  struct Finalization {
+    bool success{};
+    std::string error;
+    std::filesystem::path path;
+  };
+  std::atomic<bool> finalizationCancelled_{false};
+  // Destroyed first: an asynchronous task may still own the encoder and queue members.
+  std::future<Finalization> finalization_;
 
 };
 

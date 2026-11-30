@@ -1,6 +1,7 @@
 #include "rechigros/render/asset/TextureCache.hpp"
 
 #include "rechigros/platform/Gif.hpp"
+#include "rechigros/platform/FileSystem.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -71,6 +72,11 @@ gl::Texture* TextureCache::store(const std::string& key, Image image, bool white
 }
 
 namespace {
+std::string fileKey(const std::filesystem::path& path) {
+  const auto utf8 = path.generic_u8string();
+  return "file:" + std::string(utf8.begin(), utf8.end());
+}
+
 struct PendingTaskGuard {
   std::atomic<std::size_t>& counter;
   ~PendingTaskGuard() { counter.fetch_sub(1, std::memory_order_release); }
@@ -78,12 +84,29 @@ struct PendingTaskGuard {
 } // namespace
 
 void TextureCache::beginPrefetchAssets(const std::vector<std::string>& relativePaths) {
-  auto paths = std::make_shared<std::vector<std::string>>();
+  std::vector<PrefetchRequest> requested;
+  requested.reserve(relativePaths.size());
+  for (const auto& path : relativePaths) requested.push_back({"asset:" + path, path, {}});
+  beginPrefetch(std::move(requested));
+}
+
+void TextureCache::beginPrefetchFiles(const std::vector<std::filesystem::path>& paths) {
+  std::vector<PrefetchRequest> requested;
+  requested.reserve(paths.size());
+  for (const auto& path : paths) requested.push_back({fileKey(path), {}, path});
+  beginPrefetch(std::move(requested));
+}
+
+void TextureCache::beginPrefetch(std::vector<PrefetchRequest> requested) {
+  auto paths = std::make_shared<std::vector<PrefetchRequest>>();
+  paths->reserve(requested.size());
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
-    for (const auto& relativePath : relativePaths) {
-      const std::string key = "asset:" + relativePath;
-      if (!textures_.contains(key) && !decoded_.contains(key)) paths->push_back(relativePath);
+    for (auto& request : requested) {
+      if (textures_.contains(request.key) || decoded_.contains(request.key)
+          || failed_.contains(request.key) || prefetching_.contains(request.key)) continue;
+      prefetching_.insert(request.key);
+      paths->push_back(std::move(request));
     }
   }
   if (paths->empty()) return;
@@ -91,70 +114,78 @@ void TextureCache::beginPrefetchAssets(const std::vector<std::string>& relativeP
   const std::size_t workers = std::min<std::size_t>(paths->size(),
       std::clamp<std::size_t>(cores == 0 ? 2U : cores, 1U, 4U));
   auto next = std::make_shared<std::atomic<std::size_t>>(0);
-  prefetchPending_.fetch_add(paths->size(), std::memory_order_release);
   prefetchThreads_.reserve(prefetchThreads_.size() + workers);
+  prefetchPending_.fetch_add(paths->size(), std::memory_order_release);
   for (std::size_t worker = 0; worker < workers; ++worker) {
-    prefetchThreads_.emplace_back([this, next, paths] {
-      for (;;) {
-        const std::size_t index = next->fetch_add(1, std::memory_order_relaxed);
-        if (index >= paths->size()) return;
-        const std::string& relativePath = (*paths)[index];
-        PendingTaskGuard guard{prefetchPending_};
-        const std::string key = "asset:" + relativePath;
-        {
+    try {
+      prefetchThreads_.emplace_back([this, next, paths] {
+        for (;;) {
+          const std::size_t index = next->fetch_add(1, std::memory_order_relaxed);
+          if (index >= paths->size()) return;
+          const auto& request = (*paths)[index];
+          PendingTaskGuard guard{prefetchPending_};
+          Image image;
+          try {
+            if (request.file.empty()) {
+              const auto bytes = platform::AssetManager::readBinary(assetRoot_, request.asset);
+              if (!bytes.empty()) image = decodeImageMemory(bytes.data(), bytes.size());
+            } else {
+              image = decodeImage(request.file);
+            }
+            if (image.valid()) {
+              premultiply(image);
+              optimizeChannels(image);
+            }
+          } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[tex] prefetch failed %s: %s",
+                request.key.c_str(), error.what());
+          }
           std::lock_guard<std::mutex> guardLock(prefetchMutex_);
-          if (decoded_.find(key) != decoded_.end()) continue;
+          if (image.valid()) {
+            decoded_.emplace(request.key, std::move(image));
+          } else {
+            failed_.insert(request.key);
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[tex] image unavailable: %s",
+                request.key.c_str());
+          }
+          prefetching_.erase(request.key);
         }
-        const auto bytes = platform::AssetManager::readBinary(assetRoot_, relativePath);
-        if (bytes.empty()) continue;
-        Image image = decodeImageMemory(bytes.data(), bytes.size());
-        if (!image.valid()) continue;
-        premultiply(image);
-        optimizeChannels(image);
-        std::lock_guard<std::mutex> guardLock(prefetchMutex_);
-        decoded_.emplace(key, std::move(image));
+      });
+    } catch (const std::exception& error) {
+      SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[tex] prefetch worker unavailable: %s", error.what());
+      // Already-started workers consume the shared queue, including the remaining requests.
+      if (worker == 0) {
+        std::lock_guard<std::mutex> guard(prefetchMutex_);
+        for (const auto& request : *paths) {
+          prefetching_.erase(request.key);
+          failed_.insert(request.key);
+        }
+        prefetchPending_.fetch_sub(paths->size(), std::memory_order_release);
       }
-    });
+      break;
+    }
   }
 }
 
-void TextureCache::beginPrefetchFiles(const std::vector<std::filesystem::path>& requested) {
-  auto paths = std::make_shared<std::vector<std::filesystem::path>>();
-  {
-    std::lock_guard<std::mutex> guard(prefetchMutex_);
-    for (const auto& path : requested) {
-      const std::string key = "file:" + path.generic_string();
-      if (!textures_.contains(key) && !decoded_.contains(key)) paths->push_back(path);
-    }
-  }
-  if (paths->empty()) return;
-  const unsigned cores = std::thread::hardware_concurrency();
-  const std::size_t workers = std::min<std::size_t>(paths->size(),
-      std::clamp<std::size_t>(cores == 0 ? 2U : cores, 1U, 4U));
-  auto next = std::make_shared<std::atomic<std::size_t>>(0);
-  prefetchPending_.fetch_add(paths->size(), std::memory_order_release);
-  prefetchThreads_.reserve(prefetchThreads_.size() + workers);
-  for (std::size_t worker = 0; worker < workers; ++worker) {
-    prefetchThreads_.emplace_back([this, next, paths] {
-      for (;;) {
-        const std::size_t index = next->fetch_add(1, std::memory_order_relaxed);
-        if (index >= paths->size()) return;
-        const auto& path = (*paths)[index];
-        PendingTaskGuard guard{prefetchPending_};
-        const std::string key = "file:" + path.generic_string();
-        {
-          std::lock_guard<std::mutex> guardLock(prefetchMutex_);
-          if (decoded_.find(key) != decoded_.end()) continue;
-        }
-        Image image = decodeImage(path);
-        if (!image.valid()) continue;
-        premultiply(image);
-        optimizeChannels(image);
-        std::lock_guard<std::mutex> guardLock(prefetchMutex_);
-        decoded_.emplace(key, std::move(image));
-      }
-    });
-  }
+bool TextureCache::failed(const std::string& key) const {
+  std::lock_guard<std::mutex> guard(prefetchMutex_);
+  return failed_.contains(key);
+}
+
+void TextureCache::markFailed(const std::string& key) {
+  std::lock_guard<std::mutex> guard(prefetchMutex_);
+  failed_.insert(key);
+}
+
+void TextureCache::retryFailedPrefetch() {
+  std::lock_guard<std::mutex> guard(prefetchMutex_);
+  failed_.clear();
+  std::erase_if(animated_, [](const auto& entry) { return !entry.second.valid(); });
+}
+
+std::size_t TextureCache::failedPrefetches() const {
+  std::lock_guard<std::mutex> guard(prefetchMutex_);
+  return failed_.size();
 }
 
 TextureCache::~TextureCache() { awaitPrefetchAssets(); }
@@ -174,6 +205,7 @@ gl::Texture* TextureCache::loadAsset(const std::string& relativePath, bool white
   if (!white) {
     if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
   }
+  if (failed("asset:" + relativePath)) return nullptr;
   // An image decoded ahead of time only needs its upload, which is the part that has to be here.
   Image prefetched;
   {
@@ -209,6 +241,7 @@ gl::Texture* TextureCache::loadAssetDeferred(const std::string& relativePath) {
     return &it->second;
   }
   if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
+  if (failed(key)) return nullptr;
   Image image;
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
@@ -234,11 +267,12 @@ gl::Texture* TextureCache::loadAssetDeferred(const std::string& relativePath) {
 }
 
 gl::Texture* TextureCache::loadFileDeferred(const std::filesystem::path& path) {
-  const std::string key = "file:" + path.generic_string();
+  const std::string key = fileKey(path);
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
   if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
+  if (failed(key)) return nullptr;
   Image image;
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
@@ -330,10 +364,11 @@ gl::Texture* TextureCache::loadAssetFlipped(const std::string& relativePath) {
 }
 
 Image TextureCache::imageForFile(const std::filesystem::path& path) {
+  if (failed(fileKey(path))) return {};
   Image image;
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
-    if (const auto ready = decoded_.find("file:" + path.generic_string()); ready != decoded_.end()) {
+    if (const auto ready = decoded_.find(fileKey(path)); ready != decoded_.end()) {
       image = ready->second;
     }
   }
@@ -343,23 +378,27 @@ Image TextureCache::imageForFile(const std::filesystem::path& path) {
 }
 
 gl::Texture* TextureCache::loadFile(const std::filesystem::path& path, bool white) {
-  const std::string key = "file:" + path.generic_string() + (white ? "#w" : "");
+  const std::string key = fileKey(path) + (white ? "#w" : "");
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
   if (!white) {
     if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
   }
+  const std::string sourceKey = fileKey(path);
+  if (failed(sourceKey)) return nullptr;
   Image prefetched;
   {
     std::lock_guard<std::mutex> guard(prefetchMutex_);
-    if (const auto ready = decoded_.find("file:" + path.generic_string()); ready != decoded_.end()) {
+    if (const auto ready = decoded_.find(sourceKey); ready != decoded_.end()) {
       prefetched = std::move(ready->second);
       decoded_.erase(ready);
     }
   }
-  if (prefetched.valid()) return store(key, std::move(prefetched), white);
-  return store(key, decodeImage(path), white);
+  if (!prefetched.valid()) prefetched = decodeImage(path);
+  auto* texture = store(key, std::move(prefetched), white);
+  if (texture == nullptr) markFailed(sourceKey);
+  return texture;
 }
 
 gl::Texture* TextureCache::loadPixels(const std::string& key, Image image) {
@@ -367,8 +406,16 @@ gl::Texture* TextureCache::loadPixels(const std::string& key, Image image) {
 }
 
 void TextureCache::clear() noexcept {
+  awaitPrefetchAssets();
+  {
+    std::lock_guard<std::mutex> guard(prefetchMutex_);
+    decoded_.clear();
+    prefetching_.clear();
+    failed_.clear();
+  }
   deferred_.clear();
   textures_.clear();
+  animated_.clear();
   white_.reset();
 }
 
@@ -434,31 +481,16 @@ bool TextureCache::isGifPath(const std::filesystem::path& path) {
 
 AnimatedTexture* TextureCache::loadGifFile(const std::filesystem::path& path) {
   if (path.empty()) return nullptr;
-  const auto key = path.string();
+  const auto key = platform::pathToUtf8(path);
   if (const auto cached = animated_.find(key); cached != animated_.end()) {
     return cached->second.valid() ? &cached->second : nullptr;
   }
 
-  std::vector<std::uint8_t> bytes;
-  std::error_code error;
-  const auto size = std::filesystem::file_size(path, error);
-  if (error || size == 0) {
+  const auto bytes = platform::readBinaryFile(path);
+  if (bytes.empty()) {
     animated_.emplace(key, AnimatedTexture{});
     return nullptr;
   }
-  bytes.resize(static_cast<std::size_t>(size));
-  std::FILE* file = nullptr;
-#ifdef _MSC_VER
-  if (fopen_s(&file, path.string().c_str(), "rb") != 0) file = nullptr;
-#else
-  file = std::fopen(path.string().c_str(), "rb");
-#endif
-  if (file == nullptr) {
-    animated_.emplace(key, AnimatedTexture{});
-    return nullptr;
-  }
-  std::fread(bytes.data(), 1, bytes.size(), file);
-  std::fclose(file);
 
   platform::GifImage decoded;
   if (!platform::decodeGif(bytes, decoded) || decoded.frames.empty()) {

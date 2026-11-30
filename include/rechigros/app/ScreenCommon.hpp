@@ -2,7 +2,7 @@
 
 #include "rechigros/app/AppContext.hpp"
 
-#include "imgui.h"
+#include "rechigros/app/Ui.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -19,7 +19,7 @@ struct ScreenSize {
 // Uniform scale for the 731x415 design space; clamped so tiny and huge windows
 // both stay usable.
 [[nodiscard]] float layoutScale();
-[[nodiscard]] ImVec2 designPosition(ImVec2 size, float scale, float x, float y);
+[[nodiscard]] ui::Point designPosition(ui::Point size, float scale, float x, float y);
 
 // Texture for an asset stored below `assets/`, e.g. "res/start.png".
 [[nodiscard]] std::uint64_t assetTexture(AppContext& context, const std::string& relativePath,
@@ -27,13 +27,13 @@ struct ScreenSize {
 [[nodiscard]] std::uint64_t coverTexture(AppContext& context, const ChartRecord& record,
     int maxSize);
 [[nodiscard]] const char* gradeAssetName(int gradeIndex);
-[[nodiscard]] ImU32 gradeColor(int gradeIndex);
-void drawGradeImage(AppContext& context, ImDrawList* drawList, ImVec2 center, float size,
+[[nodiscard]] ui::Color gradeColor(int gradeIndex);
+void drawGradeImage(AppContext& context, ui::Paint* drawList, ui::Point center, float size,
     int gradeIndex, float alpha = 1.0F);
 
-void drawTextRight(ImDrawList* drawList, ImVec2 rightCenter, float size, ImU32 color,
+void drawTextRight(ui::Paint* drawList, ui::Point rightCenter, float size, ui::Color color,
     const char* text);
-void drawTextLeftCentered(ImDrawList* drawList, ImVec2 leftCenter, float size, ImU32 color,
+void drawTextLeftCentered(ui::Paint* drawList, ui::Point leftCenter, float size, ui::Color color,
     const char* text);
 [[nodiscard]] std::string formatPlayTime(double seconds);
 

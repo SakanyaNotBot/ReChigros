@@ -6,6 +6,7 @@
 #include "rechigros/app/Screens.hpp"
 #include "rechigros/app/UiStyle.hpp"
 #include "rechigros/app/UiLayout.hpp"
+#include "rechigros/app/UiText.hpp"
 #include "rechigros/app/Settings.hpp"
 #include "rechigros/audio/AudioEngine.hpp"
 #include "rechigros/audio/Decoder.hpp"
@@ -17,7 +18,7 @@
 #include "rechigros/platform/FileSystem.hpp"
 #include "rechigros/render/gl/Gl.hpp"
 
-#include <imgui.h>
+#include "rechigros/app/Ui.hpp"
 #include <miniz.h>
 
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -337,21 +339,18 @@ TextureUploadProbe* TextureUploadProbe::active{};
 #endif
 
 // Draws one screen into an off-screen frame and returns how many vertices it produced.
-// ImGui builds draw lists on the CPU, so a screen can be exercised without a window or a
+// The MVC recording renderer builds geometry on the CPU, so a screen can be exercised without a window or a
 // graphics context. The page is announced exactly as the running loop does, so press ownership
 // behaves the same here as in the application.
 int drawScreenHeadless(AppContext& context, void (*draw)(AppContext&)) {
-  ImGui::NewFrame();
+  auto metrics = ui::metrics();
+  metrics.nowSec = context.nowSec;
+  metrics.deltaSec = static_cast<float>(context.deltaSec > 0 ? context.deltaSec : 1.0 / 60.0);
+  ui::beginFrame(metrics);
   ui::beginPage(static_cast<int>(context.screen));
   draw(context);
-  ImGui::Render();
-  const ImDrawData* data = ImGui::GetDrawData();
-  if (data == nullptr) return 0;
-  int vertices = 0;
-  for (int list = 0; list < data->CmdListsCount; ++list) {
-    vertices += data->CmdLists[list]->VtxBuffer.Size;
-  }
-  return vertices;
+  ui::render();
+  return static_cast<int>(ui::vertexCount());
 }
 
 } // namespace
@@ -546,8 +545,11 @@ int runSelfTest() {
 
   // Drive the same pointer and update entry points as the running loop. The opening must stay
   // frozen while its menu is up, then resume the existing run after a manual Continue.
-  if (chartLoaded) {
+  for (const int density : {1, 2, 3}) {
+    if (!chartLoaded) break;
     AppContext context(work / "intro-pause");
+    context.drawableWidth = context.windowWidth * density;
+    context.drawableHeight = context.windowHeight * density;
     context.play.chartFile = chartPath;
     context.play.autoplay = true;
     context.screen = Screen::Game;
@@ -562,10 +564,20 @@ int runSelfTest() {
     step(12);
     const game::Chart* const originalChart = context.game.chart.get();
     const double frozenIntro = context.game.introElapsedSec;
-    gamePointerDown(context, 41, 40.0F, 40.0F);
-    gamePointerUp(context, 41);
-    gamePointerDown(context, 42, 40.0F, 40.0F);
-    gamePointerUp(context, 42);
+    const auto rawTouch = [&](Uint32 type, std::uint64_t id, float x, float y) {
+      SDL_Event event{};
+      event.type = type;
+      event.tfinger.touchID = 9;
+      event.tfinger.fingerID = 0x8000000000000000ULL | id;
+      event.tfinger.x = x / context.windowWidth;
+      event.tfinger.y = y / context.windowHeight;
+      dispatchGameTouch(context, event, static_cast<float>(context.windowWidth),
+          static_cast<float>(context.windowHeight));
+    };
+    rawTouch(SDL_EVENT_FINGER_DOWN, 41, 40.0F, 40.0F);
+    rawTouch(SDL_EVENT_FINGER_UP, 41, 40.0F, 40.0F);
+    rawTouch(SDL_EVENT_FINGER_DOWN, 42, 40.0F, 40.0F);
+    rawTouch(SDL_EVENT_FINGER_UP, 42, 40.0F, 40.0F);
     const bool opened = context.game.pause == GameRuntime::Pause::Menu;
     step(120);
     const bool stayedFrozen = opened && context.game.pause == GameRuntime::Pause::Menu
@@ -576,8 +588,9 @@ int runSelfTest() {
             + std::to_string(context.game.introElapsedSec));
 
     context.nowSec += 1.0;
-    gamePointerDown(context, 43, 773.0F, 360.0F);
-    gamePointerUp(context, 43);
+    rawTouch(SDL_EVENT_FINGER_DOWN, 43, 773.0F, 360.0F);
+    rawTouch(SDL_EVENT_FINGER_UP, 43, 773.0F, 360.0F);
+    report(context.heldPointers.empty(), "raw high-bit finger ids release during an autoplay pause");
     const bool countdown = context.game.pause == GameRuntime::Pause::Countdown;
     step(181);
     const bool resumed = countdown && context.game.pause == GameRuntime::Pause::None
@@ -703,27 +716,20 @@ int runSelfTest() {
   // Every screen must build a non-empty frame without a window. This catches a screen that
   // draws nothing, throws, or crashes when the renderer has not been initialised.
   {
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.LogFilename = nullptr;
-    io.DisplaySize = ImVec2(1280.0F, 720.0F);
-    io.DeltaTime = 1.0F / 60.0F;
-    ui::applyTheme();
-    io.DisplayFramebufferScale = ImVec2(1.25F, 1.0F);
-    ui::Canvas highDensityCanvas = ui::canvas();
-    const float logicalWidth = ui::labelWidth(highDensityCanvas, "ratio", 20.0F, false);
-    const float nativeWidth = ui::labelWidth(highDensityCanvas, "ratio", 25.0F, false);
-    report(std::abs(logicalWidth - nativeWidth) <= 0.001F,
+    report(ui::initializeHeadless(), "MVC headless interface initialized");
+    ui::Metrics metrics;
+    metrics.size = {1280.0F, 720.0F};
+    metrics.framebufferScale = {1.0F, 1.0F};
+    ui::setMetrics(metrics);
+
+    const float logicalWidth = ui::labelWidth(ui::canvas(), "ratio", 20.0F, false);
+    metrics.framebufferScale = {1.25F, 1.0F};
+    ui::setMetrics(metrics);
+    const float highDensityWidth = ui::labelWidth(ui::canvas(), "ratio", 20.0F, false);
+    report(logicalWidth > 0.0F && std::abs(logicalWidth - highDensityWidth) <= 0.001F,
         "high-density text keeps logical metrics");
-    io.DisplayFramebufferScale = ImVec2(1.0F, 1.0F);
-    io.Fonts->AddFontDefault();
-    unsigned char* pixels = nullptr;
-    int atlasWidth = 0;
-    int atlasHeight = 0;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasWidth, &atlasHeight);
-    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    metrics.framebufferScale = {1.0F, 1.0F};
+    ui::setMetrics(metrics);
 
     AppContext context(work / "ui");
     const std::pair<const char*, void (*)(AppContext&)> screens[] = {
@@ -762,12 +768,12 @@ int runSelfTest() {
       // registered rectangles from the bottom up and presses the one that opens the page.
       const auto pressAt = [&](float x, float y) {
         context.screen = Screen::Settings;
-        io.AddMousePosEvent(x, y);
+        ui::enqueuePointerMotion(x, y);
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawSettingsScreen);
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawSettingsScreen);
         drawScreenHeadless(context, drawSettingsScreen);
       };
@@ -778,7 +784,7 @@ int runSelfTest() {
         context.screen = Screen::Settings;
         context.settingsTab = 1;
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMouseWheelEvent(0.0F, -6.0F);
+        ui::enqueueWheel(0.0F, -6.0F);
         drawScreenHeadless(context, drawSettingsScreen);
         const std::vector<std::array<float, 4>> rects = registeredSettingsControlRects();
         for (std::size_t index = rects.size(); index-- > 0 && !openedCalibration;) {
@@ -793,7 +799,7 @@ int runSelfTest() {
           }
         }
       }
-      io.AddMousePosEvent(-100.0F, -100.0F);
+      ui::enqueuePointerMotion(-100.0F, -100.0F);
       report(openedCalibration, "the calibration row opens the calibration page");
       report(context.settingsReturn == Screen::Library,
           "opening calibration leaves the settings page's target alone",
@@ -816,28 +822,28 @@ int runSelfTest() {
       const CalibrationRuntime previousCalibration = context.calibration;
       audio::AudioEngine* const previousAudio = context.audio;
       const bool previousSettingsDirty = context.settingsDirty;
-      const ImVec2 previousDisplaySize = io.DisplaySize;
+      const ui::Point previousDisplaySize = ui::metrics().size;
       context.screen = Screen::Calibration;
       context.audio = nullptr;
       context.calibration.audioLoaded = true;
       context.calibration.offsetMs = -1200.0F;
-      io.DisplaySize = ImVec2(1280.0F, 720.0F);
-      io.AddMousePosEvent(120.0F, 360.0F);
+      metrics.size = ui::Point(1280.0F, 720.0F); ui::setMetrics(metrics);
+      ui::enqueuePointerMotion(120.0F, 360.0F);
       drawScreenHeadless(context, drawCalibrationScreen);
 
       float markerY = 0.0F;
       bool markerVisible = false;
       std::size_t markersBefore = 0;
       calibrationTapMarkerDiagnostics(markerY, markerVisible, markersBefore);
-      const float lineY = io.DisplaySize.y * 0.75F;
+      const float lineY = ui::metrics().size.y * 0.75F;
       const bool theoreticalTapBelowLine = markerVisible && markerY > lineY
-          && markerY < io.DisplaySize.y;
+          && markerY < ui::metrics().size.y;
 
       // With a zero playhead and -1200 ms offset, loopTime is 1.2: the note has crossed the
       // line and is not drawn again, but a real stage press must still record its marker.
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawCalibrationScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawCalibrationScreen);
       std::size_t markersAfter = 0;
       calibrationTapMarkerDiagnostics(markerY, markerVisible, markersAfter);
@@ -849,13 +855,13 @@ int runSelfTest() {
               && markersAfter == markersBefore + 1,
           "calibration tap records a marker after the note crosses the line", detail);
 
-      io.AddMousePosEvent(-100.0F, -100.0F);
+      ui::enqueuePointerMotion(-100.0F, -100.0F);
       exitCalibration(context, false);
       context.calibration = previousCalibration;
       context.audio = previousAudio;
       context.settingsDirty = previousSettingsDirty;
       context.screen = previousScreen;
-      io.DisplaySize = previousDisplaySize;
+      metrics.size = previousDisplaySize; ui::setMetrics(metrics);
     }
 
     {
@@ -1047,6 +1053,80 @@ int runSelfTest() {
 #endif
 
     {
+      ui::UiFontCache fonts;
+      (void)fonts.initialize(platform::assetRoot());
+      bool covered = true;
+      for (const char32_t codepoint : U"\u03AC\u03AD\u03AE\u03AF\u03CC\u03CD\u03CE\u038F\u0390\u03B0\u1F04\u00E9\u0101\u0416\u00FC") {
+        if (codepoint == 0) continue;
+        covered &= fonts.hasGlyph(static_cast<std::uint32_t>(codepoint));
+      }
+      report(covered, "interface text resolves extended Unicode glyphs through the shared font chain");
+      fonts.shutdown();
+      report(!fonts.hasGlyph(0x03AC), "font teardown invalidates interface glyph coverage");
+    }
+
+    {
+      AppContext failureContext(work / "loading-failure");
+      failureContext.screen = Screen::Game;
+      failureContext.game.loading = true;
+      failureContext.game.loadingFrames = 2;
+      pollChartLoad(failureContext);
+      report(!failureContext.game.loading && failureContext.screen == Screen::Library
+              && !failureContext.loadError.empty(),
+          "a lost load task exits the loading screen with a reason");
+
+      auto release = std::make_shared<std::promise<void>>();
+      const auto gate = release->get_future().share();
+      failureContext.screen = Screen::Game;
+      failureContext.game.loading = true;
+      failureContext.game.loadingFrames = 2;
+      failureContext.game.chartLoad = std::async(std::launch::async, [gate] {
+        (void)gate.wait_for(std::chrono::seconds(2));
+        return GameRuntime::LoadedRun{};
+      });
+      failureContext.advanceRenderer = [&] {
+        failureContext.loadError = "test renderer failure";
+        return false;
+      };
+      pollChartLoad(failureContext);
+      report(!failureContext.game.loading && failureContext.screen == Screen::Library
+              && failureContext.retiredChartLoads.size() == 1
+              && failureContext.retiredChartLoads.front().wait_for(std::chrono::seconds(0))
+                  == std::future_status::timeout,
+          "renderer failure exits without joining an unfinished chart worker");
+      release->set_value();
+      for (auto& load : failureContext.retiredChartLoads) load.wait();
+      failureContext.retiredChartLoads.clear();
+      failureContext.advanceRenderer = {};
+
+      std::promise<GameRuntime::LoadedRun> broken;
+      failureContext.game.chartLoad = broken.get_future();
+      broken.set_exception(std::make_exception_ptr(std::runtime_error("test decode failure")));
+      failureContext.screen = Screen::Game;
+      failureContext.game.loading = true;
+      failureContext.game.loadingFrames = 2;
+      pollChartLoad(failureContext);
+      report(!failureContext.game.loading && failureContext.screen == Screen::Library
+              && failureContext.loadError.find("test decode failure") != std::string::npos,
+          "a worker exception becomes a visible load failure instead of a fatal exit");
+
+      failureContext.screen = Screen::Game;
+      failureContext.play.chartFile = chartPath;
+      failureContext.game.loading = true;
+      failureContext.game.loadingFrames = 2;
+      failureContext.game.pendingRun.emplace();
+      failureContext.game.pendingRun->chart = chart::ChartLoader::loadFromFile(chartPath);
+      for (int attempt = 0; attempt < 200 && failureContext.game.loading; ++attempt) {
+        failureContext.textures.pump();
+        pollChartLoad(failureContext);
+        if (failureContext.game.loading) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      report(!failureContext.game.loading && failureContext.game.loaded,
+          "a normal chart can load after a failed attempt");
+      gameLeave(failureContext);
+    }
+
+    {
       // A reset discards the settlement request as well as uploaded textures. Polling the
       // same pending run requests its backdrop again and can still finish loading.
       AppContext loadingContext(work / "loading-reset");
@@ -1107,10 +1187,10 @@ int runSelfTest() {
     context.settings.realtimeAccuracy = false;
     context.settings.autoplay = false;
     context.screen = Screen::Settings;
-    io.DisplaySize = ImVec2(1920.0F, 1170.0F);
-    io.AddMousePosEvent(640.0F, 300.0F);
+    metrics.size = ui::Point(1920.0F, 1170.0F); ui::setMetrics(metrics);
+    ui::enqueuePointerMotion(640.0F, 300.0F);
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMouseWheelEvent(0.0F, -20.0F);
+    ui::enqueueWheel(0.0F, -20.0F);
     drawScreenHeadless(context, drawSettingsScreen);
     // The row address depends on the page contents above it, and adding a row shifts every
     // switch below. Instead of hard-coding a coordinate, walk down the visible rows and press
@@ -1120,17 +1200,17 @@ int runSelfTest() {
     for (float y = 260.0F; y < 1140.0F && !toggledAfterScroll; y += 24.0F) {
       context.settings.realtimeAccuracy = false;
       context.settingsDirty = false;
-      io.AddMousePosEvent(640.0F, y);
+      ui::enqueuePointerMotion(640.0F, y);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawSettingsScreen);
       drawScreenHeadless(context, drawSettingsScreen);
       toggledAfterScroll = context.settings.realtimeAccuracy && context.settingsDirty;
     }
     report(toggledAfterScroll, "settings switch toggles after scrolling");
-    io.AddMousePosEvent(-100.0F, -100.0F);
+    ui::enqueuePointerMotion(-100.0F, -100.0F);
     drawScreenHeadless(context, drawSettingsScreen);
 
     // A finger drag that starts on a row must scroll the page, not toggle the row. The
@@ -1146,15 +1226,15 @@ int runSelfTest() {
     for (float y = 260.0F; y < 1140.0F && !landedOnRow; y += 24.0F) {
       context.settings.realtimeAccuracy = false;
       context.settingsDirty = false;
-      io.AddMousePosEvent(640.0F, y);
+      ui::enqueuePointerMotion(640.0F, y);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMousePosEvent(640.0F, y + 80.0F);
+      ui::enqueuePointerMotion(640.0F, y + 80.0F);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMousePosEvent(640.0F, y);
+      ui::enqueuePointerMotion(640.0F, y);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawSettingsScreen);
       drawScreenHeadless(context, drawSettingsScreen);
       // A press that reached a row is one whose release over the same row would have
@@ -1165,28 +1245,28 @@ int runSelfTest() {
       }
     }
     report(dragCancelled, "dragging from a row scrolls instead of toggling");
-    io.AddMousePosEvent(-100.0F, -100.0F);
+    ui::enqueuePointerMotion(-100.0F, -100.0F);
     drawScreenHeadless(context, drawSettingsScreen);
 
     context.settings.realtimeAccuracy = false;
     context.settingsDirty = false;
-    io.AddMousePosEvent(400.0F, 400.0F);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerMotion(400.0F, 400.0F);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMousePosEvent(50.0F, 400.0F);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerMotion(50.0F, 400.0F);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawSettingsScreen);
     report(!context.settings.realtimeAccuracy, "settings switch release outside cancels");
-    io.AddMousePosEvent(400.0F, 400.0F);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerMotion(400.0F, 400.0F);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMousePosEvent(410.0F, 440.0F);
+    ui::enqueuePointerMotion(410.0F, 440.0F);
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMousePosEvent(400.0F, 400.0F);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerMotion(400.0F, 400.0F);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawSettingsScreen);
     report(!context.settings.realtimeAccuracy, "settings switch drag cancels");
-    io.AddMousePosEvent(-100.0F, -100.0F);
+    ui::enqueuePointerMotion(-100.0F, -100.0F);
     drawScreenHeadless(context, drawSettingsScreen);
 
     const auto sliderX = [](const std::array<float, 4>& rect, float fraction) {
@@ -1211,9 +1291,9 @@ int runSelfTest() {
     ui::setInterfaceScale(1.0F);
     context.settings.keyScale = 0.7F;
     context.screen = Screen::Settings;
-    io.DisplaySize = ImVec2(1920.0F, 1080.0F);
-    io.AddMousePosEvent(640.0F, 500.0F);
-    io.AddMouseWheelEvent(0.0F, 10000.0F);
+    metrics.size = ui::Point(1920.0F, 1080.0F); ui::setMetrics(metrics);
+    ui::enqueuePointerMotion(640.0F, 500.0F);
+    ui::enqueueWheel(0.0F, 10000.0F);
     drawScreenHeadless(context, drawSettingsScreen);
     drawScreenHeadless(context, drawSettingsScreen);
     const auto sliderRects = registeredSettingsControlRects();
@@ -1222,12 +1302,12 @@ int runSelfTest() {
     if (followsSpan) {
       const auto& rect = sliderRects[1];
       const float y = (rect[1] + rect[3]) * 0.5F;
-      io.AddMousePosEvent(sliderX(rect, 0.10F), y);
+      ui::enqueuePointerMotion(sliderX(rect, 0.10F), y);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawSettingsScreen);
       for (const float fraction : {0.10F, 0.25F, 0.50F, 0.75F, 0.90F}) {
-        io.AddMousePosEvent(sliderX(rect, fraction), y);
+        ui::enqueuePointerMotion(sliderX(rect, fraction), y);
         drawScreenHeadless(context, drawSettingsScreen);
         const float expected = fraction < 0.1001F ? 0.70F
             : std::round((0.7F + fraction * 0.8F) * 100.0F) / 100.0F;
@@ -1238,7 +1318,7 @@ int runSelfTest() {
             context.settings.keyScale, fraction < 0.89F ? " " : "");
         trajectory += point;
       }
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawSettingsScreen);
       char geometry[192];
       std::snprintf(geometry, sizeof(geometry), " uiScale=%.3f rect=%.1f,%.1f,%.1f,%.1f",
@@ -1250,11 +1330,11 @@ int runSelfTest() {
       const auto& rect = sliderRects[1];
       const float y = (rect[1] + rect[3]) * 0.5F;
       context.settings.keyScale = 0.7F;
-      io.AddMousePosEvent(sliderX(rect, 0.25F), y);
+      ui::enqueuePointerMotion(sliderX(rect, 0.25F), y);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawSettingsScreen);
       char detail[96];
       std::snprintf(detail, sizeof(detail), "expected=0.90 actual=%.3f", context.settings.keyScale);
@@ -1263,19 +1343,19 @@ int runSelfTest() {
       report(std::abs((rect[3] - rect[1]) - ui::canvas().dp(56.0F)) < 0.01F,
           "slider hit target is 56dp high", "height=" + std::to_string(rect[3] - rect[1]));
       context.settings.keyScale = 0.7F;
-      io.AddMousePosEvent(sliderX(rect, 0.50F), y);
+      ui::enqueuePointerMotion(sliderX(rect, 0.50F), y);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMousePosEvent(sliderX(rect, 0.50F), y + 80.0F);
+      ui::enqueuePointerMotion(sliderX(rect, 0.50F), y + 80.0F);
       drawScreenHeadless(context, drawSettingsScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawSettingsScreen);
       report(std::abs(context.settings.keyScale - 0.7F) < 0.001F,
           "vertical drags scroll instead of changing the slider");
 
       context.settings.keyScale = 0.7F;
-      io.AddMouseWheelEvent(0.0F, 10000.0F);
+      ui::enqueueWheel(0.0F, 10000.0F);
       drawScreenHeadless(context, drawSettingsScreen);
       drawScreenHeadless(context, drawSettingsScreen);
       const auto lockedRects = registeredSettingsControlRects();
@@ -1284,20 +1364,20 @@ int runSelfTest() {
         const auto& locked = lockedRects[1];
         const float lockedY = (locked[1] + locked[3]) * 0.5F;
         const float outsideY = lockedY - 180.0F;
-        io.AddMousePosEvent(sliderX(locked, 0.50F), lockedY);
+        ui::enqueuePointerMotion(sliderX(locked, 0.50F), lockedY);
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMousePosEvent(sliderX(locked, 0.25F), lockedY);
+        ui::enqueuePointerMotion(sliderX(locked, 0.25F), lockedY);
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMousePosEvent(sliderX(locked, 0.25F), outsideY);
+        ui::enqueuePointerMotion(sliderX(locked, 0.25F), outsideY);
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMousePosEvent(sliderX(locked, 0.90F), outsideY);
+        ui::enqueuePointerMotion(sliderX(locked, 0.90F), outsideY);
         drawScreenHeadless(context, drawSettingsScreen);
         const auto currentRects = registeredSettingsControlRects();
         retained = currentRects.size() > 1 && currentRects[1] == lockedRects[1]
             && std::abs(context.settings.keyScale - 1.42F) < 0.001F;
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawSettingsScreen);
         retained &= std::abs(context.settings.keyScale - 1.42F) < 0.001F;
       }
@@ -1308,36 +1388,100 @@ int runSelfTest() {
     context.settingsTab = 2;
     context.settings.replayEnabled = false;
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMousePosEvent(1650.0F, 362.0F);
+    ui::enqueuePointerMotion(1650.0F, 362.0F);
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawSettingsScreen);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawSettingsScreen);
     drawScreenHeadless(context, drawSettingsScreen);
     report(context.settings.replayEnabled, "settings switch icon toggles",
-        "down=" + std::to_string(io.MouseDown[0]));
+        "down=" + std::to_string(ui::input().down));
+    context.settings.replayEnabled = false;
+    drawScreenHeadless(context, drawSettingsScreen);
+    ui::enqueuePointerButton(true);
+    ui::enqueuePointerButton(false);
+    drawScreenHeadless(context, drawSettingsScreen);
+    report(context.settings.replayEnabled, "a rapid settings tap survives one SDL batch");
     context.settings.replayEnabled = true;
     context.nowSec += 1.0;
     drawScreenHeadless(context, drawSettingsScreen);
     int markVertices = 0;
-    const ImDrawData* settingsDraw = ImGui::GetDrawData();
-    if (settingsDraw != nullptr) {
-      const ImU32 markColor = IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
-      for (int list = 0; list < settingsDraw->CmdListsCount; ++list) {
-        for (const ImDrawVert& vertex : settingsDraw->CmdLists[list]->VtxBuffer) {
-          if (vertex.col == markColor) ++markVertices;
-        }
-      }
+    for (const auto& vertex : ui::vertices()) {
+      if (vertex.color == ui::color(255, 255, 255, 255)) ++markVertices;
     }
     report(markVertices > 0, "checked switch draws contrasting mark",
         "vertices=" + std::to_string(markVertices));
     context.settings.replayEnabled = false;
     context.settingsTab = 0;
-    io.DisplaySize = ImVec2(1280.0F, 720.0F);
+    metrics.size = ui::Point(1280.0F, 720.0F); ui::setMetrics(metrics);
+
+    {
+      context.screen = Screen::Settings;
+      context.settingsTab = 0;
+      ui::enqueuePointerMotion(640.0F, 350.0F);
+      ui::enqueueWheel(0.0F, -6.0F);
+      drawScreenHeadless(context, drawSettingsScreen);
+      const float savedScroll = settingsScrollPosition(0);
+      context.settingsTab = 1;
+      navigateTo(context, Screen::Home);
+      context.nowSec += 1.0;
+      navigateTo(context, Screen::Settings);
+      drawScreenHeadless(context, drawSettingsScreen);
+      report(context.settingsTab == 1 && settingsScrollPosition(0) == savedScroll
+              && savedScroll > 0.0F,
+          "settings reentry keeps its tab and each tab's scroll position");
+      context.settingsTab = 0;
+      drawScreenHeadless(context, drawSettingsScreen);
+      ui::enqueueWheel(0.0F, 10000.0F);
+      drawScreenHeadless(context, drawSettingsScreen);
+    }
+
+    {
+      AppContext scrolling(work / "retained-grid");
+      for (int index = 0; index < 32; ++index) {
+        const auto pack = scrolling.library.packsRoot() / ("item-" + std::to_string(index));
+        std::filesystem::create_directories(pack);
+        writeText(pack / "info.json", "{\"name\":\"Item " + std::to_string(index)
+            + "\",\"chart\":\"chart.json\",\"music\":\"song.ogg\",\"illustration\":\"cover.png\"}");
+        writeText(pack / "chart.json", kChartJson);
+        writeText(pack / "song.ogg", "OggS");
+        writeText(pack / "cover.png", "PNG");
+      }
+      (void)scrolling.library.records();
+      navigateTo(scrolling, Screen::Library);
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+      ui::enqueuePointerMotion(640.0F, 350.0F);
+      ui::enqueueWheel(0.0F, -6.0F);
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+      const int savedScroll = libraryScrollPosition();
+      scrolling.nowSec += 1.0;
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+      report(savedScroll > 0 && libraryScrollPosition() == savedScroll,
+          "a long frame does not reset library scrolling");
+      navigateTo(scrolling, Screen::Home);
+      scrolling.nowSec += 1.0;
+      navigateTo(scrolling, Screen::Library);
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+      report(libraryScrollPosition() == savedScroll, "library reentry retains scrolling");
+      const auto removed = scrolling.library.records().back().id;
+      scrolling.library.remove({removed});
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+      report(scrolling.library.ready() && libraryScrollPosition() == savedScroll,
+          "deleting one chart keeps the index ready and the visible scroll position");
+      scrolling.library.invalidate();
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+      report(libraryScrollPosition() == savedScroll,
+          "an asynchronous library refresh does not clamp scrolling to an empty list");
+      (void)scrolling.library.records();
+      ui::enqueueWheel(0.0F, 10000.0F);
+      drawScreenHeadless(scrolling, drawLibraryScreen);
+    }
 
     // The library and detail screens must reflect what the library actually holds, so an
-    // empty library and a populated one have to produce different frames.
+    // empty library and a populated one have to produce different frames. Join the scan
+    // before measuring either frame so worker scheduling cannot leave the placeholder up.
+    const auto emptyLibraryCount = context.library.records().size();
     drawScreenHeadless(context, drawLibraryScreen);
     const int emptyLibraryVertices = drawScreenHeadless(context, drawLibraryScreen);
     std::string uiChartId;
@@ -1349,9 +1493,11 @@ int runSelfTest() {
         // A failure here is reported by the import check earlier in this run.
       }
     }
+    const auto filledLibraryCount = context.library.records().size();
     drawScreenHeadless(context, drawLibraryScreen);
     const int filledLibraryVertices = drawScreenHeadless(context, drawLibraryScreen);
-    report(!uiChartId.empty() && filledLibraryVertices > emptyLibraryVertices,
+    report(!uiChartId.empty() && filledLibraryCount > emptyLibraryCount
+            && filledLibraryVertices > emptyLibraryVertices,
         "library screen reflects its content",
         "empty=" + std::to_string(emptyLibraryVertices) +
             ", filled=" + std::to_string(filledLibraryVertices));
@@ -1402,11 +1548,11 @@ int runSelfTest() {
         context.screen = Screen::Library;
         context.manageMode = false;
         context.selectedIds.clear();
-        io.AddMousePosEvent(x, kCardProbeY);
+        ui::enqueuePointerMotion(x, kCardProbeY);
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
         if (context.screen != Screen::Detail || context.activeChartId.empty()) continue;
@@ -1433,10 +1579,10 @@ int runSelfTest() {
       if (!tappedCardId.empty()) {
         navigateTo(context, Screen::Library);
         context.nowSec += 1.0;
-        io.AddMousePosEvent(cardProbeX, kCardProbeY);
+        ui::enqueuePointerMotion(cardProbeX, kCardProbeY);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawLibraryScreen);
         for (int frame = 0; frame < 12; ++frame) {
           context.nowSec += 0.05;
@@ -1444,7 +1590,7 @@ int runSelfTest() {
         }
         holdClaimedCard = context.manageMode && context.selectedIds.size() == 1
             && context.selectedIds.front() == tappedCardId;
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
         holdStayedInLibrary = context.screen == Screen::Library;
@@ -1477,10 +1623,10 @@ int runSelfTest() {
         context.selectedIds.push_back(tappedCardId);
         context.screen = Screen::Library;
         context.nowSec += 1.0;
-        io.AddMousePosEvent(cardProbeX, kCardProbeY);
+        ui::enqueuePointerMotion(cardProbeX, kCardProbeY);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawLibraryScreen);
         for (int frame = 0; frame < 12; ++frame) {
           context.nowSec += 0.05;
@@ -1488,7 +1634,7 @@ int runSelfTest() {
         }
         holdWhileManagingKeptSelection = context.manageMode
             && context.selectedIds.size() == 1 && context.selectedIds.front() == tappedCardId;
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
       }
@@ -1501,17 +1647,17 @@ int runSelfTest() {
       if (!tappedCardId.empty()) {
         navigateTo(context, Screen::Library);
         context.nowSec += 1.0;
-        io.AddMousePosEvent(cardProbeX, kCardProbeY);
+        ui::enqueuePointerMotion(cardProbeX, kCardProbeY);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMousePosEvent(cardProbeX, kCardProbeY + 80.0F);
+        ui::enqueuePointerMotion(cardProbeX, kCardProbeY + 80.0F);
         for (int frame = 0; frame < 12; ++frame) {
           context.nowSec += 0.05;
           drawScreenHeadless(context, drawLibraryScreen);
         }
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
         dragStayedOutOfManage = !context.manageMode && context.screen == Screen::Library;
@@ -1522,20 +1668,20 @@ int runSelfTest() {
       // The corner plate is the other way into manage mode and has to keep working.
       navigateTo(context, Screen::Library);
       context.nowSec += 1.0;
-      io.AddMousePosEvent(static_cast<float>(io.DisplaySize.x) - 70.0F,
-          static_cast<float>(io.DisplaySize.y) - 105.0F);
+      ui::enqueuePointerMotion(static_cast<float>(ui::metrics().size.x) - 70.0F,
+          static_cast<float>(ui::metrics().size.y) - 105.0F);
       drawScreenHeadless(context, drawLibraryScreen);
       drawScreenHeadless(context, drawLibraryScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawLibraryScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawLibraryScreen);
       drawScreenHeadless(context, drawLibraryScreen);
       report(context.manageMode && context.selectedIds.empty(),
           "the corner plate still enters manage mode with nothing selected",
           "manage=" + std::to_string(context.manageMode ? 1 : 0) + ", selected="
               + std::to_string(context.selectedIds.size()));
-      io.AddMousePosEvent(-100.0F, -100.0F);
+      ui::enqueuePointerMotion(-100.0F, -100.0F);
       context.manageMode = false;
       context.selectedIds.clear();
       context.screen = Screen::Library;
@@ -1551,13 +1697,13 @@ int runSelfTest() {
         context.nowSec += 1.0;
         context.manageMode = false;
         context.selectedIds.clear();
-        io.AddMousePosEvent(cardProbeX, kCardProbeY);
+        ui::enqueuePointerMotion(cardProbeX, kCardProbeY);
         context.screen = Screen::Settings;
         drawScreenHeadless(context, drawSettingsScreen);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         context.screen = Screen::Library;
         drawScreenHeadless(context, drawLibraryScreen);
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawLibraryScreen);
         drawScreenHeadless(context, drawLibraryScreen);
         crossPagePressIgnored = context.screen == Screen::Library && !context.manageMode;
@@ -1571,18 +1717,18 @@ int runSelfTest() {
       // same card still opens it.
       context.screen = Screen::Library;
       context.nowSec += 1.0;
-      io.AddMousePosEvent(cardProbeX, kCardProbeY);
+      ui::enqueuePointerMotion(cardProbeX, kCardProbeY);
       drawScreenHeadless(context, drawLibraryScreen);
       drawScreenHeadless(context, drawLibraryScreen);
-      io.AddMouseButtonEvent(0, true);
+      ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawLibraryScreen);
-      io.AddMouseButtonEvent(0, false);
+      ui::enqueuePointerButton(false);
       drawScreenHeadless(context, drawLibraryScreen);
       drawScreenHeadless(context, drawLibraryScreen);
       report(context.screen == Screen::Detail,
           "a complete press still opens a card after the page change",
           "screen=" + std::to_string(static_cast<int>(context.screen)));
-      io.AddMousePosEvent(-100.0F, -100.0F);
+      ui::enqueuePointerMotion(-100.0F, -100.0F);
       openChartDetail(context, uiChartId);
 
       // The recording page renders the chart the detail page describes. Entering it has to load
@@ -1636,22 +1782,22 @@ int runSelfTest() {
         // Centre of the continue plate for the default window and stage.
         const float continueX = 773.0F;
         const float continueY = 360.0F;
-        io.AddMousePosEvent(continueX, continueY);
+        ui::enqueuePointerMotion(continueX, continueY);
         drawScreenHeadless(context, drawGameOverlay);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawGameOverlay);
         const bool openingPressIgnored = context.game.pause == GameRuntime::Pause::Menu;
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawGameOverlay);
         drawScreenHeadless(context, drawGameOverlay);
         // A press made while the menu is up still acts on the press, before the release.
         context.nowSec += 1.0;
-        io.AddMousePosEvent(continueX, continueY);
+        ui::enqueuePointerMotion(continueX, continueY);
         drawScreenHeadless(context, drawGameOverlay);
-        io.AddMouseButtonEvent(0, true);
+        ui::enqueuePointerButton(true);
         drawScreenHeadless(context, drawGameOverlay);
         const bool laterPressActs = context.game.pause == GameRuntime::Pause::Countdown;
-        io.AddMouseButtonEvent(0, false);
+        ui::enqueuePointerButton(false);
         drawScreenHeadless(context, drawGameOverlay);
         report(openingPressIgnored && laterPressActs,
             "the press that opens the pause menu does not press its plates",
@@ -1659,7 +1805,7 @@ int runSelfTest() {
                 + std::to_string(laterPressActs ? 1 : 0));
         context.game.pause = GameRuntime::Pause::None;
         context.game.pauseElapsedSec = 0.0;
-        io.AddMousePosEvent(-100.0F, -100.0F);
+        ui::enqueuePointerMotion(-100.0F, -100.0F);
         // Back to the page the recording checks were made from, so leaving the recording page
         // still exercises its own release path rather than a gameplay exit.
         context.screen = Screen::Detail;
@@ -1705,26 +1851,27 @@ int runSelfTest() {
     // A drag that starts on the backdrop and ends on a menu plate is not a press of that plate:
     // the plate answers a press made on it, and nothing else.
     context.screen = Screen::Home;
-    io.DisplaySize = ImVec2(1280.0F, 720.0F);
-    io.AddMousePosEvent(60.0F, 660.0F);
+    metrics.size = ui::Point(1280.0F, 720.0F); ui::setMetrics(metrics);
+    ui::enqueuePointerMotion(60.0F, 660.0F);
     drawScreenHeadless(context, drawHomeScreen);
     drawScreenHeadless(context, drawHomeScreen);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawHomeScreen);
-    io.AddMousePosEvent(330.0F, 400.0F);
+    ui::enqueuePointerMotion(330.0F, 400.0F);
     drawScreenHeadless(context, drawHomeScreen);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawHomeScreen);
     drawScreenHeadless(context, drawHomeScreen);
     report(context.screen == Screen::Home,
         "dragging onto a menu plate does not press it",
         "screen=" + std::to_string(static_cast<int>(context.screen)));
-    io.AddMousePosEvent(-100.0F, -100.0F);
+    ui::enqueuePointerMotion(-100.0F, -100.0F);
 
     // The settlement binds its actions when the page is created, so its entrance is not a dead
     // window: the corner plate answers a press made while the content is still revealing.
     context.settings.judgementDetailDistribution = true;
     context.play = PlaySetup{};
+    context.activeChartId.clear();
     context.screen = Screen::Result;
     context.nowSec = 50.0;
     drawScreenHeadless(context, drawResultScreen);
@@ -1739,30 +1886,68 @@ int runSelfTest() {
       }
     };
     advanceSettlement(1.4F);
-    io.AddMousePosEvent(1220.0F, 647.0F);
+    ui::enqueuePointerMotion(1220.0F, 647.0F);
     drawScreenHeadless(context, drawResultScreen);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawResultScreen);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawResultScreen);
     drawScreenHeadless(context, drawResultScreen);
     report(context.screen == Screen::Library,
         "the settlement answers a press made during its entrance",
         "screen=" + std::to_string(static_cast<int>(context.screen)));
 
+    const auto settlementRecords = context.library.records();
+    const auto pressSettlementExit = [&] {
+      advanceSettlement(1.4F);
+      ui::enqueuePointerMotion(1220.0F, 647.0F);
+      drawScreenHeadless(context, drawResultScreen);
+      ui::enqueuePointerButton(true);
+      drawScreenHeadless(context, drawResultScreen);
+      ui::enqueuePointerButton(false);
+      drawScreenHeadless(context, drawResultScreen);
+      drawScreenHeadless(context, drawResultScreen);
+    };
+    if (settlementRecords.size() >= 2) {
+      const std::string playedChartId = settlementRecords[0].id;
+      const std::string selectedChartId = settlementRecords[1].id;
+      context.play = PlaySetup{};
+      context.activeChartId = selectedChartId;
+      context.screen = Screen::Result;
+      context.nowSec = 55.0;
+      drawScreenHeadless(context, drawResultScreen);
+      pressSettlementExit();
+      report(context.screen == Screen::Detail && context.activeChartId == selectedChartId,
+          "a settlement without a play id returns to its selected chart");
+
+      context.play = PlaySetup{};
+      context.play.chartId = playedChartId;
+      context.activeChartId = selectedChartId;
+      context.screen = Screen::Result;
+      context.nowSec = 60.0;
+      drawScreenHeadless(context, drawResultScreen);
+      pressSettlementExit();
+      report(context.screen == Screen::Detail && context.activeChartId == playedChartId,
+          "a settlement returns to the played chart ahead of a stale selection");
+    } else {
+      report(false, "settlement navigation has two distinct chart fixtures");
+    }
+    context.play = PlaySetup{};
+    context.activeChartId.clear();
+
     // A press that was already down when the settlement appeared belongs to the page that was
     // up at the time: even released over a corner plate after the reveal, it must not act here.
     context.screen = Screen::Library;
     context.nowSec = 70.0;
     drawScreenHeadless(context, drawLibraryScreen);
-    io.AddMousePosEvent(1220.0F, 647.0F);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerMotion(1220.0F, 647.0F);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawLibraryScreen);
     context.screen = Screen::Result;
     context.nowSec = 70.2;
     drawScreenHeadless(context, drawResultScreen);
     advanceSettlement(2.6F);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawResultScreen);
     drawScreenHeadless(context, drawResultScreen);
     report(context.screen == Screen::Result,
@@ -1776,11 +1961,11 @@ int runSelfTest() {
     drawScreenHeadless(context, drawResultScreen);
     advanceSettlement(2.6F);
     const bool overlayClosedOnEntry = !resultHistogramVisible();
-    io.AddMousePosEvent(404.0F, 360.0F);
+    ui::enqueuePointerMotion(404.0F, 360.0F);
     drawScreenHeadless(context, drawResultScreen);
-    io.AddMouseButtonEvent(0, true);
+    ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawResultScreen);
-    io.AddMouseButtonEvent(0, false);
+    ui::enqueuePointerButton(false);
     drawScreenHeadless(context, drawResultScreen);
     drawScreenHeadless(context, drawResultScreen);
     report(overlayClosedOnEntry && resultHistogramVisible(),
@@ -1803,7 +1988,61 @@ int runSelfTest() {
     report(context.screen == Screen::Library && libraryVertices > 0,
         "navigation reaches the library screen", "vertices=" + std::to_string(libraryVertices));
 
-    ImGui::DestroyContext();
+    for (const float density : {1.0F, 2.0F, 3.0F}) {
+      ui::cancelInput();
+      auto frame = ui::metrics();
+      frame.size = {1280, 720};
+      frame.framebufferScale = {density, density};
+      int page = 10001;
+      const auto begin = [&] { ui::beginFrame(frame); ui::selectPage(page); };
+      const auto button = [&] {
+        const auto state = ui::control("finger-recovery", {{100, 100}, {300, 200}});
+        ui::render();
+        return state;
+      };
+      const TouchContact first{3, 0x8000000000000042ULL};
+      const TouchContact second{4, first.finger};
+      const auto finger = [&](Uint32 type, TouchContact contact) {
+        SDL_Event event{};
+        event.type = type;
+        event.tfinger.touchID = contact.device;
+        event.tfinger.fingerID = contact.finger;
+        event.tfinger.x = 150.0F / frame.size.x;
+        event.tfinger.y = 150.0F / frame.size.y;
+        ui::processEvent(event);
+      };
+      begin(); button();
+      begin(); finger(SDL_EVENT_FINGER_DOWN, first); button();
+      begin(); ui::reconcileTouches({true, {}, {first}});
+      const bool pendingHeld = button().active && ui::hasTouch();
+      begin(); finger(SDL_EVENT_FINGER_UP, first);
+      report(pendingHeld && button().pressed, "a raw finger release queued after a batch still clicks");
+
+      begin(); finger(SDL_EVENT_FINGER_DOWN, first); button();
+      begin(); ui::reconcileTouches({true, {}, {}}); button();
+      begin(); ui::reconcileTouches({true, {}, {}});
+      report(!button().pressed && !ui::hasTouch() && ui::input().cancelled,
+          "a lost finger release cancels without activating its control");
+      begin(); finger(SDL_EVENT_FINGER_DOWN, second); finger(SDL_EVENT_FINGER_UP, second);
+      report(button().pressed, "a fresh raw finger clicks after a lost release");
+
+      begin(); finger(SDL_EVENT_FINGER_DOWN, first); button();
+      begin(); finger(SDL_EVENT_FINGER_UP, second);
+      const bool separateDevice = button().active && ui::hasTouch();
+      begin(); finger(SDL_EVENT_FINGER_UP, first);
+      report(separateDevice && button().pressed, "another touch device cannot release the primary finger");
+      begin(); finger(SDL_EVENT_FINGER_DOWN, first); button();
+      begin(); finger(SDL_EVENT_FINGER_CANCELED, first); button();
+      begin(); finger(SDL_EVENT_FINGER_DOWN, first); finger(SDL_EVENT_FINGER_UP, first);
+      report(button().pressed, "cancelled and reused UIKit finger identities recover");
+      begin(); finger(SDL_EVENT_FINGER_DOWN, first); button();
+      page = 10002;
+      begin(); button();
+      begin(); finger(SDL_EVENT_FINGER_DOWN, second); finger(SDL_EVENT_FINGER_UP, second);
+      report(button().pressed, "an old held finger cannot block a fresh gesture on the next page");
+      ui::cancelInput();
+    }
+    ui::shutdown();
   }
 
   platform::removeRecursively(root);

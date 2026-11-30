@@ -144,13 +144,13 @@ ResultPageState& resultPageState() {
 // small drawing helpers
 // ---------------------------------------------------------------------------
 
-ImU32 whiteAlpha(float alpha) {
+ui::Color whiteAlpha(float alpha) {
   const int value = static_cast<int>(std::lround(255.0F * std::clamp(alpha, 0.0F, 1.0F)));
-  return IM_COL32(255, 255, 255, value);
+  return ui::color(255, 255, 255, value);
 }
 
 ui::TextStyle boardText(
-    float designSize, ImU32 color, ui::HAlign align, ui::VAlign valign, bool bold, bool fitWidth) {
+    float designSize, ui::Color color, ui::HAlign align, ui::VAlign valign, bool bold, bool fitWidth) {
   ui::TextStyle style;
   style.sizeDp = designSize * kCanvasTextScale;
   style.bold = bold;
@@ -168,7 +168,7 @@ ui::Box shifted(const ui::Box& box, float dx, float dy = 0.0F) {
 // Draws an image cropped into a skewed panel. The visible region of a rectangular image clipped
 // by the panel is the panel quad itself, and the texture coordinate of every vertex is linear in
 // its horizontal position, so one quad reproduces the clip exactly.
-void drawPanelImage(ImDrawList* drawList, const ui::Canvas& canvas, const ui::Box& box,
+void drawPanelImage(ui::Paint* drawList, const ui::Canvas& canvas, const ui::Box& box,
     std::uint64_t texture, int textureWidth, int textureHeight) {
   if (drawList == nullptr || texture == 0 || textureWidth <= 0 || textureHeight <= 0) return;
   const ui::PxRect rect = ui::toPixels(canvas, box);
@@ -192,17 +192,17 @@ void drawPanelImage(ImDrawList* drawList, const ui::Canvas& canvas, const ui::Bo
   }
   const float skew = std::min(kSkewSlope * height, width * 0.42F);
   const auto uAt = [&](float x) { return u0 + (x - rect.min.x) / width * (u1 - u0); };
-  const ImVec2 p0(rect.min.x + skew, rect.min.y);
-  const ImVec2 p1(rect.max.x, rect.min.y);
-  const ImVec2 p2(rect.max.x - skew, rect.max.y);
-  const ImVec2 p3(rect.min.x, rect.max.y);
-  drawList->AddImageQuad(static_cast<ImTextureID>(texture), p0, p1, p2, p3,
-      ImVec2(uAt(p0.x), v0), ImVec2(u1, v0), ImVec2(uAt(p2.x), v1), ImVec2(u0, v1));
+  const ui::Point p0(rect.min.x + skew, rect.min.y);
+  const ui::Point p1(rect.max.x, rect.min.y);
+  const ui::Point p2(rect.max.x - skew, rect.max.y);
+  const ui::Point p3(rect.min.x, rect.max.y);
+  drawList->imageQuad(static_cast<std::uint64_t>(texture), p0, p1, p2, p3,
+      ui::Point(uAt(p0.x), v0), ui::Point(u1, v0), ui::Point(uAt(p2.x), v1), ui::Point(u0, v1));
 }
 
 // Vertical scrim of the illustration panel: clear at the top, mostly black at the bottom, where
 // the title row sits.
-void drawPanelScrim(ImDrawList* drawList, const ui::Canvas& canvas, const ui::Box& box) {
+void drawPanelScrim(ui::Paint* drawList, const ui::Canvas& canvas, const ui::Box& box) {
   const ui::PxRect rect = ui::toPixels(canvas, box);
   const float width = rect.max.x - rect.min.x;
   const float height = rect.max.y - rect.min.y;
@@ -227,53 +227,53 @@ void drawPanelScrim(ImDrawList* drawList, const ui::Canvas& canvas, const ui::Bo
     const float t1 = static_cast<float>(step + 1) / static_cast<float>(kSteps);
     const float y0 = rect.min.y + height * t0;
     const float y1 = rect.min.y + height * t1;
-    const ImVec2 points[4] = {
-        ImVec2(rect.min.x + skew * (1.0F - t0), y0),
-        ImVec2(rect.max.x - skew * t0, y0),
-        ImVec2(rect.max.x - skew * t1, y1),
-        ImVec2(rect.min.x + skew * (1.0F - t1), y1),
+    const ui::Point points[4] = {
+        ui::Point(rect.min.x + skew * (1.0F - t0), y0),
+        ui::Point(rect.max.x - skew * t0, y0),
+        ui::Point(rect.max.x - skew * t1, y1),
+        ui::Point(rect.min.x + skew * (1.0F - t1), y1),
     };
     const int alpha = static_cast<int>(std::lround(alphaAt((t0 + t1) * 0.5F) * 255.0F));
     if (alpha <= 0) continue;
-    drawList->AddConvexPolyFilled(points, 4, IM_COL32(0, 0, 0, alpha));
+    drawList->fillPolygon(points, 4, ui::color(0, 0, 0, alpha));
   }
 }
 
 // The bundled corner glyphs are dark masks that the reference white-tints at runtime. Immediate
 // mode blending cannot recolour a texture, so the same shapes are drawn as white vector glyphs.
-void drawTintedGlyph(ImDrawList* drawList, const ui::PxRect& rect, int shape, ImU32 color) {
+void drawTintedGlyph(ui::Paint* drawList, const ui::PxRect& rect, int shape, ui::Color color) {
   const float width = rect.max.x - rect.min.x;
   const float height = rect.max.y - rect.min.y;
   if (width <= 1.0F || height <= 1.0F) return;
-  const ImVec2 center((rect.min.x + rect.max.x) * 0.5F, (rect.min.y + rect.max.y) * 0.5F);
+  const ui::Point center((rect.min.x + rect.max.x) * 0.5F, (rect.min.y + rect.max.y) * 0.5F);
   float radius = std::min(width, height) * 0.5F;
   if (shape == 0) radius *= 0.78F; // restart ring is drawn smaller than its plate padding
   if (shape == 1) radius *= 0.88F; // continue triangle
   switch (shape) {
     case 0: { // restart: a ring with an arrow head, opened on the right
       const float thickness = std::max(1.0F, radius * 0.22F);
-      drawList->PathArcTo(center, radius - thickness * 0.5F, 1.05F, 5.60F, 40);
-      drawList->PathStroke(color, 0, thickness);
-      const ImVec2 tip(center.x + radius * 0.90F, center.y - radius * 0.55F);
-      drawList->AddTriangleFilled(ImVec2(tip.x - radius * 0.34F, tip.y - radius * 0.18F),
-          ImVec2(tip.x + radius * 0.20F, tip.y + radius * 0.30F),
-          ImVec2(tip.x - radius * 0.10F, tip.y + radius * 0.66F), color);
+      drawList->arc(center, radius - thickness * 0.5F, 1.05F, 5.60F, 40);
+      ui::drawPathStroke(drawList, color, thickness);
+      const ui::Point tip(center.x + radius * 0.90F, center.y - radius * 0.55F);
+      drawList->triangle(ui::Point(tip.x - radius * 0.34F, tip.y - radius * 0.18F),
+          ui::Point(tip.x + radius * 0.20F, tip.y + radius * 0.30F),
+          ui::Point(tip.x - radius * 0.10F, tip.y + radius * 0.66F), color);
       break;
     }
     case 1: { // continue: a right pointing triangle
-      drawList->AddTriangleFilled(ImVec2(center.x - radius * 0.54F, center.y - radius * 0.80F),
-          ImVec2(center.x + radius * 0.86F, center.y),
-          ImVec2(center.x - radius * 0.54F, center.y + radius * 0.80F), color);
+      drawList->triangle(ui::Point(center.x - radius * 0.54F, center.y - radius * 0.80F),
+          ui::Point(center.x + radius * 0.86F, center.y),
+          ui::Point(center.x - radius * 0.54F, center.y + radius * 0.80F), color);
       break;
     }
     case 2: { // replay: a ring with an arrow head on the left
       const float thickness = std::max(1.0F, radius * 0.20F);
-      drawList->PathArcTo(center, radius - thickness * 0.5F, -0.60F, 3.95F, 40);
-      drawList->PathStroke(color, 0, thickness);
-      const ImVec2 tip(center.x - radius * 0.78F, center.y + radius * 0.28F);
-      drawList->AddTriangleFilled(ImVec2(tip.x + radius * 0.10F, tip.y - radius * 0.50F),
-          ImVec2(tip.x + radius * 0.38F, tip.y + radius * 0.18F),
-          ImVec2(tip.x - radius * 0.22F, tip.y + radius * 0.24F), color);
+      drawList->arc(center, radius - thickness * 0.5F, -0.60F, 3.95F, 40);
+      ui::drawPathStroke(drawList, color, thickness);
+      const ui::Point tip(center.x - radius * 0.78F, center.y + radius * 0.28F);
+      drawList->triangle(ui::Point(tip.x + radius * 0.10F, tip.y - radius * 0.50F),
+          ui::Point(tip.x + radius * 0.38F, tip.y + radius * 0.18F),
+          ui::Point(tip.x - radius * 0.22F, tip.y + radius * 0.24F), color);
       break;
     }
     default: { // save: a tray with a downward arrow
@@ -282,16 +282,16 @@ void drawTintedGlyph(ImDrawList* drawList, const ui::PxRect& rect, int shape, Im
       const float right = rect.max.x - width * 0.14F;
       const float top = rect.min.y + height * 0.14F;
       const float bottom = rect.max.y - height * 0.12F;
-      drawList->AddLine(ImVec2(left, top), ImVec2(left, bottom), color, thickness);
-      drawList->AddLine(ImVec2(right, top), ImVec2(right, bottom), color, thickness);
-      drawList->AddLine(ImVec2(left, bottom), ImVec2(right, bottom), color, thickness);
-      drawList->AddLine(ImVec2(left, top), ImVec2(left + width * 0.24F, top), color, thickness);
-      drawList->AddLine(ImVec2(right - width * 0.24F, top), ImVec2(right, top), color, thickness);
-      drawList->AddLine(ImVec2(center.x, rect.min.y + height * 0.02F),
-          ImVec2(center.x, rect.min.y + height * 0.50F), color, thickness);
-      drawList->AddTriangleFilled(ImVec2(center.x - width * 0.22F, rect.min.y + height * 0.40F),
-          ImVec2(center.x + width * 0.22F, rect.min.y + height * 0.40F),
-          ImVec2(center.x, rect.min.y + height * 0.68F), color);
+      ui::drawLine(drawList, ui::Point(left, top), ui::Point(left, bottom), color, thickness);
+      ui::drawLine(drawList, ui::Point(right, top), ui::Point(right, bottom), color, thickness);
+      ui::drawLine(drawList, ui::Point(left, bottom), ui::Point(right, bottom), color, thickness);
+      ui::drawLine(drawList, ui::Point(left, top), ui::Point(left + width * 0.24F, top), color, thickness);
+      ui::drawLine(drawList, ui::Point(right - width * 0.24F, top), ui::Point(right, top), color, thickness);
+      ui::drawLine(drawList, ui::Point(center.x, rect.min.y + height * 0.02F),
+          ui::Point(center.x, rect.min.y + height * 0.50F), color, thickness);
+      drawList->triangle(ui::Point(center.x - width * 0.22F, rect.min.y + height * 0.40F),
+          ui::Point(center.x + width * 0.22F, rect.min.y + height * 0.40F),
+          ui::Point(center.x, rect.min.y + height * 0.68F), color);
       break;
     }
   }
@@ -329,7 +329,7 @@ std::uint64_t resultCover(AppContext& context, int maxSize) {
 // is pre-blurred by the texture cache with the reference blur (third-size copy, three box
 // passes of radius ~5% of the artwork width, bilinear upscale on draw), so it is a single
 // filtered image instead of a stack of shifted copies.
-void drawBlurredBackdrop(AppContext& context, ImDrawList* drawList, ImVec2 viewport) {
+void drawBlurredBackdrop(AppContext& context, ui::Paint* drawList, ui::Point viewport) {
   const std::filesystem::path& path = context.play.bgFile;
   if (path.empty()) return;
   const std::uint64_t texture = context.textures.blurredBackdropFor(path);
@@ -355,8 +355,8 @@ void drawBlurredBackdrop(AppContext& context, ImDrawList* drawList, ImVec2 viewp
     v0 = (1.0F - fraction) * 0.5F;
     v1 = 1.0F - v0;
   }
-  drawList->AddImage(static_cast<ImTextureID>(texture), ImVec2(0.0F, 0.0F), viewport,
-      ImVec2(u0, v0), ImVec2(u1, v1));
+  drawList->image(static_cast<std::uint64_t>(texture), ui::Point(0.0F, 0.0F), viewport,
+      ui::Point(u0, v0), ui::Point(u1, v1));
 }
 
 // ---------------------------------------------------------------------------
@@ -397,7 +397,7 @@ void playReplay(AppContext& context) {
 
 // Judgement histogram: bars over the illustration window, revealed from the reference's sliding
 // overlay. Only reachable when the judgement-detail setting is on.
-void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui::Canvas& canvas,
+void drawJudgementHistogram(AppContext& context, ui::Paint* drawList, const ui::Canvas& canvas,
     const ui::Box& box, bool challenge, float alpha, float offsetX) {
   const ui::PxRect rect = ui::toPixels(canvas, box);
   const float width = rect.max.x - rect.min.x;
@@ -411,16 +411,16 @@ void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui:
   const auto dy = [&](float value) { return (value - canvas.origin.y) / canvas.scale; };
 
   // Darkened backdrop over the artwork, then a vertical gradient like the reference view.
-  ImVec2 backdrop[4] = {
-      ImVec2(rect.min.x + skew, rect.min.y),
-      ImVec2(rect.max.x, rect.min.y),
-      ImVec2(rect.max.x - skew, rect.max.y),
-      ImVec2(rect.min.x, rect.max.y),
+  ui::Point backdrop[4] = {
+      ui::Point(rect.min.x + skew, rect.min.y),
+      ui::Point(rect.max.x, rect.min.y),
+      ui::Point(rect.max.x - skew, rect.max.y),
+      ui::Point(rect.min.x, rect.max.y),
   };
   const int baseAlpha = static_cast<int>(std::lround(216.0F * alpha));
-  drawList->AddConvexPolyFilled(backdrop, 4, IM_COL32(0, 0, 0, baseAlpha));
+  drawList->fillPolygon(backdrop, 4, ui::color(0, 0, 0, baseAlpha));
 
-  ImGui::PushClipRect(ImVec2(left, rect.min.y), ImVec2(right, rect.max.y), true);
+  drawList->pushClip(ui::Point(left, rect.min.y), ui::Point(right, rect.max.y), true);
   const float padX = std::min(canvas.units(18.0F), (right - left) * 0.06F);
   const float graphLeft = left + padX;
   const float graphRight = right - padX;
@@ -431,8 +431,8 @@ void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui:
       ui::Box{dx(graphLeft), dy(titleBaseline - canvas.units(16.0F)), dx(graphRight),
           dy(titleBaseline + canvas.units(4.0F))},
       "判定分布", title, context.nowSec);
-  drawList->AddRectFilled(ImVec2(graphLeft, titleBaseline + canvas.units(6.0F)),
-      ImVec2(graphLeft + std::min(canvas.units(48.0F), canvas.units(0.0F) + (graphRight - graphLeft)
+  drawList->fillRect(ui::Point(graphLeft, titleBaseline + canvas.units(6.0F)),
+      ui::Point(graphLeft + std::min(canvas.units(48.0F), canvas.units(0.0F) + (graphRight - graphLeft)
                                                                           * 0.2F),
           titleBaseline + canvas.units(7.5F)),
       whiteAlpha(0.5F * alpha));
@@ -477,11 +477,11 @@ void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui:
       barHeight = std::max(canvas.units(2.5F), minBar * 0.55F);
       barAlpha = 54;
     }
-    const ImU32 color = index == count / 2
-        ? IM_COL32(255, 255, 255, static_cast<int>(std::lround(barAlpha * alpha)))
-        : IM_COL32(201, 211, 230, static_cast<int>(std::lround(barAlpha * alpha)));
-    drawList->AddRectFilled(ImVec2(centerX - barWidth * 0.5F, baseline - barHeight),
-        ImVec2(centerX + barWidth * 0.5F, baseline), color, radius);
+    const ui::Color color = index == count / 2
+        ? ui::color(255, 255, 255, static_cast<int>(std::lround(barAlpha * alpha)))
+        : ui::color(201, 211, 230, static_cast<int>(std::lround(barAlpha * alpha)));
+    drawList->fillRect(ui::Point(centerX - barWidth * 0.5F, baseline - barHeight),
+        ui::Point(centerX + barWidth * 0.5F, baseline), color, radius);
   }
   // Peak tag above the tallest bar.
   if (maximum > 0 && peak >= 0) {
@@ -502,15 +502,15 @@ void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui:
     const float tagTop =
         std::max(rect.min.y + canvas.units(9.0F), baseline - barHeight - tagHeight
                 - canvas.units(8.0F));
-    drawList->AddRectFilled(ImVec2(tagLeft, tagTop),
-        ImVec2(tagLeft + tagWidth, tagTop + tagHeight), IM_COL32(255, 255, 255,
+    drawList->fillRect(ui::Point(tagLeft, tagTop),
+        ui::Point(tagLeft + tagWidth, tagTop + tagHeight), ui::color(255, 255, 255,
                                                          static_cast<int>(std::lround(242.0F * alpha))),
         canvas.units(8.0F));
-    drawList->AddTriangleFilled(ImVec2(centerX - canvas.units(5.0F), tagTop + tagHeight),
-        ImVec2(centerX + canvas.units(5.0F), tagTop + tagHeight),
-        ImVec2(centerX, tagTop + tagHeight + canvas.units(5.0F)),
-        IM_COL32(255, 255, 255, static_cast<int>(std::lround(242.0F * alpha))));
-    ui::TextStyle tagText = boardText(11.0F, IM_COL32(16, 21, 27, static_cast<int>(
+    drawList->triangle(ui::Point(centerX - canvas.units(5.0F), tagTop + tagHeight),
+        ui::Point(centerX + canvas.units(5.0F), tagTop + tagHeight),
+        ui::Point(centerX, tagTop + tagHeight + canvas.units(5.0F)),
+        ui::color(255, 255, 255, static_cast<int>(std::lround(242.0F * alpha))));
+    ui::TextStyle tagText = boardText(11.0F, ui::color(16, 21, 27, static_cast<int>(
                                                             std::lround(255.0F * alpha))),
         ui::HAlign::Center, ui::VAlign::Middle, true, true);
     ui::drawLabel(drawList, canvas,
@@ -528,7 +528,7 @@ void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui:
     char label[16];
     std::snprintf(label, sizeof(label), value > 0 ? "+%d" : "%d", value);
     const float centerX = graphLeft + slot * (static_cast<float>(binIndex) + 0.5F);
-    ui::TextStyle style = boardText(11.5F, IM_COL32(255, 255, 255,
+    ui::TextStyle style = boardText(11.5F, ui::color(255, 255, 255,
                                                 static_cast<int>(std::lround(179.0F * alpha))),
         ui::HAlign::Center, ui::VAlign::Top, false, true);
     ui::drawLabel(drawList, canvas,
@@ -536,7 +536,7 @@ void drawJudgementHistogram(AppContext& context, ImDrawList* drawList, const ui:
             dx(centerX + canvas.units(24.0F)), dy(baseline + canvas.units(26.0F))},
         label, style, context.nowSec);
   }
-  ImGui::PopClipRect();
+  drawList->popClip();
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +590,7 @@ std::vector<ModeTag> modeTags(const AppContext& context) {
 bool resultHistogramVisible() { return resultPageState().histogramVisible; }
 
 void drawResultScreen(AppContext& context) {
-  const ImVec2 viewport = ImVec2(viewportSize().width, viewportSize().height);
+  const ui::Point viewport = ui::Point(viewportSize().width, viewportSize().height);
   // The settlement is authored on a 960 x 540 canvas scaled uniformly into the window and
   // centred, so the design units below are the reference layout's own coordinates.
   const ui::DesignCanvas design = ui::designCanvas(viewport, kDesignWidth, kDesignHeight);
@@ -600,8 +600,7 @@ void drawResultScreen(AppContext& context) {
   canvas.viewport = viewport;
   const game::PlayResult& result = context.lastResult;
 
-  ui::beginFullscreenWindow("##result");
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
 
   // The settlement plays when the screen is entered from gameplay. A capture run opens the
   // screen directly at application start and is expected to show the settled state. The
@@ -631,13 +630,13 @@ void drawResultScreen(AppContext& context) {
   const Settlement settlement = settlementAt(progress);
 
   // ---- background: the chart illustration, blurred and dimmed ----
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport, IM_COL32(0, 0, 0, 255));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::color(0, 0, 0, 255));
   drawBlurredBackdrop(context, drawList, viewport);
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport,
-      IM_COL32(0, 0, 0, static_cast<int>(std::lround(255.0F * kBackgroundDim))));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport,
+      ui::color(0, 0, 0, static_cast<int>(std::lround(255.0F * kBackgroundDim))));
   if (backdropFade < 1.0F) {
-    drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport,
-        IM_COL32(0, 0, 0, static_cast<int>(std::lround(255.0F * (1.0F - backdropFade)))));
+    drawList->fillRect(ui::Point(0.0F, 0.0F), viewport,
+        ui::color(0, 0, 0, static_cast<int>(std::lround(255.0F * (1.0F - backdropFade)))));
   }
   // Until the hold ends only the blurred cover is on screen, as in the reference. The content
   // below is still laid out and its controls are still submitted: the settlement actions are
@@ -646,7 +645,7 @@ void drawResultScreen(AppContext& context) {
   // is what keeps the same hit areas live from the first frame.
   const bool contentHidden = !contentVisible;
   if (contentHidden) {
-    drawList->PushClipRect(ImVec2(0.0F, 0.0F), ImVec2(0.0F, 0.0F), false);
+    drawList->pushClip(ui::Point(0.0F, 0.0F), ui::Point(0.0F, 0.0F), false);
   }
 
   // Everything below is authored in the 960 x 540 design space.
@@ -676,13 +675,13 @@ void drawResultScreen(AppContext& context) {
     // Song name and difficulty sit in the clear band above the judgement board.
     char nameBuffer[192];
     std::snprintf(nameBuffer, sizeof(nameBuffer), "%.64s", context.play.songName.c_str());
-    ui::TextStyle song = boardText(kSongTextSize, IM_COL32(255, 255, 255, 255), ui::HAlign::Left,
+    ui::TextStyle song = boardText(kSongTextSize, ui::color(255, 255, 255, 255), ui::HAlign::Left,
         ui::VAlign::Bottom, false, false);
     song.marquee = true;
     ui::drawLabel(drawList, content,
         shifted(box(79.5F, 360.6F, 282.0F, 40.0F), settlement.cardDx), nameBuffer, song,
         context.nowSec);
-    ui::TextStyle difficulty = boardText(kDifficultyTextSize, IM_COL32(255, 255, 255, 255),
+    ui::TextStyle difficulty = boardText(kDifficultyTextSize, ui::color(255, 255, 255, 255),
         ui::HAlign::Right, ui::VAlign::Bottom, false, true);
     ui::drawLabel(drawList, content,
         shifted(box(363.0F, 377.0F, 101.0F, 26.0F), settlement.cardDx),
@@ -705,11 +704,11 @@ void drawResultScreen(AppContext& context) {
 
     const ui::PxRect rule = ui::toPixels(content,
         shifted(box(562.0F, 242.0F, 150.0F, 2.0F), settlement.upperDx));
-    drawList->AddRectFilled(rule.min, rule.max,
-        IM_COL32(255, 255, 255, static_cast<int>(std::lround(140.0F * settlement.scoreAlpha))));
+    drawList->fillRect(rule.min, rule.max,
+        ui::color(255, 255, 255, static_cast<int>(std::lround(140.0F * settlement.scoreAlpha))));
 
     const int gradeIndex = gradeIndexForScore(result.score, result.isFullCombo());
-    const ImVec2 gradeCenter =
+    const ui::Point gradeCenter =
         px(823.6F + settlement.upperDx, 190.05F);
     drawGradeImage(context, drawList, gradeCenter, content.units(106.5F * settlement.gradeScale),
         gradeIndex, settlement.gradeAlpha);
@@ -723,10 +722,10 @@ void drawResultScreen(AppContext& context) {
     style.strokeWidthDp = 0.0F;
     ui::drawPanelShape(drawList, content, board, style);
     const float alpha = settlement.middleAlpha;
-    const ImU32 valueColor = whiteAlpha(alpha);
-    const ImU32 labelColor = whiteAlpha(0.8F * alpha);
+    const ui::Color valueColor = whiteAlpha(alpha);
+    const ui::Color labelColor = whiteAlpha(0.8F * alpha);
 
-    const ImU32 comboColor = valueColor;
+    const ui::Color comboColor = valueColor;
     ui::TextStyle combo = boardText(kComboValueSize, comboColor, ui::HAlign::Left,
         ui::VAlign::Bottom, false, true);
     ui::drawLabel(drawList, content,
@@ -771,8 +770,8 @@ void drawResultScreen(AppContext& context) {
     style.strokeWidthDp = 0.0F;
     ui::drawPanelShape(drawList, content, board, style);
     const float alpha = settlement.lowerAlpha;
-    const ImU32 valueColor = whiteAlpha(alpha);
-    const ImU32 labelColor = whiteAlpha(0.8F * alpha);
+    const ui::Color valueColor = whiteAlpha(alpha);
+    const ui::Color labelColor = whiteAlpha(0.8F * alpha);
 
     struct CountEntry {
       const char* label;
@@ -800,7 +799,7 @@ void drawResultScreen(AppContext& context) {
     }
     const ui::PxRect divider = ui::toPixels(content,
         shifted(box(737.0F, 386.0F, 1.0F, 36.0F), settlement.lowerDx));
-    drawList->AddRectFilled(divider.min, divider.max, whiteAlpha(0.35F * alpha));
+    drawList->fillRect(divider.min, divider.max, whiteAlpha(0.35F * alpha));
 
     struct EarlyLate {
       const char* label;
@@ -953,9 +952,8 @@ void drawResultScreen(AppContext& context) {
       ui::Canvas plain = canvas;
       drawJudgementHistogram(context, drawList, plain, histogramBox, context.play.challenge, 1.0F,
           0.0F);
-      ImGui::SetCursorScreenPos(content.point(histogramBox.x0, histogramBox.y0));
-      if (ImGui::InvisibleButton("##result_histogram",
-              ImVec2(content.units(histogramBox.width()), content.units(histogramBox.height())))) {
+      if (ui::control("##result_histogram", {content.point(histogramBox.x0, histogramBox.y0),
+              content.point(histogramBox.x1, histogramBox.y1)}).pressed) {
         page.histogramVisible = false;
       }
     } else {
@@ -978,9 +976,8 @@ void drawResultScreen(AppContext& context) {
   // The settlement content keeps its own staged reveals; the backdrop crossfade above already
   // handled the entrance, so no extra full-screen fade is drawn here.
 
-  if (contentHidden) drawList->PopClipRect();
+  if (contentHidden) drawList->popClip();
 
-  ui::endFullscreenWindow();
 
   // Leave straight to the chart's detail page; the settlement page already knows which chart
   // it belongs to, and rendering the list first is what made it flash in between.

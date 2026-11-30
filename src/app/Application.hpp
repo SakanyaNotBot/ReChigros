@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rechigros/app/FrameRateCounter.hpp"
 #include "rechigros/app/TriGridBackdrop.hpp"
 
 #include <filesystem>
@@ -25,7 +26,7 @@ namespace rechigros::app {
 
 struct AppContext;
 
-// Owns the window, the GL context, the ImGui context and the screen state
+// Owns the window, the GL context, the MVC host and the screen state
 // machine. One instance per process; the destructor releases everything.
 class Application final {
 public:
@@ -58,9 +59,6 @@ private:
   void shutdown() noexcept;
   void processEvents(bool& running);
   void handleEvent(const SDL_Event& event, bool& running);
-  // iOS drives the immediate-mode pointer straight from SDL finger events instead of SDL's
-  // synthetic touch-mouse, whose delivery depends on a process-wide latch and the mouse focus.
-  void feedTouchToImGui(const SDL_Event& event);
   void handleRenderDeviceReset();
   void ensureRenderer();
   // Two-stage gameplay renderer startup used by the loading screen: true once usable.
@@ -77,8 +75,8 @@ private:
   void writeFrameStats() const;
   // True when the gameplay frame has no immediate-mode interface on top of it: no pause
   // menu, practice panel, dialog, toast or debug text. The gameplay HUD is drawn by the
-  // renderer, so those frames do not need an ImGui pass at all.
-  [[nodiscard]] bool gameplayImGuiIdle() const;
+  // renderer, so those frames do not need an MVC render pass.
+  [[nodiscard]] bool gameplayUiIdle() const;
   // Present-path diagnostics: an optional GPU timer query and the swap timing columns.
   void initGpuTimer();
   void shutdownGpuTimer() noexcept;
@@ -132,15 +130,22 @@ private:
     // be attributed to one of them rather than to "the frame".
     double updateMs{};
     double drawMs{};
+    double audioGeneratedSec{};
+    double audioAudibleSec{};
+    double drawPlayheadSec{};
+    double audioOutputDelaySec{};
+    bool audioDeviceClock{};
+    float presentedFps{};
+    bool gameLoaded{}, gameIntro{}, gameLoading{};
   };
   std::vector<FrameSample> frameSamples_;
   // Drop and picker payloads wait for the window to settle before their import starts.
   std::vector<std::string> pendingDrops_;
   // --swap-interval N: present pacing experiment; negative selects adaptive vsync.
   int swapInterval_{1};
-  // Skips the immediate-mode frame for plain gameplay frames (default on; --no-imgui-skip
+  // Skips the MVC render pass for plain gameplay frames (default on; --no-ui-skip
   // turns it off for an A/B run).
-  bool imguiSkipIdle_{true};
+  bool uiSkipIdle_{true};
   // GPU timer query state: two queries rotate so the previous frame's result can be read
   // without stalling. Zero when the platform has no timer query support.
   bool gpuTimerSupported_{false};
@@ -160,18 +165,14 @@ private:
   int windowHeightOverride_{720};
   bool captureDone_{};
   bool captureFailed_{};
-  bool imguiReady_{};
+  bool uiReady_{};
   bool suspended_{};
   bool frameClockReset_{};
-  // The single finger the immediate-mode pointer follows on iOS. Gameplay keeps its own
-  // multi-touch session; the interface only ever needs one pointer, so the first finger down
-  // owns it until it lifts.
-  bool uiTouchActive_{};
-  std::uint64_t uiTouchFinger_{};
+  bool renderResetPending_{};
   int lastDrawableWidth_{};
   int lastDrawableHeight_{};
   float displayDpi_{380.0F};
-  float smoothedFps_{60.0F};
+  FrameRateCounter frameRate_;
 
 
   // --frames N batch mode: runs the real event/update/render loop for N frames

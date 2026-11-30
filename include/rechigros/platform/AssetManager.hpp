@@ -12,6 +12,7 @@ public:
       std::string_view relativePath);
   static std::filesystem::path materialize(const std::filesystem::path& assetRoot,
       std::string_view relativePath);
+  static std::vector<std::filesystem::path> fallbackFonts(const std::filesystem::path& assetRoot);
 };
 }
 

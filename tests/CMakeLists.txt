@@ -39,6 +39,8 @@ endif()
 
 if(TARGET rechigros_render)
   add_executable(rechigros_transition_tests TransitionTests.cpp)
+  target_compile_definitions(rechigros_transition_tests PRIVATE
+    RECHIGROS_TEST_ASSETS="${PROJECT_SOURCE_DIR}/assets")
   target_link_libraries(rechigros_transition_tests PRIVATE rechigros_render)
   if(NOT ANDROID AND NOT IOS)
     add_test(NAME rechigros_transition_tests COMMAND rechigros_transition_tests)
@@ -86,6 +88,14 @@ if(TARGET rechigros_platform)
   if(NOT ANDROID AND NOT IOS)
     add_test(NAME rechigros_skin_tests COMMAND rechigros_skin_tests)
   endif()
+endif()
+
+if(TARGET rechigros_mvc AND NOT ANDROID AND NOT IOS)
+  add_executable(rechigros_mvc_ui_tests MvcUiTests.cpp)
+  target_link_libraries(rechigros_mvc_ui_tests PRIVATE rechigros_mvc)
+  add_test(NAME rechigros_mvc_ui_tests COMMAND rechigros_mvc_ui_tests
+    "${PROJECT_SOURCE_DIR}/assets/res/font.ttf")
+  set_tests_properties(rechigros_mvc_ui_tests PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
 endif()
 
 target_include_directories(rechigros_core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

@@ -56,7 +56,7 @@ constexpr float kAccuracyTextSize = 20.0F;
 
 ui::Canvas detailCanvas() {
   ui::Canvas canvas = ui::canvas();
-  canvas.origin = ImVec2(0.0F, 0.0F);
+  canvas.origin = ui::Point(0.0F, 0.0F);
   return canvas;
 }
 
@@ -74,7 +74,7 @@ ui::Box shifted(const ui::Box& box, float dx, float dy = 0.0F) {
   return ui::Box{box.x0 + dx, box.y0 + dy, box.x1 + dx, box.y1 + dy};
 }
 
-ui::TextStyle canvasTextStyle(float designSize, bool bold, ImU32 color) {
+ui::TextStyle canvasTextStyle(float designSize, bool bold, ui::Color color) {
   ui::TextStyle style;
   style.sizeDp = designSize * kCanvasTextScale;
   style.bold = bold;
@@ -83,7 +83,7 @@ ui::TextStyle canvasTextStyle(float designSize, bool bold, ImU32 color) {
   return style;
 }
 
-ui::TextStyle canvasFitTextStyle(float designSize, bool bold, ImU32 color) {
+ui::TextStyle canvasFitTextStyle(float designSize, bool bold, ui::Color color) {
   ui::TextStyle style = canvasTextStyle(designSize, bold, color);
   style.fitWidth = true;
   return style;
@@ -124,7 +124,7 @@ std::uint64_t assetTextureSized(
 
 // Draws the icon plate. The top-wider variant has its accent drawn separately because the shared
 // helper offsets that variant's strip by the skew; every other variant keeps its own accent.
-void drawIconOnPlate(AppContext& context, ImDrawList* drawList, const ui::Canvas& canvas,
+void drawIconOnPlate(AppContext& context, ui::Paint* drawList, const ui::Canvas& canvas,
     const ui::Box& box, const ui::PanelStyle& style, const std::string& asset,
     bool keepAccent = false) {
   int textureWidth = 0;
@@ -139,7 +139,7 @@ void drawIconOnPlate(AppContext& context, ImDrawList* drawList, const ui::Canvas
 
 // Accent strip along the slanted leading edge of a top-wider plate. The shared panel helper draws
 // the strip of that variant shifted by the skew, so the plate's own variant is drawn here.
-void drawTopWiderAccent(ImDrawList* drawList, const ui::Canvas& canvas, const ui::Box& box,
+void drawTopWiderAccent(ui::Paint* drawList, const ui::Canvas& canvas, const ui::Box& box,
     const ui::PanelStyle& style) {
   if (drawList == nullptr || style.accentEdge == 0 || style.accentWidthDp <= 0.0F) return;
   const ui::PxRect rect = ui::toPixels(canvas, box);
@@ -149,18 +149,18 @@ void drawTopWiderAccent(ImDrawList* drawList, const ui::Canvas& canvas, const ui
   const float skew = std::min(std::tan(style.skewDegrees * 3.14159265F / 180.0F) * height,
       width * 0.42F);
   const float accentWidth = std::max(1.0F, canvas.dp(style.accentWidthDp));
-  ImVec2 points[4] = {
-      ImVec2(rect.min.x, rect.min.y),
-      ImVec2(rect.min.x + accentWidth, rect.min.y),
-      ImVec2(rect.min.x + skew + accentWidth, rect.max.y),
-      ImVec2(rect.min.x + skew, rect.max.y),
+  ui::Point points[4] = {
+      ui::Point(rect.min.x, rect.min.y),
+      ui::Point(rect.min.x + accentWidth, rect.min.y),
+      ui::Point(rect.min.x + skew + accentWidth, rect.max.y),
+      ui::Point(rect.min.x + skew, rect.max.y),
   };
-  drawList->AddConvexPolyFilled(points, 4, style.accent);
+  drawList->fillPolygon(points, 4, style.accent);
 }
 
 // The back plate centres the glyph's ink on the centroid of the visible parallelogram, which is
 // what the reference does for the return icon.
-void drawBackPlate(AppContext& context, ImDrawList* drawList, const ui::Canvas& canvas,
+void drawBackPlate(AppContext& context, ui::Paint* drawList, const ui::Canvas& canvas,
     const ui::Box& box, const ui::PanelStyle& style) {
   ui::drawPanelShape(drawList, canvas, box, style);
   int textureWidth = 0;
@@ -177,9 +177,9 @@ void drawBackPlate(AppContext& context, ImDrawList* drawList, const ui::Canvas& 
   const float assetOffset = imageSize * (0.5F - 87.337F / 200.0F);
   const float translateX = -skew * 0.25F + assetOffset;
   const float translateY = imageSize * (0.5F - 99.223F / 200.0F);
-  const ui::PxRect content{ImVec2(rect.min.x + canvas.dp(16.0F) + translateX,
+  const ui::PxRect content{ui::Point(rect.min.x + canvas.dp(16.0F) + translateX,
                                rect.min.y + canvas.dp(10.0F) + translateY),
-      ImVec2(rect.max.x - canvas.dp(16.0F) + translateX,
+      ui::Point(rect.max.x - canvas.dp(16.0F) + translateX,
           rect.max.y - canvas.dp(10.0F) + translateY)};
   ui::drawImage(drawList, content, texture, textureWidth, textureHeight, ui::ImageFit::FitCenter);
 }
@@ -229,8 +229,8 @@ double dialogEase(double startSec, double nowSec) {
 // area; the reference eases the panel in from 65% size over 200 ms, back out over 140 ms, and
 // dims the page behind it to half black.
 // Returns false once the close animation has finished.
-bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas& canvas,
-    const ChartRecord& record, double startSec, double& closeStartSec, ImVec2 viewport) {
+bool drawInfoDialog(AppContext& context, ui::Paint* drawList, const ui::Canvas& canvas,
+    const ChartRecord& record, double startSec, double& closeStartSec, ui::Point viewport) {
   const bool closing = closeStartSec > 0.0;
   float linear = 1.0F;
   if (closing) {
@@ -243,8 +243,8 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   const float k = 1.0F - linear;
   const float eased = 1.0F - k * k * k;
   const float panelScale = 0.65F + 0.35F * eased;
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport,
-      IM_COL32(0, 0, 0, static_cast<int>(std::lround(127.5F * eased))));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport,
+      ui::color(0, 0, 0, static_cast<int>(std::lround(127.5F * eased))));
 
   // The dialog lives on the unscaled window: density values become design units here, while the
   // text keeps its plain density size.
@@ -283,10 +283,10 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   const float centerX = panelLeft + panelWidth * 0.5F;
   const float centerY = panelTop + totalHeight * 0.5F;
   const auto fit = [&](float x, float y) {
-    return ImVec2(centerX + (x - centerX) * panelScale, centerY + (y - centerY) * panelScale);
+    return ui::Point(centerX + (x - centerX) * panelScale, centerY + (y - centerY) * panelScale);
   };
   const auto toScreen = [&](float x, float y) {
-    const ImVec2 fitted = fit(x, y);
+    const ui::Point fitted = fit(x, y);
     return canvas.point(fitted.x, fitted.y);
   };
 
@@ -295,19 +295,19 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   const float stripTop = panelTop + contentHeight;
   const float panelBottom = panelTop + totalHeight;
 
-  ImVec2 contentPoints[4] = {
+  ui::Point contentPoints[4] = {
       toScreen(panelLeft + slant, panelTop),
       toScreen(panelLeft + panelWidth, panelTop),
       toScreen(panelLeft + panelWidth - contentHeight * kSkewSlope, stripTop),
       toScreen(panelLeft + stripSlant, stripTop),
   };
-  ImVec2 stripPoints[4] = {
+  ui::Point stripPoints[4] = {
       toScreen(panelLeft + stripSlant, stripTop),
       toScreen(panelLeft + panelWidth - contentHeight * kSkewSlope, stripTop),
       toScreen(panelLeft + panelWidth - slant, panelBottom),
       toScreen(panelLeft, panelBottom),
   };
-  ImVec2 accentPoints[4] = {
+  ui::Point accentPoints[4] = {
       toScreen(panelLeft + slant, panelTop),
       toScreen(panelLeft + slant + accentWidth, panelTop),
       toScreen(panelLeft + stripSlant + accentWidth, stripTop),
@@ -316,9 +316,9 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   const auto alpha = [&](float value) {
     return static_cast<int>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F * eased));
   };
-  drawList->AddConvexPolyFilled(contentPoints, 4, IM_COL32(32, 36, 41, alpha(240.0F / 255.0F)));
-  drawList->AddConvexPolyFilled(stripPoints, 4, IM_COL32(0, 0, 0, alpha(217.0F / 255.0F)));
-  drawList->AddConvexPolyFilled(accentPoints, 4, IM_COL32(255, 255, 255, alpha(1.0F)));
+  drawList->fillPolygon(contentPoints, 4, ui::color(32, 36, 41, alpha(240.0F / 255.0F)));
+  drawList->fillPolygon(stripPoints, 4, ui::color(0, 0, 0, alpha(217.0F / 255.0F)));
+  drawList->fillPolygon(accentPoints, 4, ui::color(255, 255, 255, alpha(1.0F)));
 
   const float contentLeft = panelLeft + stripSlant + padH;
   const float contentWidth = panelWidth - totalHeight * kSkewSlope - padH * 2.0F;
@@ -326,8 +326,8 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
     return (stripTop - (rowTop + rowHeight * 0.5F)) * kSkewSlope;
   };
   const auto drawRow = [&](float rowTop, float rowHeight, float shift, const std::string& label,
-                           float sizeDp, ImU32 color) {
-    const ImVec2 origin = fit(contentLeft + shift, rowTop);
+                           float sizeDp, ui::Color color) {
+    const ui::Point origin = fit(contentLeft + shift, rowTop);
     ui::TextStyle style;
     style.sizeDp = sizeDp;
     style.bold = false;
@@ -341,14 +341,14 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
 
   const float titleTop = panelTop + padTop;
   drawRow(titleTop, titleBlock, rowShift(titleTop, titleBlock), "详细信息", 22.0F,
-      IM_COL32(255, 255, 255, alpha(1.0F)));
+      ui::color(255, 255, 255, alpha(1.0F)));
   const float ruleTop = titleTop + titleBlock + 6.0F * design;
   {
-    const ImVec2 ruleTopLeft = toScreen(contentLeft + rowShift(ruleTop, 2.0F * design), ruleTop);
-    drawList->AddRectFilled(ruleTopLeft,
-        ImVec2(ruleTopLeft.x + canvas.units(44.0F * design),
+    const ui::Point ruleTopLeft = toScreen(contentLeft + rowShift(ruleTop, 2.0F * design), ruleTop);
+    drawList->fillRect(ruleTopLeft,
+        ui::Point(ruleTopLeft.x + canvas.units(44.0F * design),
             ruleTopLeft.y + canvas.units(2.0F * design)),
-        IM_COL32(255, 255, 255, alpha(153.0F / 255.0F)));
+        ui::color(255, 255, 255, alpha(153.0F / 255.0F)));
   }
   // The message block scrolls as one unit: the reference shifts it by the strip inset only,
   // while the title and rule follow the slanted edge at their own height.
@@ -356,11 +356,11 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   float cursor = titleTop + titleBlock + ruleBlock + messagePad;
   for (int index = 0; index < kLineCount; ++index) {
     const std::string line = std::string(keys[index]) + values[index];
-    const ImVec2 origin = fit(messageLeft, cursor);
+    const ui::Point origin = fit(messageLeft, cursor);
     ui::TextStyle style;
     style.sizeDp = 17.0F;
     style.bold = false;
-    style.color = IM_COL32(230, 255, 255, alpha(1.0F));
+    style.color = ui::color(230, 255, 255, alpha(1.0F));
     style.ellipsize = true;
     style.valign = ui::VAlign::Top;
     ui::drawLabel(drawList, canvas,
@@ -373,11 +373,11 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   // The strip carries the single confirm action, centred in its parallelogram cell.
   {
     const float cellWidth = panelWidth - slant + stripSlant;
-    const ImVec2 cellFitted = fit(panelLeft + cellWidth * 0.5F, stripTop + stripHeight * 0.5F);
+    const ui::Point cellFitted = fit(panelLeft + cellWidth * 0.5F, stripTop + stripHeight * 0.5F);
     ui::TextStyle style;
     style.sizeDp = 18.0F;
     style.bold = false;
-    style.color = IM_COL32(255, 255, 255, alpha(1.0F));
+    style.color = ui::color(255, 255, 255, alpha(1.0F));
     style.fitWidth = true;
     style.align = ui::HAlign::Center;
     style.valign = ui::VAlign::Middle;
@@ -391,12 +391,10 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
   // swallowed, and a tap in the confirm cell closes it.
   bool requestedClose = false;
   if (!closing) {
-    ImGui::SetCursorScreenPos(ImVec2(0.0F, 0.0F));
-    ImGui::InvisibleButton("##detail_dialog_backdrop", viewport);
-    const bool released =
-        ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+    const auto backdrop = ui::control("##detail_dialog_backdrop", {{0, 0}, viewport});
+    const bool released = backdrop.pressed;
     if (released) {
-      const ImVec2 mouse = ImGui::GetIO().MousePos;
+      const ui::Point mouse = ui::input().pointer;
       const ui::PxRect panelRect = ui::toPixels(canvas,
           ui::Box{panelLeft, panelTop, panelLeft + panelWidth, panelBottom});
       const float cellWidth = panelWidth - slant + stripSlant;
@@ -417,14 +415,14 @@ bool drawInfoDialog(AppContext& context, ImDrawList* drawList, const ui::Canvas&
 
 void drawDetailScreen(AppContext& context) {
   const ui::Canvas canvas = detailCanvas();
-  const ImVec2 viewport = canvas.viewport;
-  ui::beginFullscreenWindow("##detail");
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  const ui::Point viewport = canvas.viewport;
+
+  ui::Paint* drawList = ui::paint();
 
   const auto record = context.library.find(context.activeChartId);
   if (!record) {
     ui::drawBackdrop(drawList, viewport, context.nowSec);
-    drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
+    drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
     ui::TextStyle message;
     message.sizeDp = 22.0F;
     message.bold = true;
@@ -438,7 +436,7 @@ void drawDetailScreen(AppContext& context) {
     const ui::Box backBox = hostBox(0.0F, 8.0F, 78.0F, 48.0F);
     const ui::Interaction back = ui::panelInteraction("##detail_back", canvas, backBox, backStyle);
     drawBackPlate(context, drawList, canvas, backBox, backStyle);
-    ui::endFullscreenWindow();
+
     if (back.pressed) navigateTo(context, Screen::Library);
     return;
   }
@@ -454,7 +452,7 @@ void drawDetailScreen(AppContext& context) {
   // scrim on top of it.
   const float contentWidth = viewport.x / canvas.scale;
   const float contentHeight = viewport.y / canvas.scale;
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
   // The large copy decodes on the worker; until it lands, the card-sized copy the list
   // already uploaded keeps the page from opening on an empty frame.
   std::uint64_t cover = coverTexture(context, *record, 2048);
@@ -462,11 +460,11 @@ void drawDetailScreen(AppContext& context) {
   if (cover != 0) {
     const int coverWidth = static_cast<int>(context.textures.width(cover));
     const int coverHeight = static_cast<int>(context.textures.height(cover));
-    ui::drawImage(drawList, ui::PxRect{ImVec2(0.0F, 0.0F), viewport}, cover, coverWidth,
+    ui::drawImage(drawList, ui::PxRect{ui::Point(0.0F, 0.0F), viewport}, cover, coverWidth,
         coverHeight, ui::ImageFit::CenterCrop,
-        IM_COL32(255, 255, 255, static_cast<int>(std::lround(255.0F * kCoverAlpha))));
+        ui::color(255, 255, 255, static_cast<int>(std::lround(255.0F * kCoverAlpha))));
   }
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), viewport, ui::argb(ui::kDetailCoverShade));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(ui::kDetailCoverShade));
 
   // Corner controls are real-pixel plates on the unscaled host of the reference.
   const ui::PanelStyle backStyle = backPlateStyle();
@@ -498,21 +496,20 @@ void drawDetailScreen(AppContext& context) {
         ui::panelInteraction("##detail_settings", canvas, settingsBox, topStyle).pressed;
     renderPressed = ui::panelInteraction("##detail_render", canvas, renderBox, sideStyle).pressed;
     // The start plate begins a normal run on a tap and a practice run on a long press.
-    ImGui::SetCursorScreenPos(canvas.point(startBox.x0, startBox.y0));
-    ImGui::InvisibleButton("##detail_start", ImVec2(canvas.units(startBox.x1 - startBox.x0),
-                                            canvas.units(startBox.y1 - startBox.y0)));
+    const auto start = ui::control("##detail_start",
+        {canvas.point(startBox.x0, startBox.y0), canvas.point(startBox.x1, startBox.y1)});
     static double pressStartSec = -1.0;
     static bool practiceTriggered = false;
-    if (ImGui::IsItemActivated()) {
+    if (start.activated) {
       pressStartSec = context.nowSec;
       practiceTriggered = false;
     }
-    if (ImGui::IsItemActive() && !practiceTriggered && pressStartSec >= 0.0
+    if (start.active && !practiceTriggered && pressStartSec >= 0.0
         && context.nowSec - pressStartSec > 0.45) {
       practiceTriggered = true;
       startChartWithLoading(context, true);
     }
-    if (ImGui::IsItemDeactivated()) {
+    if (start.deactivated) {
       const bool wasTap = pressStartSec >= 0.0 && !practiceTriggered;
       pressStartSec = -1.0;
       practiceTriggered = false;
@@ -570,7 +567,7 @@ void drawDetailScreen(AppContext& context) {
     plate.strokeWidthDp = 0.0F;
     const ui::Box box{kChipLeft, kChipTop, kChipLeft + kChipWidth, kChipTop + kChipHeight};
     ui::drawPanelShape(drawList, canvas, box, plate);
-    ui::TextStyle text = canvasFitTextStyle(kChipTextSize, true, IM_COL32(5, 7, 10, 255));
+    ui::TextStyle text = canvasFitTextStyle(kChipTextSize, true, ui::color(5, 7, 10, 255));
     text.align = ui::HAlign::Center;
     text.paddingLeftDp = 16.0F * kCanvasTextScale;
     text.paddingRightDp = 16.0F * kCanvasTextScale;
@@ -586,7 +583,7 @@ void drawDetailScreen(AppContext& context) {
     const ui::Box box{0.0F, panelTop, kScoreWidth, panelTop + kScoreHeight};
     ui::drawPanelShape(drawList, canvas, box, style);
 
-    const ImVec2 gradeCenter =
+    const ui::Point gradeCenter =
         canvas.point(16.0F + kGradeSize * 0.5F, panelTop + kScoreHeight * 0.5F);
     drawGradeImage(context, drawList, gradeCenter, canvas.units(kGradeSize),
         record->bestGradeIndex(), record->bestScore > 0 ? 1.0F : 0.68F);
@@ -628,7 +625,6 @@ void drawDetailScreen(AppContext& context) {
     }
   }
 
-  ui::endFullscreenWindow();
 
   if (infoPressed) {
     dialogOpen = true;
@@ -637,7 +633,6 @@ void drawDetailScreen(AppContext& context) {
   }
   if (backPressed) navigateTo(context, Screen::Library);
   if (settingsPressed) {
-    context.settingsTab = 0;
     context.settingsReturn = Screen::Detail;
     navigateTo(context, Screen::Settings);
   }

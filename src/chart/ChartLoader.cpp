@@ -890,7 +890,9 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
 std::unique_ptr<game::Chart> ChartLoader::loadFromFile(const std::filesystem::path& path,
     const std::filesystem::path& assetRoot, const std::string& songName, bool storyMode) {
   std::ifstream input(path, std::ios::binary);
-  if (!input) throw std::runtime_error("Cannot open chart: " + path.string());
+  const auto utf8 = path.u8string();
+  const std::string filename(utf8.begin(), utf8.end());
+  if (!input) throw std::runtime_error("Cannot open chart: " + filename);
   // Read straight into one buffer. Streaming through a string stream copied the whole chart a
   // second time, which on a dense chart is tens of megabytes of avoidable copying.
   std::string content;
@@ -904,7 +906,7 @@ std::unique_ptr<game::Chart> ChartLoader::loadFromFile(const std::filesystem::pa
       content.resize(static_cast<std::size_t>(input.gcount()));
     }
   }
-  if (content.empty()) throw std::runtime_error("Cannot read chart: " + path.string());
+  if (content.empty()) throw std::runtime_error("Cannot read chart: " + filename);
   const ChartFormat format = detectFormat(content);
   game::Chart chart;
   switch (format) {

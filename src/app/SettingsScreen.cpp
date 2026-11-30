@@ -8,7 +8,7 @@
 #include "rechigros/audio/AudioEngine.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
-#include <imgui.h>
+#include "rechigros/app/Ui.hpp"
 
 #include <algorithm>
 #include <array>
@@ -129,21 +129,21 @@ float rowLeftPx(const Metrics& m, float contentY, float scrollY) {
 // Drawing helpers
 // ---------------------------------------------------------------------------
 
-void fillQuad(ImDrawList* drawList, ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d, ImU32 color) {
-  ImVec2 points[4] = {a, b, c, d};
-  drawList->AddConvexPolyFilled(points, 4, color);
+void fillQuad(ui::Paint* drawList, ui::Point a, ui::Point b, ui::Point c, ui::Point d, ui::Color color) {
+  ui::Point points[4] = {a, b, c, d};
+  drawList->fillPolygon(points, 4, color);
 }
 
 // Parallelogram used by several reference custom views: the bottom edge is shifted left.
-void skewedBlock(ImDrawList* drawList, float x, float y, float width, float height, float skew,
-    ImU32 color) {
-  fillQuad(drawList, ImVec2(x + skew, y), ImVec2(x + width, y),
-      ImVec2(x + width - skew, y + height), ImVec2(x, y + height), color);
+void skewedBlock(ui::Paint* drawList, float x, float y, float width, float height, float skew,
+    ui::Color color) {
+  fillQuad(drawList, ui::Point(x + skew, y), ui::Point(x + width, y),
+      ui::Point(x + width - skew, y + height), ui::Point(x, y + height), color);
 }
 
 // One line of interface text centred vertically on `centerY`, in pixels.
-float drawTextPx(ImDrawList* drawList, const Metrics& m, float left, float centerY, float width,
-    float sizeDp, bool bold, ImU32 color, const std::string& text, bool ellipsize = false,
+float drawTextPx(ui::Paint* drawList, const Metrics& m, float left, float centerY, float width,
+    float sizeDp, bool bold, ui::Color color, const std::string& text, bool ellipsize = false,
     ui::HAlign align = ui::HAlign::Left) {
   if (drawList == nullptr || text.empty() || width <= 0.0F) return 0.0F;
   const float boxHeight = m.lineBox(sizeDp);
@@ -182,12 +182,12 @@ struct Rect {
   float y1{};
 };
 
-bool pointInside(ImVec2 point, float x0, float y0, float x1, float y1) {
+bool pointInside(ui::Point point, float x0, float y0, float x1, float y1) {
   return point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1;
 }
 
 // Hit test of the reference skewed panel: a tap only counts inside the slanted shape.
-bool skewedContains(ImVec2 point, float x, float y, float width, float height, float skew,
+bool skewedContains(ui::Point point, float x, float y, float width, float height, float skew,
     bool straightLeft, bool straightRight, bool topWider) {
   if (point.x < x - skew || point.x > x + width + skew) return false;
   if (point.y < y || point.y > y + height) return false;
@@ -787,22 +787,21 @@ void startToggleAnimation(const std::string& key, float from, float to, double n
 // ---------------------------------------------------------------------------
 
 struct PointerSnapshot {
-  ImVec2 position{};
+  ui::Point position{};
   bool down{};
   bool clicked{};
   bool released{};
 };
 
 PointerSnapshot pointerSnapshot() {
-  const ImGuiIO& io = ImGui::GetIO();
   PointerSnapshot snapshot;
-  snapshot.position = io.MousePos;
-  snapshot.down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+  snapshot.position = ui::input().pointer;
+  snapshot.down = ui::input().down;
   // A press belongs to the page it started on: a gesture carried over from the page that
   // opened this one may not latch a row here.
   snapshot.clicked =
-      ImGui::IsMouseClicked(ImGuiMouseButton_Left) && ui::pagePressOwned();
-  snapshot.released = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+      ui::input().pressed && ui::pagePressOwned();
+  snapshot.released = ui::input().released;
   return snapshot;
 }
 
@@ -817,8 +816,12 @@ bool pressReleased(const char* key, float x0, float y0, float x1, float y1,
   PointerState& state = pointerState();
   if (!interactionsEnabled) return false;
   const PointerSnapshot pointer = pointerSnapshot();
+  const auto control = ui::control(key, {{x0, std::max(y0, gInteractionClipTop)},
+      {x1, std::min(y1, gInteractionClipBottom)}});
   const bool inside = pointInside(pointer.position, x0, y0, x1, y1)
       && pointer.position.y >= gInteractionClipTop && pointer.position.y <= gInteractionClipBottom;
+  if (control.pressed && pointer.clicked && pointer.released && inside
+      && state.activeKey.empty() && !state.scrollDragging) return true;
   if (pointer.clicked && inside && state.activeKey.empty() && !state.scrollDragging) {
     state.activeKey = key;
     state.pressX = pointer.position.x;
@@ -853,6 +856,8 @@ SliderInput sliderInput(const char* key, float x0, float y0, float x1, float y1,
   SliderInput result;
   if (!interactionsEnabled) return result;
   const PointerSnapshot pointer = pointerSnapshot();
+  (void)ui::control(key, {{x0, std::max(y0, gInteractionClipTop)},
+      {x1, std::min(y1, gInteractionClipBottom)}});
   const bool inside = pointInside(pointer.position, x0, y0, x1, y1)
       && pointer.position.y >= gInteractionClipTop && pointer.position.y <= gInteractionClipBottom;
   if (pointer.clicked && inside && state.activeKey.empty() && !state.scrollDragging) {
@@ -893,7 +898,7 @@ SliderInput sliderInput(const char* key, float x0, float y0, float x1, float y1,
 struct DrawContext {
   AppContext& context;
   Metrics m;
-  ImDrawList* drawList{};
+  ui::Paint* drawList{};
   double nowSec{};
   float scrollY{};
   float rowWidth{};
@@ -1002,8 +1007,8 @@ void drawSlider(const DrawContext& draw, const Block& block, float left, float t
 
   // Slider track, end caps and thumb, drawn with the reference geometry.
   const float centerY = sliderRect.y0 + m.dp(56.0F) * 0.5F;
-  const ImU32 trackColor = ui::argb(kSliderTrackColor);
-  const ImU32 white = ui::argb(0xFFFFFFFFU);
+  const ui::Color trackColor = ui::argb(kSliderTrackColor);
+  const ui::Color white = ui::argb(0xFFFFFFFFU);
   const float trackLeft = left + geometry.trackLeft;
   const float trackRight = left + geometry.trackRight;
   skewedBlock(draw.drawList, trackLeft, centerY - geometry.trackHeight * 0.5F,
@@ -1060,7 +1065,7 @@ void drawSwitch(const DrawContext& draw, const Block& block, float left, float t
   const float bodyY = toggleTop + (toggleHeight - bodyHeight) * 0.5F;
   const float bodyX = toggleLeft + (toggleWidth - m.dp(66.0F)) * 0.5F;
   const int trackAlpha = 0x66 + static_cast<int>(std::lround(0x22 * progress));
-  const ImU32 trackColor = ui::argb((static_cast<std::uint32_t>(trackAlpha) << 24)
+  const ui::Color trackColor = ui::argb((static_cast<std::uint32_t>(trackAlpha) << 24)
       | static_cast<std::uint32_t>(kSwitchTrack));
   const float trackHeight = bodyHeight - m.dp(4.0F);
   skewedBlock(draw.drawList, bodyX, bodyY + m.dp(2.0F), m.dp(66.0F), trackHeight,
@@ -1073,18 +1078,18 @@ void drawSwitch(const DrawContext& draw, const Block& block, float left, float t
   // where a white stroke reads clearly.
   if (progress > 0.01F) {
     const float alpha = std::clamp(progress, 0.0F, 1.0F);
-    const ImU32 markColor = ui::fade(ui::argb(0xFFFFFFFFU), alpha);
+    const ui::Color markColor = ui::fade(ui::argb(0xFFFFFFFFU), alpha);
     const float markWidth = m.dp(1.5F);
-    const ImVec2 mark[3] = {
-        ImVec2(bodyX + m.dp(13.0F), bodyY + m.dp(13.0F)),
-        ImVec2(bodyX + m.dp(17.0F), bodyY + m.dp(17.0F)),
-        ImVec2(bodyX + m.dp(24.0F), bodyY + m.dp(8.0F)),
+    const ui::Point mark[3] = {
+        ui::Point(bodyX + m.dp(13.0F), bodyY + m.dp(13.0F)),
+        ui::Point(bodyX + m.dp(17.0F), bodyY + m.dp(17.0F)),
+        ui::Point(bodyX + m.dp(24.0F), bodyY + m.dp(8.0F)),
     };
-    draw.drawList->AddPolyline(mark, 3, markColor, ImDrawFlags_RoundCornersAll, markWidth);
-    // Round caps: ImGui's polyline leaves the stroke ends square, and at 1.5 dp that is
+    ui::drawPolyline(draw.drawList, mark, 3, markColor, 0, markWidth);
+    // Round caps: The polyline leaves the stroke ends square, and at 1.5 dp that is
     // visible at the tips the reference draws with ROUND cap.
-    for (const ImVec2& point : mark) {
-      draw.drawList->AddCircleFilled(point, markWidth * 0.5F, markColor, 12);
+    for (const ui::Point& point : mark) {
+      draw.drawList->circle(point, markWidth * 0.5F, markColor, 12);
     }
   }
   draw.controlRects.push_back({left, top, left + draw.rowWidth, top + rowPressHeight});
@@ -1104,12 +1109,12 @@ void drawEdit(const DrawContext& draw, const Block& block, float left, float top
     DialogState& dialogs = dialogState();
     dialogs.aspectOpen = true;
     std::snprintf(dialogs.aspectText, sizeof(dialogs.aspectText), "%s", block.value.c_str());
-    ImGui::OpenPopup("##settings_aspect");
+    ui::openModal("##settings_aspect");
   }
 
   drawTextPx(draw.drawList, m, left, centerY, draw.rowWidth - editWidth, 18.0F, false,
       ui::argb(kEditName), block.label);
-  draw.drawList->AddRectFilled(ImVec2(editLeft, editTop), ImVec2(editLeft + editWidth,
+  draw.drawList->fillRect(ui::Point(editLeft, editTop), ui::Point(editLeft + editWidth,
                               editTop + editHeight), ui::argb(kEditField));
   drawTextPx(draw.drawList, m, editLeft + m.dp(12.0F), editTop + editHeight * 0.5F,
       editWidth - m.dp(24.0F), 15.0F, false, ui::argb(0xFFFFFFFFU), block.value);
@@ -1386,7 +1391,7 @@ std::vector<std::string> skinNames(const AppContext& context) {
 }
 
 // Multiplies the alpha channel of a palette colour by the dialog's current opacity.
-ImU32 fadeColor(std::uint32_t color, float alphaScale) {
+ui::Color fadeColor(std::uint32_t color, float alphaScale) {
   const int baseAlpha = static_cast<int>((color >> 24) & 0xFFU);
   const int alpha = std::clamp(static_cast<int>(std::lround(baseAlpha * alphaScale)), 0, 255);
   return ui::argb((static_cast<std::uint32_t>(alpha) << 24) | (color & 0x00FFFFFFU));
@@ -1427,7 +1432,7 @@ float skinDialogProgress(DialogState& dialogs, double nowSec) {
 }
 
 void drawSkinSelectDialog(
-    AppContext& context, const Metrics& m, ImDrawList* drawList, double nowSec) {
+    AppContext& context, const Metrics& m, ui::Paint* drawList, double nowSec) {
   DialogState& dialogs = dialogState();
   if (dialogs.skinPhase == DialogState::SkinPhase::Closed) return;
   if (dialogs.skinNames.empty() || dialogs.skinRoot != context.dataRoot) {
@@ -1451,29 +1456,29 @@ void drawSkinSelectDialog(
   const float centerX = layout.panelLeft + layout.panelWidth * 0.5F;
   const float centerY = layout.panelTop + layout.panelHeight * 0.5F;
   const auto fit = [&](float x, float y) {
-    return ImVec2(centerX + (x - centerX) * panelScale, centerY + (y - centerY) * panelScale);
+    return ui::Point(centerX + (x - centerX) * panelScale, centerY + (y - centerY) * panelScale);
   };
-  const auto inverseFit = [&](ImVec2 point) {
-    return ImVec2(centerX + (point.x - centerX) / std::max(0.01F, panelScale),
+  const auto inverseFit = [&](ui::Point point) {
+    return ui::Point(centerX + (point.x - centerX) / std::max(0.01F, panelScale),
         centerY + (point.y - centerY) / std::max(0.01F, panelScale));
   };
 
   // Page dimmer.
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(m.width, m.height),
-      IM_COL32(0, 0, 0,
+  drawList->fillRect(ui::Point(0.0F, 0.0F), ui::Point(m.width, m.height),
+      ui::color(0, 0, 0,
           static_cast<int>(std::lround(255.0F * kDialogBackdropDim * eased))));
 
   // Panel: content parallelogram, empty action strip below it and the white edge accent.
   const float stripTop = layout.panelTop + layout.panelHeight - layout.strip;
-  const ImVec2 contentPoints[4] = {
+  const ui::Point contentPoints[4] = {
       fit(layout.panelLeft + layout.slant, layout.panelTop),
       fit(layout.panelLeft + layout.panelWidth, layout.panelTop),
       fit(layout.panelLeft + layout.panelWidth
               - (layout.panelHeight - layout.strip) * kSlope, stripTop),
       fit(layout.panelLeft + layout.stripSlant, stripTop),
   };
-  drawList->AddConvexPolyFilled(contentPoints, 4, fadeColor(kDialogContentFill, eased));
-  const ImVec2 stripPoints[4] = {
+  drawList->fillPolygon(contentPoints, 4, fadeColor(kDialogContentFill, eased));
+  const ui::Point stripPoints[4] = {
       fit(layout.panelLeft + layout.stripSlant, stripTop),
       fit(layout.panelLeft + layout.panelWidth
               - (layout.panelHeight - layout.strip) * kSlope, stripTop),
@@ -1482,34 +1487,34 @@ void drawSkinSelectDialog(
       fit(layout.panelLeft, layout.panelTop + layout.panelHeight),
   };
   const float stripAlpha = ((kDialogStripFill >> 24) & 0xFFU) / 255.0F;
-  drawList->AddConvexPolyFilled(stripPoints, 4,
-      IM_COL32(0, 0, 0, static_cast<int>(std::lround(255.0F * stripAlpha * eased))));
-  const ImVec2 accentPoints[4] = {
+  drawList->fillPolygon(stripPoints, 4,
+      ui::color(0, 0, 0, static_cast<int>(std::lround(255.0F * stripAlpha * eased))));
+  const ui::Point accentPoints[4] = {
       fit(layout.panelLeft + layout.slant, layout.panelTop),
       fit(layout.panelLeft + layout.slant + m.dp(kDialogAccentDp), layout.panelTop),
       fit(layout.panelLeft + layout.stripSlant + m.dp(kDialogAccentDp), stripTop),
       fit(layout.panelLeft + layout.stripSlant, stripTop),
   };
-  drawList->AddConvexPolyFilled(accentPoints, 4, fadeColor(kDialogAccentFill, eased));
+  drawList->fillPolygon(accentPoints, 4, fadeColor(kDialogAccentFill, eased));
 
   // Title and its rule follow the slanted left edge at their own height.
   const float titleCenterY = layout.panelTop + layout.padTop + layout.titleLine * 0.5F;
   const float titleShift = (layout.contentBottom - titleCenterY) * kSlope;
-  const ImVec2 titleCenter = fit(layout.contentLeft + titleShift, titleCenterY);
+  const ui::Point titleCenter = fit(layout.contentLeft + titleShift, titleCenterY);
   drawTextPx(drawList, m, titleCenter.x, titleCenter.y,
       std::max(1.0F, layout.contentWidth * panelScale), kDialogTitleDp * panelScale, false,
       fadeColor(kDialogTitleText, eased), "选择皮肤", true);
   const float ruleShift = (layout.contentBottom - (layout.ruleTop + m.dp(1.0F))) * kSlope;
-  const ImVec2 ruleTopLeft = fit(layout.contentLeft + ruleShift, layout.ruleTop);
-  drawList->AddRectFilled(ruleTopLeft,
-      ImVec2(ruleTopLeft.x + m.dp(kDialogRuleWidthDp) * panelScale,
+  const ui::Point ruleTopLeft = fit(layout.contentLeft + ruleShift, layout.ruleTop);
+  drawList->fillRect(ruleTopLeft,
+      ui::Point(ruleTopLeft.x + m.dp(kDialogRuleWidthDp) * panelScale,
           ruleTopLeft.y + m.dp(kDialogRuleHeightDp) * panelScale),
       fadeColor(kDialogRuleFill, eased));
 
   // The list scrolls inside its viewport; each row's box is shifted along the slanted edge the
   // same way the reference view applies the panel slant.
   const float rowSlant = layout.rowHeight * kSlope;
-  drawList->PushClipRect(fit(layout.panelLeft, layout.listTop),
+  drawList->pushClip(fit(layout.panelLeft, layout.listTop),
       fit(layout.panelLeft + layout.panelWidth, layout.listTop + layout.listViewport), true);
   for (int index = 0; index < layout.rowCount; ++index) {
     const float rowTop = layout.listTop + index * layout.rowStride - dialogs.skinScroll;
@@ -1524,20 +1529,20 @@ void drawSkinSelectDialog(
     const float rowLeft = layout.contentLeft + shift;
     const float rowRight = rowLeft + layout.contentWidth;
     if (dialogs.skinPressedRow == index) {
-      const ImVec2 pressedPoints[4] = {
+      const ui::Point pressedPoints[4] = {
           fit(rowLeft + rowSlant, rowTop),
           fit(rowRight, rowTop),
           fit(rowRight - rowSlant, rowTop + layout.rowHeight),
           fit(rowLeft, rowTop + layout.rowHeight),
       };
-      drawList->AddConvexPolyFilled(pressedPoints, 4, fadeColor(kDialogRowPressedFill, eased));
+      drawList->fillPolygon(pressedPoints, 4, fadeColor(kDialogRowPressedFill, eased));
     }
-    const ImVec2 rowTextCenter = fit(rowLeft, rowCenter);
+    const ui::Point rowTextCenter = fit(rowLeft, rowCenter);
     drawTextPx(drawList, m, rowTextCenter.x, rowTextCenter.y,
         std::max(1.0F, layout.contentWidth * panelScale), kDialogRowTextDp * panelScale, false,
         fadeColor(kDialogRowText, eased), names[static_cast<std::size_t>(index)], true);
   }
-  drawList->PopClipRect();
+  drawList->popClip();
 
   // Input: taps outside cancel, a tap on a row selects it and dismisses, dragging the list
   // scrolls it like the reference ScrollView.
@@ -1545,14 +1550,14 @@ void drawSkinSelectDialog(
   const bool interactive = eased > 0.2F;
   if (!interactive) return;
   // The reference dialog is cancelable: the back key closes it like an outside tap.
-  if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) beginSkinDialogClose(nowSec);
+  if (ui::keyPressed(SDLK_ESCAPE)) beginSkinDialogClose(nowSec);
   const PointerSnapshot pointer = pointerSnapshot();
-  const ImVec2 local = inverseFit(pointer.position);
+  const ui::Point local = inverseFit(pointer.position);
   const bool insidePanel = pointInside(local, layout.panelLeft, layout.panelTop,
       layout.panelLeft + layout.panelWidth, layout.panelTop + layout.panelHeight);
   const bool insideList = pointInside(local, layout.contentLeft, layout.listTop,
       layout.contentLeft + layout.contentWidth, layout.listTop + layout.listViewport);
-  const auto rowAtPosition = [&](ImVec2 position) -> int {
+  const auto rowAtPosition = [&](ui::Point position) -> int {
     if (!pointInside(position, layout.contentLeft, layout.listTop,
             layout.contentLeft + layout.contentWidth,
             layout.listTop + layout.listViewport)) {
@@ -1592,7 +1597,7 @@ void drawSkinSelectDialog(
           std::clamp(dialogs.skinScrollAtPress - delta, 0.0F, maxScroll);
     }
   }
-  const float wheel = ImGui::GetIO().MouseWheel;
+  const float wheel = ui::input().wheel.y;
   if (insideList && std::abs(wheel) > 0.0F && !dialogs.skinScrollDragging) {
     const float maxScroll = std::max(0.0F, layout.rowsTotal - layout.listViewport);
     dialogs.skinScroll = std::clamp(dialogs.skinScroll - wheel * m.dp(60.0F), 0.0F, maxScroll);
@@ -1672,14 +1677,14 @@ void drawBackButton(const DrawContext& draw) {
   const Metrics& m = draw.m;
   const BackButtonLayout layout = backButtonLayout(m);
   const float skew = layout.skew;
-  fillQuad(draw.drawList, ImVec2(layout.x, layout.y), ImVec2(layout.x + layout.width, layout.y),
-      ImVec2(layout.x + layout.width - skew, layout.y + layout.height),
-      ImVec2(layout.x, layout.y + layout.height), ui::argb(kBackPlateFill));
+  fillQuad(draw.drawList, ui::Point(layout.x, layout.y), ui::Point(layout.x + layout.width, layout.y),
+      ui::Point(layout.x + layout.width - skew, layout.y + layout.height),
+      ui::Point(layout.x, layout.y + layout.height), ui::argb(kBackPlateFill));
   const float accentWidth = m.dp(3.2F);
-  fillQuad(draw.drawList, ImVec2(layout.x + layout.width - accentWidth, layout.y),
-      ImVec2(layout.x + layout.width, layout.y),
-      ImVec2(layout.x + layout.width - skew, layout.y + layout.height),
-      ImVec2(layout.x + layout.width - skew - accentWidth, layout.y + layout.height),
+  fillQuad(draw.drawList, ui::Point(layout.x + layout.width - accentWidth, layout.y),
+      ui::Point(layout.x + layout.width, layout.y),
+      ui::Point(layout.x + layout.width - skew, layout.y + layout.height),
+      ui::Point(layout.x + layout.width - skew - accentWidth, layout.y + layout.height),
       ui::argb(0xFFFFFFFFU));
 
   const std::uint64_t texture = assetTexture(draw.context, "res/return.png", 96);
@@ -1704,7 +1709,7 @@ void drawBackButton(const DrawContext& draw) {
           layout.x + padX + (contentWidth - imageWidth) * 0.5F + translationX;
       const float imageTop = layout.y + padY + (contentHeight - imageHeight) * 0.5F;
       ui::drawImage(draw.drawList,
-          ui::PxRect{ImVec2(imageLeft, imageTop), ImVec2(imageLeft + imageWidth, imageTop + imageHeight)},
+          ui::PxRect{ui::Point(imageLeft, imageTop), ui::Point(imageLeft + imageWidth, imageTop + imageHeight)},
           texture, textureWidth, textureHeight, ui::ImageFit::Fill);
     }
   }
@@ -1756,10 +1761,10 @@ void drawTabBar(const DrawContext& draw, int tab, double tabStart, int tabFrom) 
 
   // Dark track behind the labels.
   fillQuad(draw.drawList,
-      ImVec2(layout.x + width * 0.055F + trackSkew, layout.y + barTop),
-      ImVec2(layout.x + width * 0.945F, layout.y + barTop),
-      ImVec2(layout.x + width * 0.945F - trackSkew, layout.y + barBottom),
-      ImVec2(layout.x + width * 0.055F, layout.y + barBottom), ui::argb(kTabTrack));
+      ui::Point(layout.x + width * 0.055F + trackSkew, layout.y + barTop),
+      ui::Point(layout.x + width * 0.945F, layout.y + barTop),
+      ui::Point(layout.x + width * 0.945F - trackSkew, layout.y + barBottom),
+      ui::Point(layout.x + width * 0.055F, layout.y + barBottom), ui::argb(kTabTrack));
 
   // Bright plate behind the selected slice. Its leading edge uses the track skew, matching
   // the reference tab bar, so the shape is not a perfect parallelogram.
@@ -1771,9 +1776,9 @@ void drawTabBar(const DrawContext& draw, int tab, double tabStart, int tabFrom) 
   const float selectedRight = selectedCenter + selectedWidth * 0.5F;
   const float plateLeftTop = layout.x + selectedLeft * width + trackSkew;
   const float plateRightTop = layout.x + selectedRight * width;
-  fillQuad(draw.drawList, ImVec2(plateLeftTop, layout.y), ImVec2(plateRightTop, layout.y),
-      ImVec2(plateRightTop - fullSkew, layout.y + height),
-      ImVec2(plateLeftTop - fullSkew, layout.y + height), ui::argb(kTabSelectedPlate));
+  fillQuad(draw.drawList, ui::Point(plateLeftTop, layout.y), ui::Point(plateRightTop, layout.y),
+      ui::Point(plateRightTop - fullSkew, layout.y + height),
+      ui::Point(plateLeftTop - fullSkew, layout.y + height), ui::argb(kTabSelectedPlate));
 
   // Labels: white for the unselected slices, black over the bright plate.
   const float labelSpace = std::round(height * 0.8F);
@@ -1787,7 +1792,7 @@ void drawTabBar(const DrawContext& draw, int tab, double tabStart, int tabFrom) 
       selectedAmount = progress;
     }
     const int tone = static_cast<int>(std::lround(255.0F * (1.0F - selectedAmount)));
-    const ImU32 color = IM_COL32(tone, tone, tone, 255);
+    const ui::Color color = ui::color(tone, tone, tone, 255);
     const float available = std::max(1.0F,
         std::round(tabWidthFor(index, kTabCount) * width - trackSkew - m.dp(8.0F)));
     const std::string label = kTabLabels[index];
@@ -1807,24 +1812,30 @@ void drawTabBar(const DrawContext& draw, int tab, double tabStart, int tabFrom) 
 void drawDialogs(AppContext& context, const Metrics& m, const BackButtonLayout& backLayout,
     const TabBarLayout& tabLayout) {
   DialogState& dialogs = dialogState();
-  const ImGuiViewport* viewport = ImGui::GetMainViewport();
-  const ImVec2 center(viewport->WorkPos.x + viewport->WorkSize.x * 0.5F,
-      viewport->WorkPos.y + viewport->WorkSize.y * 0.5F);
-  const float scale = std::clamp(m.scale * 0.62F, 0.7F, 1.6F);
+  const auto editDialog = [&](const char* id, const char* title, char* buffer,
+      std::size_t capacity, bool decimal, const char* confirm) -> int {
+    const bool opening = !ui::modalOpen(id);
+    if (opening) ui::openModal(id);
+    if (!ui::beginModal(id, {460.0F, 190.0F})) return 0;
+    const auto box = ui::modalBounds();
+    ui::paint()->text({box.min.x + 18, box.min.y + 14}, 20, ui::argb(ui::kTextPrimary), title);
+    const auto input = ui::textField(std::string(id) + ":input",
+        {{box.min.x + 18, box.min.y + 54}, {box.max.x - 18, box.min.y + 100}},
+        buffer, capacity, 20, decimal, opening);
+    const bool accepted = ui::skewButton((std::string(id) + ":ok").c_str(), confirm,
+        {box.min.x + 18, box.max.y - 60}, {180, 42}, 18);
+    const bool cancelled = ui::skewButton((std::string(id) + ":cancel").c_str(), "取消",
+        {box.max.x - 198, box.max.y - 60}, {180, 42}, 18) || ui::keyPressed(SDLK_ESCAPE);
+    ui::endModal();
+    if (accepted || input.submitted || cancelled) ui::closeModal();
+    return cancelled ? -1 : accepted || input.submitted ? 1 : 0;
+  };
 
   // Aspect ratio editor.
   if (dialogs.aspectOpen) {
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
-    ImGui::SetNextWindowSize(ImVec2(420.0F, 0.0F), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("##settings_aspect", nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-      ImGui::SetWindowFontScale(scale);
-      ImGui::TextUnformatted("舞台宽高比");
-      ImGui::SetNextItemWidth(360.0F);
-      const bool submitted = ImGui::InputText("##aspect_input", dialogs.aspectText,
-          sizeof(dialogs.aspectText),
-          ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
-      if (ImGui::Button("确定", ImVec2(150.0F, 0.0F)) || submitted) {
+    const int result = editDialog("##settings_aspect", "舞台宽高比", dialogs.aspectText,
+        sizeof(dialogs.aspectText), true, "确定");
+    if (result > 0) {
         char* end = nullptr;
         const float parsed = std::strtof(dialogs.aspectText, &end);
         if (end != dialogs.aspectText && std::isfinite(parsed)) {
@@ -1833,31 +1844,17 @@ void drawDialogs(AppContext& context, const Metrics& m, const BackButtonLayout& 
           context.settings.aspectRatio = value;
           markChanged(context);
         }
-        dialogs.aspectOpen = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("取消", ImVec2(150.0F, 0.0F))) {
-        dialogs.aspectOpen = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::EndPopup();
     }
+    if (result != 0) dialogs.aspectOpen = false;
   }
 
 
   // Skin import.
   if (dialogs.skinImportOpen) {
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
-    ImGui::SetNextWindowSize(ImVec2(460.0F, 0.0F), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("##settings_skin_import", nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-      ImGui::SetWindowFontScale(scale);
-      ImGui::TextUnformatted("皮肤目录路径");
-      ImGui::SetNextItemWidth(420.0F);
-      ImGui::InputText("##skin_path", dialogs.skinPath, sizeof(dialogs.skinPath));
-      if (ImGui::Button("导入", ImVec2(200.0F, 0.0F))) {
-        const std::filesystem::path source = dialogs.skinPath;
+    const int result = editDialog("##settings_skin_import", "皮肤目录路径", dialogs.skinPath,
+        sizeof(dialogs.skinPath), false, "导入");
+    if (result > 0) {
+        const auto source = platform::pathFromUtf8(dialogs.skinPath);
         std::error_code error;
         if (!std::filesystem::is_directory(source, error)) {
           notify(context, "皮肤目录不存在");
@@ -1875,30 +1872,16 @@ void drawDialogs(AppContext& context, const Metrics& m, const BackButtonLayout& 
             notify(context, "皮肤已导入");
           }
         }
-        dialogs.skinImportOpen = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("取消", ImVec2(200.0F, 0.0F))) {
-        dialogs.skinImportOpen = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::EndPopup();
     }
+    if (result != 0) dialogs.skinImportOpen = false;
   }
 
   // Replay import.
   if (dialogs.replayImportOpen) {
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5F, 0.5F));
-    ImGui::SetNextWindowSize(ImVec2(460.0F, 0.0F), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("##settings_replay_import", nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-      ImGui::SetWindowFontScale(scale);
-      ImGui::TextUnformatted("回放文件路径（replay.json）");
-      ImGui::SetNextItemWidth(420.0F);
-      ImGui::InputText("##replay_path", dialogs.replayPath, sizeof(dialogs.replayPath));
-      if (ImGui::Button("导入", ImVec2(200.0F, 0.0F))) {
-        const auto data = readReplayFile(dialogs.replayPath);
+    const int result = editDialog("##settings_replay_import", "回放文件路径（replay.json）", dialogs.replayPath,
+        sizeof(dialogs.replayPath), false, "导入");
+    if (result > 0) {
+        const auto data = readReplayFile(platform::pathFromUtf8(dialogs.replayPath));
         if (!data) {
           notify(context, "回放文件无法读取");
         } else {
@@ -1907,16 +1890,8 @@ void drawDialogs(AppContext& context, const Metrics& m, const BackButtonLayout& 
           notify(context, id.empty() ? (duplicate ? "本地已存在该回放" : "回放导入失败")
                                      : "回放已导入");
         }
-        dialogs.replayImportOpen = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("取消", ImVec2(200.0F, 0.0F))) {
-        dialogs.replayImportOpen = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::EndPopup();
     }
+    if (result != 0) dialogs.replayImportOpen = false;
   }
 
   (void)backLayout;
@@ -1929,6 +1904,15 @@ void drawDialogs(AppContext& context, const Metrics& m, const BackButtonLayout& 
 // Screen entry point
 // ---------------------------------------------------------------------------
 
+void leaveSettingsScreen() {
+  pointerState() = PointerState{};
+  screenState().tabStart = -1.0;
+}
+
+float settingsScrollPosition(int tab) {
+  return screenState().scroll[std::clamp(tab, 0, kTabCount - 1)];
+}
+
 void drawSettingsScreen(AppContext& context) {
   const Metrics m = metrics();
 
@@ -1936,8 +1920,7 @@ void drawSettingsScreen(AppContext& context) {
   ScreenState& state = screenState();
   PointerState& pointer = pointerState();
 
-  ui::beginFullscreenWindow("##settings");
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
 
   // Tab bar and back control are hit-tested before the page so a tab switch rebuilds the
   // page in the same frame, exactly like the reference re-renders on selection.
@@ -1957,7 +1940,7 @@ void drawSettingsScreen(AppContext& context) {
         pointer.backPressed = false;
         pointer.activeKey.clear();
         pointer.scrollDragging = false;
-        ui::endFullscreenWindow();
+
         navigateTo(context, target == Screen::Game ? Screen::Home : target);
         return;
       }
@@ -2022,7 +2005,7 @@ void drawSettingsScreen(AppContext& context) {
     const PointerSnapshot snapshot = pointerSnapshot();
     const bool overContent = pointInside(snapshot.position, 0.0F, contentTopPx(m), m.width,
         m.height);
-    const float wheel = ImGui::GetIO().MouseWheel;
+    const float wheel = ui::input().wheel.y;
     if (overContent && std::abs(wheel) > 0.0F) {
       scroll = std::clamp(scroll - wheel * m.dp(60.0F), 0.0F, maxScroll);
     }
@@ -2090,7 +2073,7 @@ void drawSettingsScreen(AppContext& context) {
   // Page rows, clipped to the scroll viewport (which starts below the top padding).
   gInteractionClipTop = contentTopPx(m);
   gInteractionClipBottom = m.height;
-  drawList->PushClipRect(ImVec2(0.0F, contentTopPx(m)), ImVec2(m.width, m.height), true);
+  drawList->pushClip(ui::Point(0.0F, contentTopPx(m)), ui::Point(m.width, m.height), true);
   float contentY = m.dp(20.0F);
   for (const Block& block : blocks) {
     const float top = contentTopPx(m) + contentY - scroll;
@@ -2116,7 +2099,7 @@ void drawSettingsScreen(AppContext& context) {
     }
     contentY += block.height;
   }
-  drawList->PopClipRect();
+  drawList->popClip();
 
   // Corner control and tab strip sit above the scroll view.
   drawBackButton(draw);
@@ -2124,7 +2107,7 @@ void drawSettingsScreen(AppContext& context) {
 
   // Pointer bookkeeping at the end of the frame: a release that no control consumed must not
   // leave a control latched.
-  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+  if (!ui::input().down) {
     pointer.activeKey.clear();
     pointer.sliderDragging = false;
   }
@@ -2132,7 +2115,6 @@ void drawSettingsScreen(AppContext& context) {
   drawDialogs(context, m, backLayout, tabLayout);
   drawSkinSelectDialog(context, m, drawList, context.nowSec);
 
-  ui::endFullscreenWindow();
 
   // Run a native picker only after every row and dialog has been drawn. On a platform whose
   // picker blocks, the wait no longer sits in the middle of the settings row's draw call.

@@ -28,7 +28,7 @@ public:
   TextureCache(const TextureCache&) = delete;
   TextureCache& operator=(const TextureCache&) = delete;
 
-  // Returns an ImGui-compatible texture id, or 0 while the image is still
+  // Returns an GL texture id, or 0 while the image is still
   // decoding or when it cannot be decoded. `maxSize` > 0 downscales the image so
   // its longest edge fits that many pixels.
   [[nodiscard]] std::uint64_t textureFor(const std::filesystem::path& image, int maxSize = 0);

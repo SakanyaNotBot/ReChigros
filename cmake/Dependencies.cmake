@@ -20,9 +20,19 @@ set(SDL_TEST OFF CACHE BOOL "" FORCE)
 if(NOT RECHIGROS_BUILD_APP)
   # Nothing to fetch.
 elseif(RECHIGROS_SDL_SOURCE AND EXISTS "${RECHIGROS_SDL_SOURCE}/CMakeLists.txt")
+  file(STRINGS "${RECHIGROS_SDL_SOURCE}/include/SDL3/SDL_version.h" rechigros_sdl_version_lines
+    REGEX "^#define SDL_(MAJOR|MINOR|MICRO)_VERSION[ \t]+[0-9]+")
+  foreach(component MAJOR MINOR MICRO)
+    string(REGEX MATCH "SDL_${component}_VERSION[ \t]+([0-9]+)" matched "${rechigros_sdl_version_lines}")
+    set(rechigros_sdl_${component} "${CMAKE_MATCH_1}")
+  endforeach()
+  set(rechigros_sdl_version "${rechigros_sdl_MAJOR}.${rechigros_sdl_MINOR}.${rechigros_sdl_MICRO}")
+  if(rechigros_sdl_version VERSION_LESS "3.4.20")
+    message(FATAL_ERROR "SDL ${rechigros_sdl_version} at ${RECHIGROS_SDL_SOURCE} is too old. Use SDL 3.4.20 or newer.")
+  endif()
   add_subdirectory("${RECHIGROS_SDL_SOURCE}" "${CMAKE_BINARY_DIR}/third_party/SDL3")
 elseif(RECHIGROS_USE_SYSTEM_SDL)
-  find_package(SDL3 CONFIG REQUIRED)
+  find_package(SDL3 3.4.20 CONFIG REQUIRED)
   if(NOT ANDROID AND TARGET SDL3::SDL3-static)
     set(RECHIGROS_SDL_TARGET SDL3::SDL3-static)
   else()
@@ -30,8 +40,8 @@ elseif(RECHIGROS_USE_SYSTEM_SDL)
   endif()
 else()
   FetchContent_Declare(SDL3
-    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
-    URL_HASH SHA256=9C75CF16330322C217DEDD2E0609F1124F1B54B8633E763467B4684D0F4334A3)
+    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
+    URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f)
   FetchContent_MakeAvailable(SDL3)
 endif()
 
@@ -41,9 +51,10 @@ function(rechigros_download relative_path url sha256)
   get_filename_component(output_dir "${output}" DIRECTORY)
   file(MAKE_DIRECTORY "${output_dir}")
   set(needs_download TRUE)
+  string(TOLOWER "${sha256}" expected_hash)
   if(EXISTS "${output}")
     file(SHA256 "${output}" current_hash)
-    if("${current_hash}" STREQUAL "${sha256}")
+    if("${current_hash}" STREQUAL "${expected_hash}")
       set(needs_download FALSE)
     endif()
   endif()
@@ -62,67 +73,30 @@ function(rechigros_download relative_path url sha256)
 endfunction()
 
 set(JSDELIVR "https://cdn.jsdelivr.net/gh")
-rechigros_download("nlohmann/json.hpp" "${JSDELIVR}/nlohmann/json@v3.11.3/single_include/nlohmann/json.hpp" "9BEA4C8066EF4A1C206B2BE5A36302F8926F7FDC6087AF5D20B417D0CF103EA6")
+rechigros_download("nlohmann/json.hpp" "${JSDELIVR}/nlohmann/json@v3.12.0/single_include/nlohmann/json.hpp" "AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63")
 add_library(nlohmann_json_headers INTERFACE)
 add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json_headers)
 target_include_directories(nlohmann_json_headers INTERFACE "${RECHIGROS_DOWNLOAD_DIR}")
 
-rechigros_download("miniaudio/miniaudio.h" "${JSDELIVR}/mackron/miniaudio@0.11.21/miniaudio.h" "6B2029714F8634C4D7C70CC042F45074E0565766113FC064F20CD27C986BE9C9")
+rechigros_download("miniaudio/miniaudio.h" "${JSDELIVR}/mackron/miniaudio@0.11.26/miniaudio.h" "6B376C7FBB1352BA1E0E432AB66069B335EA9405E45CB6C30B97EF0F3C9C3E0E")
 add_library(miniaudio_headers INTERFACE)
 target_include_directories(miniaudio_headers INTERFACE "${RECHIGROS_DOWNLOAD_DIR}/miniaudio")
 
 # stb is pinned to the exact commit that produces the hashes below: a branch ref would let an
 # upstream push change the bytes under a fixed hash and break every fresh configure.
-set(STB_REF "013ac3beddff3dbffafd5177e7972067cd2b5083")
-rechigros_download("stb/stb_image.h" "${JSDELIVR}/nothings/stb@${STB_REF}/stb_image.h" "594C2FE35D49488B4382DBFAEC8F98366DEFCA819D916AC95BECF3E75F4200B3")
-rechigros_download("stb/stb_image_write.h" "${JSDELIVR}/nothings/stb@${STB_REF}/stb_image_write.h" "CBD5F0AD7A9CF4468AFFB36354A1D2338034F2C12473CF1A8E32053CB6914A05")
+set(STB_REF "6b5799bae8a1fe3792691ef4b72ae26434c3e799")
+rechigros_download("stb/stb_image.h" "${JSDELIVR}/nothings/stb@${STB_REF}/stb_image.h" "DFC2AADDA6295F67F677587773F25E5BF8C8AD427ED0DB7C518525C91E72E020")
+rechigros_download("stb/stb_image_write.h" "${JSDELIVR}/nothings/stb@${STB_REF}/stb_image_write.h" "5D89EDC8BFFD848F3E138B2A1DBEC67AADBED591894BDE16ADE7C83DC233AF9B")
 add_library(stb_headers INTERFACE)
 target_include_directories(stb_headers INTERFACE "${RECHIGROS_DOWNLOAD_DIR}/stb")
 
 # WebP decoding for packs that carry a WebP payload under a .png name. Wuffs' release is a
 # single C file and covers VP8/VP8L, so no platform image framework is involved.
 rechigros_download("wuffs/wuffs-v0.4.c"
-  "${JSDELIVR}/google/wuffs@main/release/c/wuffs-v0.4.c"
+  "${JSDELIVR}/google/wuffs@7f70dda95c77b10c087c0908790837b5e9c15713/release/c/wuffs-v0.4.c"
   "458066457347BD6D9BC3C906AA8292BEA4488577727569DDD9436FDD89D5F04D")
 add_library(wuffs_headers INTERFACE)
 target_include_directories(wuffs_headers INTERFACE "${RECHIGROS_DOWNLOAD_DIR}/wuffs")
-
-set(IMGUI_BASE "${JSDELIVR}/ocornut/imgui@v1.91.8")
-rechigros_download("imgui/imconfig.h" "${IMGUI_BASE}/imconfig.h" "BD89B32DE6A8A286700383BAE47B4F4BBA753BA13058D1A350770C5232B2E4E8")
-rechigros_download("imgui/imgui.h" "${IMGUI_BASE}/imgui.h" "C54743F229027D3A9C057343073C6C6EFA37A907306AAFE94C79D706B8BF832A")
-rechigros_download("imgui/imgui_internal.h" "${IMGUI_BASE}/imgui_internal.h" "2BBBFB8DD39F287455E42F3350AD99C377906F366CF6E136C5E7F6438683647C")
-rechigros_download("imgui/imgui.cpp" "${IMGUI_BASE}/imgui.cpp" "75DEF72D9FF61B057445EE01C7BE3B5A0CC9D07158173AAB1B67202D2C342367")
-rechigros_download("imgui/imgui_draw.cpp" "${IMGUI_BASE}/imgui_draw.cpp" "138849E6FB4CF8C4AB31F0CA23EA722DF235E29C5496901CC7C14AEC8C90C770")
-rechigros_download("imgui/imgui_tables.cpp" "${IMGUI_BASE}/imgui_tables.cpp" "B7F7DE78D8CD7F5B6757F75499B6DF0B2C42F85CDD276BF3016C2AB77EAC6AD9")
-rechigros_download("imgui/imgui_widgets.cpp" "${IMGUI_BASE}/imgui_widgets.cpp" "6C7CFF645D1A317E82FD9FD2BFD636CCCBB84388EA0178554FF4A6B253F10F43")
-rechigros_download("imgui/imstb_rectpack.h" "${IMGUI_BASE}/imstb_rectpack.h" "2EFA3D5F7D003C19743B15155DAD9F46D9F9FC783A18893D703B431D3C990972")
-rechigros_download("imgui/imstb_textedit.h" "${IMGUI_BASE}/imstb_textedit.h" "77010E494CAF72C178B573569612AEC409D24380409676325A31D02DE0EC64B7")
-rechigros_download("imgui/imstb_truetype.h" "${IMGUI_BASE}/imstb_truetype.h" "87F08919AE8E7223451D0E9D06B62829075D3E920C9E6AD436DB9D7E7427FFCE")
-rechigros_download("imgui/backends/imgui_impl_sdl3.h" "${IMGUI_BASE}/backends/imgui_impl_sdl3.h" "A6866CB9F9D9EB69AD64D49075FBCC247CADB9C872FCDFB0569F4B93CCB802A6")
-rechigros_download("imgui/backends/imgui_impl_sdl3.cpp" "${IMGUI_BASE}/backends/imgui_impl_sdl3.cpp" "72EF28868E34EE88A65C9AF368E4D3E643B8B1847407E5961011758AA411AD7C")
-rechigros_download("imgui/backends/imgui_impl_opengl3.h" "${IMGUI_BASE}/backends/imgui_impl_opengl3.h" "8239B72A4325F370C275D34B655B3FCAF2660CE9D7ACFDEA494A303DD51F9E5C")
-rechigros_download("imgui/backends/imgui_impl_opengl3.cpp" "${IMGUI_BASE}/backends/imgui_impl_opengl3.cpp" "166C4FB64FA7A1D744D51CEB4DBA29AC670F76FD921EE47CE10977633DA1AE00")
-rechigros_download("imgui/backends/imgui_impl_opengl3_loader.h" "${IMGUI_BASE}/backends/imgui_impl_opengl3_loader.h" "9D17B1679DC876E0CA693631030E70656C372C808C6767644C3B545834483E24")
-set(imgui_SOURCE_DIR "${RECHIGROS_DOWNLOAD_DIR}/imgui")
-# The UI toolkit needs SDL and OpenGL, so it only exists for application builds.
-# Core-only builds must not see it in the default target set.
-if(RECHIGROS_BUILD_APP)
-  add_library(imgui STATIC
-    "${imgui_SOURCE_DIR}/imgui.cpp"
-    "${imgui_SOURCE_DIR}/imgui_draw.cpp"
-    "${imgui_SOURCE_DIR}/imgui_tables.cpp"
-    "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
-    "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
-    "${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp")
-  target_include_directories(imgui PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
-  target_link_libraries(imgui PUBLIC ${RECHIGROS_SDL_TARGET})
-  if(IOS)
-    # The desktop loader embedded in the backend opens OpenGL.framework, which does not
-    # exist on iOS. Compiling the ES3 branch uses the OpenGLES headers and entry points
-    # directly, matching the renderer's own GLES build.
-    target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_ES3=1)
-  endif()
-endif()
 
 # SDL3_ttf and SDL3_image: the interface framework renders text through SDL_ttf and decodes
 # its bitmap resources through SDL_image. They are built from source next to SDL3 so the
@@ -144,34 +118,38 @@ if(RECHIGROS_BUILD_APP)
   rechigros_download("sdl3_ttf/SDL3_ttf-3.2.2.tar.gz"
     "https://github.com/libsdl-org/SDL_ttf/releases/download/release-3.2.2/SDL3_ttf-3.2.2.tar.gz"
     "63547D58D0185C833213885B635A2C0548201CC8F301E6587C0BE1A67E1E045D")
-  rechigros_download("sdl3_image/SDL3_image-3.2.4.tar.gz"
-    "https://github.com/libsdl-org/SDL_image/releases/download/release-3.2.4/SDL3_image-3.2.4.tar.gz"
-    "A725BD6D04261FDDA0DD8D950659E1DC15A8065D025275EF460D32AE7DCFC182")
+  rechigros_download("sdl3_image/SDL3_image-3.4.8.tar.gz"
+    "https://github.com/libsdl-org/SDL_image/releases/download/release-3.4.8/SDL3_image-3.4.8.tar.gz"
+    "E8223B424BC7541CF84FFFF5CF7E4F24EC3711C60462CB1BD6DC1D7BD7F25477")
   # Each archive is expanded only once. Extracting on every configure costs seconds and, on
   # Windows, reports the Xcode framework symlinks as warnings.
   if(NOT EXISTS "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/SDL3_ttf-3.2.2/CMakeLists.txt")
     file(ARCHIVE_EXTRACT INPUT "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/SDL3_ttf-3.2.2.tar.gz"
       DESTINATION "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf")
   endif()
-  if(NOT EXISTS "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.2.4/CMakeLists.txt")
-    file(ARCHIVE_EXTRACT INPUT "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.2.4.tar.gz"
+  if(NOT EXISTS "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.4.8/CMakeLists.txt")
+    file(ARCHIVE_EXTRACT INPUT "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.4.8.tar.gz"
       DESTINATION "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image")
   endif()
 
-  # The release archive does not contain the freetype submodule. SDL_ttf builds its own
-  # freetype when SdlTtf is configured with vendored support, so a clean tree needs the
-  # pinned SDL fork unpacked next to it. The upstream download script clones the branch,
-  # which would make the dependency float; the archive is pinned to the submodule commit.
+  # SDL_ttf releases omit the FreeType submodule. A commit marker makes the cache sensitive
+  # to the selected source revision instead of merely checking for an old CMakeLists.txt.
+  set(rechigros_freetype_commit "e68b75d34dc591a3f8e86962af329e5f1588a7d5")
   set(rechigros_freetype_dir "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/SDL3_ttf-3.2.2/external/freetype")
-  if(NOT EXISTS "${rechigros_freetype_dir}/CMakeLists.txt")
-    set(rechigros_freetype_commit "9973564cfa63763a3e4ac67c09147899539b1e07")
+  set(rechigros_freetype_marker "${rechigros_freetype_dir}/.rechigros-commit")
+  set(rechigros_freetype_cached_commit "")
+  if(EXISTS "${rechigros_freetype_marker}")
+    file(READ "${rechigros_freetype_marker}" rechigros_freetype_cached_commit)
+    string(STRIP "${rechigros_freetype_cached_commit}" rechigros_freetype_cached_commit)
+  endif()
+  if(NOT "${rechigros_freetype_cached_commit}" STREQUAL "${rechigros_freetype_commit}")
     set(rechigros_freetype_archive
       "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/freetype-${rechigros_freetype_commit}.tar.gz")
     rechigros_download(
       "sdl3_ttf/freetype-${rechigros_freetype_commit}.tar.gz"
       "https://github.com/libsdl-org/freetype/archive/${rechigros_freetype_commit}.tar.gz"
-      "026A05A49D114A1235D2926F4C03A9330E4B1A6EFE7C217EC9607904C32907D4")
-    set(rechigros_freetype_extract "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/freetype-extract")
+      "B1E0F51D73A7287DF916E6318C95BD205698850E35DB8626EF12BA361A6B7D52")
+    set(rechigros_freetype_extract "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/freetype-extract-${rechigros_freetype_commit}")
     file(REMOVE_RECURSE "${rechigros_freetype_extract}")
     file(ARCHIVE_EXTRACT INPUT "${rechigros_freetype_archive}"
       DESTINATION "${rechigros_freetype_extract}")
@@ -181,7 +159,9 @@ if(RECHIGROS_BUILD_APP)
       message(FATAL_ERROR "The freetype archive has an unexpected layout.")
     endif()
     list(GET rechigros_freetype_roots 0 rechigros_freetype_root)
+    file(REMOVE_RECURSE "${rechigros_freetype_dir}")
     file(RENAME "${rechigros_freetype_root}" "${rechigros_freetype_dir}")
+    file(WRITE "${rechigros_freetype_marker}" "${rechigros_freetype_commit}\n")
     file(REMOVE_RECURSE "${rechigros_freetype_extract}")
   endif()
 
@@ -216,14 +196,15 @@ if(RECHIGROS_BUILD_APP)
   set(SDL_IMAGE_TESTS OFF CACHE BOOL "" FORCE)
   set(SDL_IMAGE_VENDORED OFF CACHE BOOL "" FORCE)
   set(SDLIMAGE_VENDORED OFF CACHE BOOL "" FORCE)
+  set(SDLIMAGE_PNG_LIBPNG OFF CACHE BOOL "" FORCE)
   set(SDLIMAGE_SAMPLES OFF CACHE BOOL "" FORCE)
   set(SDLIMAGE_TESTS OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.2.4"
+  add_subdirectory("${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.4.8"
     "${CMAKE_BINARY_DIR}/third_party/SDL3_image")
 endif()
 
 if(NOT ANDROID AND NOT IOS)
-  set(GLAD_BASE "${JSDELIVR}/JoeyDeVries/LearnOpenGL@master")
+  set(GLAD_BASE "${JSDELIVR}/JoeyDeVries/LearnOpenGL@a545a703f95893258d16dbe32f5ccbb6400fd213")
   rechigros_download("glad/include/glad/glad.h" "${GLAD_BASE}/includes/glad/glad.h" "83AC58D5E5C25042ED2512418F0920F2BFF74C3B9561EA8A77CA614490CF81C2")
   rechigros_download("glad/include/KHR/khrplatform.h" "${GLAD_BASE}/includes/KHR/khrplatform.h" "FE7725728DC40D46134D9838D29E3BBBC95A70E77A1182A2BE9DED6470A2378D")
   rechigros_download("glad/src/glad.c" "${GLAD_BASE}/src/glad.c" "E56BE82DB3FAC82D62626ACD47B2DD0AA0BA8ECF2C95B3EF8E3465B67A42E5DF")
@@ -231,51 +212,25 @@ if(NOT ANDROID AND NOT IOS)
   target_include_directories(glad_gl_core_33 PUBLIC "${RECHIGROS_DOWNLOAD_DIR}/glad/include")
 endif()
 
-# Deflate codec for the ZIP package importer. The upstream release is split
-# across several translation units; the inflate path and the archive reader are
-# the only parts this project consumes.
-set(MINIZ_BASE "${JSDELIVR}/richgel999/miniz@3.0.2")
-rechigros_download("miniz/miniz.h"        "${MINIZ_BASE}/miniz.h"        "8033197E77C9567DE66425939AB6164405E54AA3C60ACF9312905D32C8CDDC03")
-rechigros_download("miniz/miniz.c"        "${MINIZ_BASE}/miniz.c"        "D8B837863CC6536A270751893A9778C4241467D8906719AE6CB787A62FA797BC")
-rechigros_download("miniz/miniz_common.h" "${MINIZ_BASE}/miniz_common.h" "8B60E76E726DFCF41A338C3A4C54C70038041A21E6314AA54FD3B7F729EA3412")
-rechigros_download("miniz/miniz_tdef.h"   "${MINIZ_BASE}/miniz_tdef.h"   "12B09B189C27AA7D0B0EBE0BE2F3021A3BAB26FE7B19E9B3B6F5C4DF7C21E9DF")
-rechigros_download("miniz/miniz_tinfl.h"  "${MINIZ_BASE}/miniz_tinfl.h"  "040AAD2D9CA23C487652C150277D950BE12E72C5453AE1F7C6713ED2EFD16B4E")
-rechigros_download("miniz/miniz_zip.h"    "${MINIZ_BASE}/miniz_zip.h"    "C9343F0D251D92F3730D5FE684D4AF67AA0BED25D2D1D39D5FD4746A3C63F796")
-rechigros_download("miniz/miniz_tdef.c"   "${MINIZ_BASE}/miniz_tdef.c"   "69A1D22A01E698286A7D2A8DF90884AA33B4F073E080749E1FCE76C5117A5A29")
-rechigros_download("miniz/miniz_tinfl.c"  "${MINIZ_BASE}/miniz_tinfl.c"  "9B7EDC1FAB708166E10F5E90A618A91C95A91496C4692E38160FDAE810C1149A")
-rechigros_download("miniz/miniz_zip.c"    "${MINIZ_BASE}/miniz_zip.c"    "7179062FDAA868D18E86AE9391FE47316EF4632C5A24FE3D3CE73D6535C7DD5C")
-
-# miniz_export.h is produced by the upstream build system and is not part of
-# the published sources. The codec is linked statically here, so the export
-# attribute expands to nothing and the header can be generated directly.
-set(MINIZ_DIR "${RECHIGROS_DOWNLOAD_DIR}/miniz")
-set(MINIZ_EXPORT_HEADER "${MINIZ_DIR}/miniz_export.h")
-if(NOT EXISTS "${MINIZ_EXPORT_HEADER}")
-  file(WRITE "${MINIZ_EXPORT_HEADER}"
-    "#ifndef MINIZ_EXPORT_H\n"
-    "#define MINIZ_EXPORT_H\n"
-    "\n"
-    "#define MINIZ_EXPORT\n"
-    "#define MINIZ_NO_EXPORT\n"
-    "\n"
-    "#endif\n")
+# Deflate codec for the ZIP package importer. The 3.1 series ships as an amalgamated
+# source/header pair, which exports the ZIP, deflate and inflate APIs used by this project.
+rechigros_download("miniz/miniz-3.1.2.zip"
+  "https://github.com/richgel999/miniz/releases/download/3.1.2/miniz-3.1.2.zip"
+  "F0446D863F9C19926AD9483C523FDC42E42B8D4A6A431D27E09D49C79A140D9A")
+set(MINIZ_DIR "${RECHIGROS_DOWNLOAD_DIR}/miniz/miniz-3.1.2")
+if(NOT EXISTS "${MINIZ_DIR}/miniz.c")
+  file(MAKE_DIRECTORY "${MINIZ_DIR}")
+  file(ARCHIVE_EXTRACT INPUT "${RECHIGROS_DOWNLOAD_DIR}/miniz/miniz-3.1.2.zip"
+    DESTINATION "${MINIZ_DIR}")
 endif()
 
 # The archive importer lives in the platform layer, which is application-only, so the
 # codec is compiled only for application builds.
 if(RECHIGROS_BUILD_APP)
-  add_library(miniz STATIC
-    "${MINIZ_DIR}/miniz.c"
-    "${MINIZ_DIR}/miniz_tdef.c"
-    "${MINIZ_DIR}/miniz_tinfl.c"
-    "${MINIZ_DIR}/miniz_zip.c")
+  add_library(miniz STATIC "${MINIZ_DIR}/miniz.c")
   target_include_directories(miniz PUBLIC "${MINIZ_DIR}")
-  # The public declarations in miniz.h are shaped by these macros, so consumers
-  # must see the same definitions as the compiled translation units.
   target_compile_definitions(miniz PUBLIC MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
   if(MSVC)
-    # miniz_zip.c redefines the Win32 lean-imports macro that every target in this
-    # project already receives; the redefinition is harmless.
     target_compile_options(miniz PRIVATE /wd4005)
   endif()
 endif()

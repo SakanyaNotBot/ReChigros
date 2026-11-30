@@ -61,6 +61,12 @@ void AudioBuffer::assign(std::vector<float> interleavedStereo, std::uint32_t sam
   sampleRate_ = sampleRate;
 }
 
+void AudioBuffer::resample(std::uint32_t sampleRate) {
+  if (empty() || sampleRate_ == 0 || sampleRate == 0 || sampleRate_ == sampleRate) return;
+  auto frames = mixer::resampleStereo(data(), frameCount(), sampleRate_, sampleRate);
+  assign(std::move(frames), sampleRate);
+}
+
 AudioBuffer Decoder::decodeFile(const std::filesystem::path& path, std::uint32_t targetSampleRate) {
   if (path.empty() || targetSampleRate == 0) return {};
 

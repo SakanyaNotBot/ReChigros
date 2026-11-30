@@ -2,7 +2,7 @@
 
 #include "rechigros/app/UiStyle.hpp"
 
-#include "imgui.h"
+#include "rechigros/app/Ui.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -37,38 +37,40 @@ constexpr float kDetailCanvasHeight = 415.0F;
 // Uniform scale plus centring offset that maps a design canvas onto the viewport.
 struct DesignCanvas {
   float scale{1.0F};
-  ImVec2 origin{};
+  ui::Point origin{};
 };
 
-[[nodiscard]] inline DesignCanvas designCanvas(ImVec2 size, float designWidth,
+[[nodiscard]] inline DesignCanvas designCanvas(ui::Point size, float designWidth,
     float designHeight) {
   DesignCanvas canvas;
   if (size.x <= 1.0F || size.y <= 1.0F) return canvas;
   canvas.scale = std::min(size.x / designWidth, size.y / designHeight);
-  canvas.origin = ImVec2(size.x * 0.5F - designWidth * canvas.scale * 0.5F,
+  canvas.origin = ui::Point(size.x * 0.5F - designWidth * canvas.scale * 0.5F,
       size.y * 0.5F - designHeight * canvas.scale * 0.5F);
   return canvas;
 }
 
-[[nodiscard]] inline ImVec2 canvasPoint(const DesignCanvas& canvas, float x, float y) {
-  return ImVec2(canvas.origin.x + x * canvas.scale, canvas.origin.y + y * canvas.scale);
+[[nodiscard]] inline ui::Point canvasPoint(const DesignCanvas& canvas, float x, float y) {
+  return ui::Point(canvas.origin.x + x * canvas.scale, canvas.origin.y + y * canvas.scale);
 }
 
 // Draws a parallelogram whose bottom edge is shifted left by `skew`, the shape the
 // shared panels and tab plates use.
-inline void skewQuad(ImDrawList* drawList, float leftTop, float top, float rightTop, float bottom,
-    float skew, ImU32 fill, ImU32 border = 0, float borderWidth = 0.0F) {
+inline void skewQuad(ui::Paint* drawList, float leftTop, float top, float rightTop, float bottom,
+    float skew, ui::Color fill, ui::Color border = 0, float borderWidth = 0.0F) {
   if (drawList == nullptr || bottom <= top || rightTop <= leftTop) return;
-  drawPanel(drawList, ImVec2(leftTop - skew, top), ImVec2(rightTop - skew, bottom), skew, fill,
+  drawPanel(drawList, ui::Point(leftTop - skew, top), ui::Point(rightTop - skew, bottom), skew, fill,
       border, borderWidth);
 }
 
 // Rounded rectangle used by the search field and section cards.
-inline void roundedRect(ImDrawList* drawList, ImVec2 topLeft, ImVec2 bottomRight, float radius,
-    ImU32 fill, ImU32 border = 0, float borderWidth = 0.0F) {
+inline void roundedRect(ui::Paint* drawList, ui::Point topLeft, ui::Point bottomRight, float radius,
+    ui::Color fill, ui::Color border = 0, float borderWidth = 0.0F) {
   if (drawList == nullptr || bottomRight.x <= topLeft.x || bottomRight.y <= topLeft.y) return;
-  drawList->AddRectFilled(topLeft, bottomRight, fill, radius);
-  if (borderWidth > 0.0F) drawList->AddRect(topLeft, bottomRight, border, radius, 0, borderWidth);
+  drawList->fillRect(topLeft, bottomRight, fill, radius);
+  if (borderWidth > 0.0F) {
+    drawList->strokeRect(topLeft, bottomRight, border, radius, borderWidth);
+  }
 }
 
 // Number of bytes forming the UTF-8 sequence starting at `index`.
@@ -108,21 +110,21 @@ inline void roundedRect(ImDrawList* drawList, ImVec2 topLeft, ImVec2 bottomRight
 }
 
 // Text clipped to a rectangle; used where a label must not spill out of its card.
-inline void drawClippedText(ImDrawList* drawList, ImVec2 position, ImVec2 clipMin, ImVec2 clipMax,
-    float size, ImU32 color, const std::string& text) {
+inline void drawClippedText(ui::Paint* drawList, ui::Point position, ui::Point clipMin, ui::Point clipMax,
+    float size, ui::Color color, const std::string& text) {
   if (drawList == nullptr || text.empty()) return;
-  drawList->PushClipRect(clipMin, clipMax, true);
+  drawList->pushClip(clipMin, clipMax, true);
   drawText(drawList, position, size, color, text.c_str());
-  drawList->PopClipRect();
+  drawList->popClip();
 }
 
 // Scrolling marquee for a single-line label that does not fit its box, mirroring the
 // horizontal drift applied to long chart names.
-inline void drawMarqueeText(ImDrawList* drawList, ImVec2 position, float maxWidth, float size,
-    ImU32 color, const std::string& text, double timeSec) {
+inline void drawMarqueeText(ui::Paint* drawList, ui::Point position, float maxWidth, float size,
+    ui::Color color, const std::string& text, double timeSec) {
   if (drawList == nullptr || text.empty() || maxWidth <= 0.0F) return;
   const float width = measureText(text.c_str(), size).x;
-  ImVec2 cursor = position;
+  ui::Point cursor = position;
   if (width <= maxWidth) {
     drawText(drawList, cursor, size, color, text.c_str());
     return;
@@ -132,20 +134,20 @@ inline void drawMarqueeText(ImDrawList* drawList, ImVec2 position, float maxWidt
   const float period = 7.0F;
   const float phase = static_cast<float>(std::fmod(timeSec, static_cast<double>(period)) / period);
   const float offset = phase * span;
-  const ImVec2 clipMin(position.x, position.y - size * 0.2F);
-  const ImVec2 clipMax(position.x + maxWidth, position.y + size * 1.4F);
-  drawList->PushClipRect(clipMin, clipMax, true);
-  drawText(drawList, ImVec2(position.x - offset, position.y), size, color, text.c_str());
-  drawText(drawList, ImVec2(position.x - offset + span, position.y), size, color, text.c_str());
-  drawList->PopClipRect();
+  const ui::Point clipMin(position.x, position.y - size * 0.2F);
+  const ui::Point clipMax(position.x + maxWidth, position.y + size * 1.4F);
+  drawList->pushClip(clipMin, clipMax, true);
+  drawText(drawList, ui::Point(position.x - offset, position.y), size, color, text.c_str());
+  drawText(drawList, ui::Point(position.x - offset + span, position.y), size, color, text.c_str());
+  drawList->popClip();
 }
 
 // Segmented tab bar: one slanted backing plate with a brighter plate behind the
 // selected slice. Returns the tab the user pressed, or -1.
-inline int tabStrip(const char* id, ImVec2 topLeft, float width, float height, int selected,
+inline int tabStrip(const char* id, ui::Point topLeft, float width, float height, int selected,
     int previous, float progress, const char* const* labels, int count, float textSize) {
   if (count <= 0 || labels == nullptr) return -1;
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
   const float skew = std::tan(0.2617994F) * (height * 0.86F - height * 0.14F);
   const float barTop = height * 0.14F;
   const float barBottom = height * 0.86F;
@@ -176,8 +178,8 @@ inline int tabStrip(const char* id, ImVec2 topLeft, float width, float height, i
       topLeft.x + (center + sliceWidth * 0.5F) * width, topLeft.y + height, skew,
       rgba(kTabSelectedPlate));
 
-  const ImVec2 clipMin(topLeft.x, topLeft.y);
-  const ImVec2 clipMax(topLeft.x + width, topLeft.y + height);
+  const ui::Point clipMin(topLeft.x, topLeft.y);
+  const ui::Point clipMax(topLeft.x + width, topLeft.y + height);
   for (int index = 0; index < count; ++index) {
     float amount = 0.0F;
     if (progress >= 1.0F || previous == selected) {
@@ -189,10 +191,10 @@ inline int tabStrip(const char* id, ImVec2 topLeft, float width, float height, i
     }
     const float shade = amount;
     const int tone = static_cast<int>(std::lround(255.0F * (1.0F - shade)));
-    const ImU32 color = IM_COL32(tone, tone, tone, 255);
+    const ui::Color color = ui::color(tone, tone, tone, 255);
     const float sliceCenter = topLeft.x + centerFor(index) * width;
-    const ImVec2 extent = measureText(labels[index], textSize);
-    drawClippedText(drawList, ImVec2(sliceCenter - extent.x * 0.5F,
+    const ui::Point extent = measureText(labels[index], textSize);
+    drawClippedText(drawList, ui::Point(sliceCenter - extent.x * 0.5F,
                         topLeft.y + (height - textSize) * 0.5F - textSize * 0.12F),
         clipMin, clipMax, textSize, color, labels[index]);
   }
@@ -200,10 +202,9 @@ inline int tabStrip(const char* id, ImVec2 topLeft, float width, float height, i
   // Hit areas are computed from the same slice geometry, so labels and taps agree. The slice is
   // resolved from where the press started, which is the slice the control was pressed on even
   // when the finger is released over a neighbouring one.
-  ImGui::SetCursorScreenPos(topLeft);
   int pressed = -1;
-  if (ImGui::InvisibleButton(id, ImVec2(width, height))) {
-    const float pressedX = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left].x;
+  if (ui::control(id, {topLeft, {topLeft.x + width, topLeft.y + height}}).pressed) {
+    const float pressedX = ui::input().pressOrigin.x;
     const float local = (pressedX - topLeft.x) / std::max(1.0F, width);
     pressed = std::clamp(static_cast<int>(local * static_cast<float>(count)), 0, count - 1);
   }
@@ -213,23 +214,23 @@ inline int tabStrip(const char* id, ImVec2 topLeft, float width, float height, i
 // Slanted corner control: a flat plate with a bright leading edge, carrying either an
 // icon texture or a short text label. The plate is the shape used for
 // every corner action.
-inline bool cornerButton(const char* id, ImVec2 topLeft, ImVec2 size, bool leadingEdgeOnLeft,
+inline bool cornerButton(const char* id, ui::Point topLeft, ui::Point size, bool leadingEdgeOnLeft,
     std::uint64_t texture, const char* label, float textSize, const char* tooltip = nullptr) {
   const float skew = std::tan(0.2617994F) * size.y;
-  ImGui::SetCursorScreenPos(topLeft);
-  const bool pressed = ImGui::InvisibleButton(id, size);
-  const bool hovered = ImGui::IsItemHovered();
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
-  const ImU32 fill = hovered ? rgba(kIconButtonFillHover) : rgba(kIconButtonFill);
+  const auto state = ui::control(id, {topLeft, {topLeft.x + size.x, topLeft.y + size.y}});
+  const bool pressed = state.pressed;
+  const bool hovered = state.hovered;
+  ui::Paint* drawList = ui::paint();
+  const ui::Color fill = hovered ? rgba(kIconButtonFillHover) : rgba(kIconButtonFill);
   const float leftTop = leadingEdgeOnLeft ? topLeft.x + skew : topLeft.x;
   const float rightTop = topLeft.x + size.x;
   skewQuad(drawList, leftTop, topLeft.y, rightTop, topLeft.y + size.y, skew, fill);
-  const ImU32 edge = rgba(kCornerEdge);
+  const ui::Color edge = rgba(kCornerEdge);
   if (leadingEdgeOnLeft) {
-    drawList->AddLine(ImVec2(leftTop, topLeft.y), ImVec2(leftTop - skew, topLeft.y + size.y), edge,
+    drawLine(drawList, ui::Point(leftTop, topLeft.y), ui::Point(leftTop - skew, topLeft.y + size.y), edge,
         3.2F);
   } else {
-    drawList->AddLine(ImVec2(rightTop, topLeft.y), ImVec2(rightTop - skew, topLeft.y + size.y), edge,
+    drawLine(drawList, ui::Point(rightTop, topLeft.y), ui::Point(rightTop - skew, topLeft.y + size.y), edge,
         3.2F);
   }
   // Glyphs sit on the centroid of the visible plate, not on the bounding box.
@@ -237,13 +238,13 @@ inline bool cornerButton(const char* id, ImVec2 topLeft, ImVec2 size, bool leadi
   const float centerY = topLeft.y + size.y * 0.5F;
   if (texture != 0) {
     const float glyph = std::min(size.x - skew, size.y) * 0.52F;
-    drawList->AddImage(static_cast<ImTextureID>(texture),
-        ImVec2(centerX - glyph * 0.5F, centerY - glyph * 0.5F),
-        ImVec2(centerX + glyph * 0.5F, centerY + glyph * 0.5F));
+    drawList->image(static_cast<std::uint64_t>(texture),
+        ui::Point(centerX - glyph * 0.5F, centerY - glyph * 0.5F),
+        ui::Point(centerX + glyph * 0.5F, centerY + glyph * 0.5F));
   } else if (label != nullptr) {
-    drawTextCentered(drawList, ImVec2(centerX, centerY), textSize, rgba(kTextPrimary), label);
+    drawTextCentered(drawList, ui::Point(centerX, centerY), textSize, rgba(kTextPrimary), label);
   }
-  if (tooltip != nullptr && hovered) ImGui::SetTooltip("%s", tooltip);
+  if (tooltip != nullptr && hovered) ui::tooltip(tooltip);
   return pressed;
 }
 

@@ -127,6 +127,12 @@ struct WindowControllerInterface {
   WindowController *(*initWithDevice)(WindowController *self, RenderDevice *device);
 
   /**
+   * @brief Initializes with a host-provided Renderer, including host-owned GL contexts.
+   * @remarks Renderer injection is an application backend extension. The controller retains it.
+   */
+  WindowController *(*initWithRenderer)(WindowController *self, Renderer *renderer);
+
+  /**
    * @fn View *WindowController::nextKeyResponder(const WindowController *self, View *keyResponder)
    * @brief Finds the next available keyResponder from the given `keyResponder`.
    * @param self The WindowController.
@@ -171,10 +177,13 @@ struct WindowControllerInterface {
   void (*renderTo)(WindowController *self, CommandBuffer *commands, Framebuffer *framebuffer);
 
   /**
-   * @fn void WindowController::respondToEvent(WindowController *self, const SDL_Event *event)
+   * @fn bool WindowController::respondToEvent(WindowController *self, const SDL_Event *event)
    * @brief Responds to the given event.
    * @param self The WindowController.
    * @param event The event.
+   * @return True if a responder or a window keyboard shortcut consumed the event.
+   * @remarks Applications should stop propagating consumed input, but continue broadcasting
+   * window and lifecycle notifications to other interested subsystems.
    * @remarks Your application should call this method for each event that the View hierarchy is
    * expected to respond to. The event will be dispatched to WindowController::keyResponder,
    * which is the first of:
@@ -188,7 +197,7 @@ struct WindowControllerInterface {
    * captured.
    * @memberof WindowController
    */
-  void (*respondToEvent)(WindowController * self, const SDL_Event *event);
+  bool (*respondToEvent)(WindowController * self, const SDL_Event *event);
 
   /**
    * @fn void WindowController::setTheme(WindowController *self, Theme *theme)

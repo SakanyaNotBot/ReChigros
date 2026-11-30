@@ -360,7 +360,7 @@ void TriGridBackdrop::render(int width, int height, double timeSec,
     unsigned int sourceTexture, bool hasSource, int sourceWidth, int sourceHeight) {
   if (!ready_ || width <= 0 || height <= 0) return;
 
-  // Save the state the interface pass and the ImGui backend expect to inherit.
+  // Save the state the interface pass and the MVC renderer expect to inherit.
   GLint previousProgram = 0;
   GLint previousVertexArray = 0;
   GLint previousActiveTexture = GL_TEXTURE0;

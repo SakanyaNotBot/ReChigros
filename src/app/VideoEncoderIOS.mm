@@ -581,7 +581,7 @@ bool addAudioTrack(const std::string& pcmPath, int sampleRate, int delayMs, std:
   return true;
 }
 
-bool finish(std::string& error) {
+static bool finishInPool(std::string& error) {
   Session& s = gSession;
   {
     std::lock_guard<std::mutex> guard(s.mutex);
@@ -634,7 +634,11 @@ bool finish(std::string& error) {
   return completed;
 }
 
-void abort() noexcept {
+bool finish(std::string& error) {
+  @autoreleasepool { return finishInPool(error); }
+}
+
+static void abortInPool() noexcept {
   Session& s = gSession;
   s.aborted.store(true);
   s.audioStop.store(true);
@@ -645,6 +649,10 @@ void abort() noexcept {
   releaseSession(s);
   s.inFlight = 0;
   s.writingStarted = false;
+}
+
+void abort() noexcept {
+  @autoreleasepool { abortInPool(); }
 }
 
 AudioTrackState audioTrackState() {

@@ -17,9 +17,16 @@
 #include "rechigros/render/scene/RevealCamera.hpp"
 #include "rechigros/render/scene/RpeCameraProjection.hpp"
 #include "rechigros/render/scene/Transition.hpp"
+#include "rechigros/render/text/TextRenderer.hpp"
+#include "rechigros/render/asset/TextureCache.hpp"
+#include "rechigros/platform/FileSystem.hpp"
+#include "TestScratch.hpp"
+
+#include <SDL3/SDL_init.h>
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -46,6 +53,86 @@ bool close(float first, float second, float epsilon = 1.0e-4F) {
 
 int main() {
   using namespace rechigros::render::scene;
+
+  {
+    const auto assets = rechigros::platform::pathFromUtf8(RECHIGROS_TEST_ASSETS);
+    rechigros::render::text::TextRenderer renderer;
+    rechigros::render::text::FontAtlas reference;
+    require(renderer.initialize(assets) && reference.load(assets / "res" / "font.ttf"),
+        "text measurement fonts initialize without a graphics context");
+    for (const auto& label : {std::string("Song"), std::string("New Song"), std::string("IN Lv.16"),
+             std::string("AT Lv.17"), std::string("COMBO"), std::string("CHANGED LABEL")}) {
+      for (const float size : {0.2F, 20.0F, 20.2F, 20.49F, 20.51F, 32.0F, 48.0F}) {
+        const float expected = reference.measure(label, std::max(1.0F, std::round(size)));
+        require(close(renderer.measure(label, size), expected),
+            "changed HUD event text and size are measured from the current value");
+        const auto cached = renderer.cachedMeasurements();
+        require(close(renderer.measure(label, size), expected) && renderer.cachedMeasurements() == cached,
+            "an unchanged HUD label reuses its measurement");
+      }
+    }
+    for (int index = 0; index < 600; ++index) (void)renderer.measure("event-" + std::to_string(index), 32);
+    require(renderer.cachedMeasurements() <= 512, "dynamic text events keep the measurement cache bounded");
+    renderer.shutdown();
+    require(renderer.cachedMeasurements() == 0, "font/context teardown invalidates cached measurements");
+    require(renderer.initialize(assets) && renderer.cachedMeasurements() == 0,
+        "font initialization cannot reuse previous face measurements");
+    renderer.shutdown();
+  }
+
+  {
+    const auto assets = rechigros::platform::pathFromUtf8(RECHIGROS_TEST_ASSETS);
+    using rechigros::render::text::FontAtlas;
+    FontAtlas primary, missing, fallback;
+    require(primary.load(assets / "res" / "font.ttf")
+            && missing.load(assets / "res" / "font.ttf")
+            && fallback.load(assets / "res" / "font-fallback.ttf"),
+        "the bundled fallback font loads independently of system fonts");
+    require(!primary.hasGlyph(0x03AC) && !missing.hasGlyph(0x03AC),
+        "the regression character is absent from the first two faces");
+    primary.setFallback(&missing);
+    missing.setFallback(&fallback);
+    for (const char32_t codepoint : U"\u03AC\u03AD\u03AE\u03AF\u03CC\u03CD\u03CE\u038F\u0390\u03B0\u1F04\u00E9\u0101\u0416\u00FC") {
+      if (codepoint == 0) continue;
+      require(primary.hasGlyph(static_cast<std::uint32_t>(codepoint)),
+          "fallback traversal reaches a real glyph after an earlier face misses it");
+    }
+    require(close(primary.measure("\xCE\xAC", 32), fallback.measure("\xCE\xAC", 32)),
+        "fallback glyph measurement uses the face that supplies the character");
+  }
+
+  {
+    require(SDL_Init(0), "SDL worker services initialize without a graphics context");
+    const auto directory = rechigros::test::scratchDirectory("texture-prefetch-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto image = directory / rechigros::platform::pathFromUtf8("\xCE\xA7\xCE\xAC\xCF\x81\xCF\x89\xCE\xBD.png");
+    rechigros::render::asset::TextureCache textures;
+    textures.beginPrefetchFiles({image, image});
+    textures.awaitPrefetchAssets();
+    require(textures.prefetchFinished() && textures.failedPrefetches() == 1,
+        "a missing image settles once even when requested twice");
+    for (int index = 0; index < 100; ++index) textures.beginPrefetchFiles({image});
+    require(textures.prefetchFinished() && textures.failedPrefetches() == 1,
+        "polling a failed optional texture cannot restart its prefetch forever");
+    const auto source = rechigros::platform::pathFromUtf8(RECHIGROS_TEST_ASSETS) / "res" / "pause.png";
+    std::filesystem::copy_file(source, image);
+    require(!textures.imageForFile(image).valid(), "a failed texture stays settled during a run");
+    textures.retryFailedPrefetch();
+    textures.beginPrefetchFiles({image});
+    textures.awaitPrefetchAssets();
+    require(textures.prefetchFinished() && textures.failedPrefetches() == 0
+            && textures.imageForFile(image).valid(),
+        "a new load retries a repaired image through its Unicode filesystem path");
+    textures.setAssetRoot(directory);
+    textures.beginPrefetchAssets({"missing.png", "missing.png"});
+    textures.awaitPrefetchAssets();
+    textures.beginPrefetchAssets({"missing.png"});
+    require(textures.prefetchFinished() && textures.failedPrefetches() == 1,
+        "missing packaged images also have a terminal prefetch result");
+    textures.clear();
+    std::filesystem::remove_all(directory);
+    SDL_Quit();
+  }
 
   // --- animated score readout --------------------------------------------------
   // The displayed score and accuracy are owned by the frame input, so a new run starts from a

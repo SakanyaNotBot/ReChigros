@@ -1,4 +1,5 @@
 #include "rechigros/app/UiLayout.hpp"
+#include "rechigros/app/UiStyle.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,15 +12,14 @@ namespace {
 constexpr float kPi = 3.14159265358979323846F;
 constexpr float kDegreesToRadians = kPi / 180.0F;
 
-ImVec2 framebufferScale() {
-  if (ImGui::GetCurrentContext() == nullptr) return ImVec2(1.0F, 1.0F);
-  const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
-  return ImVec2(std::isfinite(scale.x) && scale.x > 0.0F ? scale.x : 1.0F,
-      std::isfinite(scale.y) && scale.y > 0.0F ? scale.y : 1.0F);
+ui::Point framebufferScale() {
+  const auto scale = ui::metrics().framebufferScale;
+  return {std::isfinite(scale.x) && scale.x > 0 ? scale.x : 1,
+      std::isfinite(scale.y) && scale.y > 0 ? scale.y : 1};
 }
 
 struct PanelShape {
-  ImVec2 points[4]{};
+  ui::Point points[4]{};
   float width{};
   float height{};
   float skew{};
@@ -42,21 +42,21 @@ PanelShape panelShape(const Canvas& c, const Box& designBox, const PanelStyle& s
   const float bottomLeft = (style.topWider && !style.straightLeft) ? skew + inset : inset;
   const float topRight = width - inset;
   const float bottomRight = style.straightRight ? width - inset : width - skew - inset;
-  shape.points[0] = ImVec2(rect.min.x + topLeft, rect.min.y + inset);
-  shape.points[1] = ImVec2(rect.min.x + topRight, rect.min.y + inset);
-  shape.points[2] = ImVec2(rect.min.x + bottomRight, rect.min.y + height - inset);
-  shape.points[3] = ImVec2(rect.min.x + bottomLeft, rect.min.y + height - inset);
+  shape.points[0] = ui::Point(rect.min.x + topLeft, rect.min.y + inset);
+  shape.points[1] = ui::Point(rect.min.x + topRight, rect.min.y + inset);
+  shape.points[2] = ui::Point(rect.min.x + bottomRight, rect.min.y + height - inset);
+  shape.points[3] = ui::Point(rect.min.x + bottomLeft, rect.min.y + height - inset);
   return shape;
 }
 
-void drawAccent(ImDrawList* drawList, const Canvas& c, const PanelShape& shape,
+void drawAccent(ui::Paint* drawList, const Canvas& c, const PanelShape& shape,
     const PanelStyle& style) {
-  if (style.accentEdge == 0 || (style.accent & IM_COL32_A_MASK) == 0) return;
+  if (style.accentEdge == 0 || (style.accent & ui::kAlphaMask) == 0) return;
   const float width = std::max(1.0F, c.dp(style.accentWidthDp));
   const float w = shape.width;
   const float h = shape.height;
   if (w <= 0.0F || h <= 0.0F) return;
-  const ImVec2 base = shape.points[3];
+  const ui::Point base = shape.points[3];
   const float originX = base.x - (style.straightLeft ? 0.0F : 0.0F);
   (void)originX;
   // The shape points are already in screen space; the origin is the panel's top-left
@@ -64,60 +64,44 @@ void drawAccent(ImDrawList* drawList, const Canvas& c, const PanelShape& shape,
   const float left = shape.points[3].x;
   const float top = shape.points[0].y;
   const float skew = shape.skew;
-  ImVec2 accent[4];
+  ui::Point accent[4];
   if (style.accentEdge == 1) {
     if (style.topWider && !style.straightLeft) {
-      accent[0] = ImVec2(left, top);
-      accent[1] = ImVec2(left + width, top);
-      accent[2] = ImVec2(left + skew + width, top + h);
-      accent[3] = ImVec2(left + skew, top + h);
+      accent[0] = ui::Point(left, top);
+      accent[1] = ui::Point(left + width, top);
+      accent[2] = ui::Point(left + skew + width, top + h);
+      accent[3] = ui::Point(left + skew, top + h);
     } else {
       const float topX = style.straightLeft ? 0.0F : skew;
-      accent[0] = ImVec2(left + topX, top);
-      accent[1] = ImVec2(left + topX + width, top);
-      accent[2] = ImVec2(left + width, top + h);
-      accent[3] = ImVec2(left, top + h);
+      accent[0] = ui::Point(left + topX, top);
+      accent[1] = ui::Point(left + topX + width, top);
+      accent[2] = ui::Point(left + width, top + h);
+      accent[3] = ui::Point(left, top + h);
     }
   } else if (style.accentEdge == 2) {
     const float bottomX = style.straightRight ? w : w - skew;
-    accent[0] = ImVec2(left + w - width, top);
-    accent[1] = ImVec2(left + w, top);
-    accent[2] = ImVec2(left + bottomX, top + h);
-    accent[3] = ImVec2(left + bottomX - width, top + h);
+    accent[0] = ui::Point(left + w - width, top);
+    accent[1] = ui::Point(left + w, top);
+    accent[2] = ui::Point(left + bottomX, top + h);
+    accent[3] = ui::Point(left + bottomX - width, top + h);
   } else {
     return;
   }
-  drawList->AddConvexPolyFilled(accent, 4, style.accent);
+  drawList->fillPolygon(accent, 4, style.accent);
 }
 
 float measureRun(std::string_view text, float pixelSize, bool bold) {
-  UiFontCache& fonts = fontCache();
-  const ImVec2 scale = framebufferScale();
-  pixelSize *= scale.x;
-  float width = 0.0F;
-  std::uint32_t previous = 0;
-  std::size_t index = 0;
-  while (index < text.size()) {
-    std::size_t length = 0;
-    const std::uint32_t codepoint = UiFontCache::decode(text, index, length);
-    index += length;
-    if (length == 0) break;
-    if (codepoint == '\n') break;
-    if (codepoint == 0xFE0FU) continue;
-    if (previous != 0) width += fonts.kerning(previous, codepoint, pixelSize, bold) / scale.x;
-    width += fonts.advance(codepoint, pixelSize, bold) / scale.x;
-    previous = codepoint;
-  }
-  return width;
+  const ui::Point scale = framebufferScale();
+  return fontCache().measure(text, pixelSize * scale.x, bold) / scale.x;
 }
 
-void drawRun(ImDrawList* drawList, std::string_view text, float x, float baseline, float pixelSize,
-    bool bold, ImU32 color, float fadeLeft = 0.0F, float fadeRight = 0.0F,
+void drawRun(ui::Paint* drawList, std::string_view text, float x, float baseline, float pixelSize,
+    bool bold, ui::Color color, float fadeLeft = 0.0F, float fadeRight = 0.0F,
     float fadeWidth = 0.0F) {
   UiFontCache& fonts = fontCache();
   const std::uint64_t texture = fonts.textureId();
   if (texture == 0) return;
-  const ImVec2 scale = framebufferScale();
+  const ui::Point scale = framebufferScale();
   pixelSize *= scale.x;
   float pen = x;
   std::uint32_t previous = 0;
@@ -135,32 +119,14 @@ void drawRun(ImDrawList* drawList, std::string_view text, float x, float baselin
       if (glyph != nullptr && glyph->width > 0.0F) {
         // Snapping in device pixels avoids both a half-texel offset at 1:1 and magnification
         // of an atlas rasterised at logical size on a high-density framebuffer.
-        const ImVec2 min(std::round((pen + glyph->offsetX / scale.x) * scale.x) / scale.x,
+        const ui::Point min(std::round((pen + glyph->offsetX / scale.x) * scale.x) / scale.x,
             std::round((baseline + glyph->offsetY / scale.y) * scale.y) / scale.y);
-        const ImVec2 max(std::round((pen + (glyph->offsetX + glyph->width) / scale.x)
+        const ui::Point max(std::round((pen + (glyph->offsetX + glyph->width) / scale.x)
                 * scale.x) / scale.x,
             std::round((baseline + (glyph->offsetY + glyph->height) / scale.y)
                 * scale.y) / scale.y);
-        const int firstVertex = drawList->VtxBuffer.Size;
-        drawList->AddImage(static_cast<ImTextureID>(texture), min, max,
-            ImVec2(glyph->u0, glyph->v0), ImVec2(glyph->u1, glyph->v1), color);
-        if (fadeWidth > 0.0F && fadeRight > fadeLeft) {
-          // Apply the marquee fade to the generated glyph vertices rather than clipping
-          // the run into a stack of horizontal bands. Four vertex alphas interpolate across
-          // each glyph, so the result is a continuous edge gradient even where a glyph
-          // straddles the fade boundary.
-          for (int vertex = firstVertex; vertex < drawList->VtxBuffer.Size; ++vertex) {
-            ImDrawVert& destination = drawList->VtxBuffer[vertex];
-            const float leftAmount = (destination.pos.x - fadeLeft) / fadeWidth;
-            const float rightAmount = (fadeRight - destination.pos.x) / fadeWidth;
-            const float amount = std::clamp(std::min(leftAmount, rightAmount), 0.0F, 1.0F);
-            if (amount >= 1.0F) continue;
-            const int alpha = static_cast<int>((destination.col >> IM_COL32_A_SHIFT) & 0xFFU);
-            const int faded = static_cast<int>(std::lround(alpha * amount));
-            destination.col = (destination.col & ~IM_COL32_A_MASK)
-                | (static_cast<ImU32>(faded) << IM_COL32_A_SHIFT);
-          }
-        }
+        drawList->imageFade(texture, min, max, {glyph->u0, glyph->v0}, {glyph->u1, glyph->v1},
+            color, fadeLeft, fadeRight, fadeWidth);
       }
     }
     pen += fonts.advance(codepoint, pixelSize, bold) / scale.x;
@@ -195,19 +161,11 @@ std::string_view truncateWithEllipsis(std::string_view text, float pixelSize, bo
   return text.substr(0, lastFit);
 }
 
-// Fallback drawing used before the glyph cache exists (headless screen construction):
-// the regular ImGui font keeps the vertex stream populated so a screen still draws.
-void drawFallback(ImDrawList* drawList, ImVec2 topLeft, float pixelSize, ImU32 color,
-    std::string_view text, ImVec2* extent) {
-  ImFont* font = ImGui::GetFont();
-  if (font == nullptr) {
-    if (extent != nullptr) *extent = ImVec2(0.0F, pixelSize);
-    return;
-  }
-  std::string owned(text);
-  const ImVec2 measured = font->CalcTextSizeA(pixelSize, 4096.0F, 0.0F, owned.c_str());
-  if (extent != nullptr) *extent = measured;
-  drawList->AddText(font, pixelSize, topLeft, color, owned.c_str());
+// The recording renderer and live renderer share the same MVC text nodes.
+void drawFallback(ui::Paint* output, ui::Point topLeft, float size, ui::Color tint,
+    std::string_view text, ui::Point* extent) {
+  if (extent) *extent = ui::measureText(text, size);
+  output->text(topLeft, size, tint, text);
 }
 
 } // namespace
@@ -237,20 +195,21 @@ PageGesture gPageGesture = PageGesture::Idle;
 void beginPage(int pageId) {
   const bool switched = pageId != gPageId;
   gPageId = pageId;
-  if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+  ui::selectPage(pageId);
+  if (ui::input().pressed) {
     // A click that arrives on the very frame the page appears was aimed at whatever was on
     // screen when the finger went down, which is not this page.
     gPageGesture = switched ? PageGesture::Foreign : PageGesture::Owned;
     return;
   }
   if (switched
-      && (ImGui::IsMouseDown(ImGuiMouseButton_Left)
-          || ImGui::IsMouseReleased(ImGuiMouseButton_Left))) {
+      && (ui::input().down
+          || ui::input().released)) {
     gPageGesture = PageGesture::Foreign;
     return;
   }
-  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)
-      && !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+  if (!ui::input().down
+      && !ui::input().released) {
     gPageGesture = PageGesture::Idle;
   }
 }
@@ -262,23 +221,23 @@ void cancelPagePress() {
   // The next frame always counts as a page change, so the foreign verdict survives until the
   // pointer is released even if the page keeps its identity.
   gPageId = -1;
+  ui::cancelPointer();
 }
 
 Canvas canvas() {
   Canvas result;
-  const ImGuiViewport* viewport = ImGui::GetMainViewport();
-  result.viewport = viewport->WorkSize;
+  result.viewport = ui::metrics().size;
   if (result.viewport.x <= 1.0F || result.viewport.y <= 1.0F) {
-    result.viewport = ImVec2(1280.0F, 720.0F);
+    result.viewport = ui::Point(1280.0F, 720.0F);
   }
   result.scale = std::min(result.viewport.x / kDesignWidth, result.viewport.y / kDesignHeight);
   result.scale = std::max(0.01F, result.scale);
-  result.origin = ImVec2(result.viewport.x * 0.5F - kDesignWidth * result.scale * 0.5F,
+  result.origin = ui::Point(result.viewport.x * 0.5F - kDesignWidth * result.scale * 0.5F,
       result.viewport.y * 0.5F - kDesignHeight * result.scale * 0.5F);
   return result;
 }
 
-PanelStyle glassPanel(ImU32 fill, ImU32 stroke) {
+PanelStyle glassPanel(ui::Color fill, ui::Color stroke) {
   PanelStyle style;
   style.fill = fill;
   style.stroke = stroke;
@@ -287,27 +246,27 @@ PanelStyle glassPanel(ImU32 fill, ImU32 stroke) {
   return style;
 }
 
-PanelStyle rectPanel(ImU32 fill, ImU32 stroke) {
+PanelStyle rectPanel(ui::Color fill, ui::Color stroke) {
   PanelStyle style = glassPanel(fill, stroke);
   style.skewDegrees = 0.0F;
   return style;
 }
 
-void drawPanelShape(ImDrawList* drawList, const Canvas& c, const Box& designBox,
+void drawPanelShape(ui::Paint* drawList, const Canvas& c, const Box& designBox,
     const PanelStyle& style) {
   if (drawList == nullptr) return;
   const PanelShape shape = panelShape(c, designBox, style);
   if (shape.width <= 0.0F || shape.height <= 0.0F) return;
-  drawList->AddConvexPolyFilled(shape.points, 4, style.fill);
+  drawList->fillPolygon(shape.points, 4, style.fill);
   const float stroke = c.dp(style.strokeWidthDp);
-  if (stroke > 0.0F && (style.stroke & IM_COL32_A_MASK) != 0) {
-    drawList->AddPolyline(shape.points, 4, style.stroke, ImDrawFlags_Closed, stroke);
+  if (stroke > 0.0F && (style.stroke & ui::kAlphaMask) != 0) {
+    drawList->polyline(shape.points, 4, style.stroke, stroke, true);
   }
   drawAccent(drawList, c, shape, style);
 }
 
 bool panelContains(const Canvas& c, const Box& designBox, const PanelStyle& style,
-    ImVec2 screenPoint) {
+    ui::Point screenPoint) {
   const PxRect rect = toPixels(c, designBox);
   const float width = rect.max.x - rect.min.x;
   const float height = rect.max.y - rect.min.y;
@@ -325,48 +284,33 @@ bool panelContains(const Canvas& c, const Box& designBox, const PanelStyle& styl
 
 Interaction panelInteraction(const char* id, const Canvas& c, const Box& designBox,
     const PanelStyle& style) {
-  Interaction result;
   const PxRect rect = toPixels(c, designBox);
-  ImGui::SetCursorScreenPos(rect.min);
-  const bool released = ImGui::InvisibleButton(id, ImVec2(rect.max.x - rect.min.x,
-      rect.max.y - rect.min.y));
-  const ImGuiIO& io = ImGui::GetIO();
-  result.hovered = ImGui::IsItemHovered()
-      && panelContains(c, designBox, style, io.MousePos);
-  // The release only counts when the press that preceded it started on this plate as well, so
-  // a gesture that began on the backdrop, on another control, or on the page that was up
-  // before this one cannot press it.
-  result.pressed = released && result.hovered
-      && panelContains(c, designBox, style, io.MouseClickedPos[ImGuiMouseButton_Left]);
-  return result;
+  const auto shape = panelShape(c, designBox, style);
+  const auto state = ui::control(id, {rect.min, rect.max}, shape.points);
+  return {state.pressed && pagePressOwned(), state.hovered};
 }
 
 float labelWidth(const Canvas& c, std::string_view text, float sizeDp, bool bold) {
   const float pixelSize = c.dp(sizeDp);
-  if (!fontCache().ready()) {
-    ImFont* font = ImGui::GetFont();
-    if (font == nullptr) return 0.0F;
-    std::string owned(text);
-    return font->CalcTextSizeA(pixelSize, 4096.0F, 0.0F, owned.c_str()).x / c.scale;
-  }
+  if (!fontCache().ready()) return ui::measureText(text, pixelSize).x / c.scale;
   return measureRun(text, pixelSize, bold) / c.scale;
 }
 
 float labelLineHeight(const Canvas& c, float sizeDp) {
   const float pixelSize = c.dp(sizeDp);
   if (!fontCache().ready()) return pixelSize / c.scale;
-  const ImVec2 scale = framebufferScale();
+  const ui::Point scale = framebufferScale();
   return (fontCache().ascent(pixelSize * scale.x) + fontCache().descent(pixelSize * scale.x))
       / (scale.y * c.scale);
 }
 
-void drawLabelLine(ImDrawList* drawList, const Canvas& c, ImVec2 designTopLeft,
-    std::string_view text, float sizeDp, bool bold, ImU32 color, ImVec2* measured) {
+void drawLabelLine(ui::Paint* drawList, const Canvas& c, ui::Point designTopLeft,
+    std::string_view text, float sizeDp, bool bold, ui::Color color, ui::Point* measured) {
   const float pixelSize = c.dp(sizeDp);
-  const ImVec2 origin = c.point(designTopLeft.x, designTopLeft.y);
-  const ImVec2 scale = framebufferScale();
+  const ui::Point origin = c.point(designTopLeft.x, designTopLeft.y);
+  const ui::Point scale = framebufferScale();
   if (!fontCache().ready()) {
-    ImVec2 extent;
+    ui::Point extent;
     drawFallback(drawList, origin, pixelSize, color, text, &extent);
     if (measured != nullptr) {
       measured->x = extent.x / c.scale;
@@ -384,7 +328,7 @@ void drawLabelLine(ImDrawList* drawList, const Canvas& c, ImVec2 designTopLeft,
   }
 }
 
-float drawLabel(ImDrawList* drawList, const Canvas& c, const Box& designBox, std::string_view text,
+float drawLabel(ui::Paint* drawList, const Canvas& c, const Box& designBox, std::string_view text,
     const TextStyle& style, double nowSec) {
   if (drawList == nullptr || text.empty()) return 0.0F;
   const PxRect rect = toPixels(c, designBox);
@@ -398,15 +342,15 @@ float drawLabel(ImDrawList* drawList, const Canvas& c, const Box& designBox, std
   if (!(pixelSize > 0.0F)) return 0.0F;
 
   if (!fontCache().ready()) {
-    const ImVec2 origin(rect.min.x + paddingLeft, rect.min.y);
-    ImVec2 extent;
+    const ui::Point origin(rect.min.x + paddingLeft, rect.min.y);
+    ui::Point extent;
     drawFallback(drawList, origin, pixelSize, style.color, text, &extent);
     return extent.x / c.scale;
   }
 
   UiFontCache& fonts = fontCache();
   float textWidth = measureRun(text, pixelSize, style.bold);
-  const ImVec2 scale = framebufferScale();
+  const ui::Point scale = framebufferScale();
   const float ascent = fonts.ascent(pixelSize * scale.x) / scale.y;
   const float descent = fonts.descent(pixelSize * scale.x) / scale.y;
 
@@ -444,7 +388,7 @@ float drawLabel(ImDrawList* drawList, const Canvas& c, const Box& designBox, std
   } else if (style.align == HAlign::Right) {
     // Keep the final glyph inside the clip rectangle. The text width above is the sum of
     // advances, while a glyph's rasterised quad can end a fraction of a pixel beyond its
-    // advance (and ImGui's clip rectangle is converted to whole device pixels). A one-density-
+    // advance (and the device clip rectangle is converted to whole device pixels). A one-density-
     // unit guard prevents a right-aligned value such as "1.0" from losing the last sliver of
     // its final zero when the label box ends at the viewport or a panel edge.
     x = rect.max.x - paddingRight - textWidth - c.dp(1.0F);
@@ -458,7 +402,7 @@ float drawLabel(ImDrawList* drawList, const Canvas& c, const Box& designBox, std
     baseline = rect.max.y - descent;
   }
 
-  drawList->PushClipRect(rect.min, rect.max, true);
+  drawList->pushClip(rect.min, rect.max, true);
   if (marquee) {
     const float travel = textWidth + c.dp(40.0F);
     const float speed = c.dp(30.0F);
@@ -477,20 +421,20 @@ float drawLabel(ImDrawList* drawList, const Canvas& c, const Box& designBox, std
   } else {
     drawRun(drawList, text, x, baseline, pixelSize, style.bold, style.color);
   }
-  drawList->PopClipRect();
+  drawList->popClip();
   return textWidth / c.scale;
 }
 
-void drawImage(ImDrawList* drawList, const PxRect& box, std::uint64_t texture, int textureWidth,
-    int textureHeight, ImageFit fit, ImU32 tint) {
+void drawImage(ui::Paint* drawList, const PxRect& box, std::uint64_t texture, int textureWidth,
+    int textureHeight, ImageFit fit, ui::Color tint) {
   if (drawList == nullptr || texture == 0 || textureWidth <= 0 || textureHeight <= 0) return;
   const float boxWidth = box.max.x - box.min.x;
   const float boxHeight = box.max.y - box.min.y;
   if (boxWidth <= 0.0F || boxHeight <= 0.0F) return;
   const float textureAspect = static_cast<float>(textureWidth) / static_cast<float>(textureHeight);
   const float boxAspect = boxWidth / boxHeight;
-  ImVec2 min = box.min;
-  ImVec2 max = box.max;
+  ui::Point min = box.min;
+  ui::Point max = box.max;
   bool clip = false;
   switch (fit) {
     case ImageFit::Fill:
@@ -502,9 +446,9 @@ void drawImage(ImDrawList* drawList, const PxRect& box, std::uint64_t texture, i
         height = boxHeight;
         width = boxHeight * textureAspect;
       }
-      min = ImVec2(box.min.x + (boxWidth - width) * 0.5F,
+      min = ui::Point(box.min.x + (boxWidth - width) * 0.5F,
           box.min.y + (boxHeight - height) * 0.5F);
-      max = ImVec2(min.x + width, min.y + height);
+      max = ui::Point(min.x + width, min.y + height);
       break;
     }
     case ImageFit::CenterCrop: {
@@ -514,38 +458,38 @@ void drawImage(ImDrawList* drawList, const PxRect& box, std::uint64_t texture, i
         height = boxHeight;
         width = boxHeight * textureAspect;
       }
-      min = ImVec2(box.min.x + (boxWidth - width) * 0.5F,
+      min = ui::Point(box.min.x + (boxWidth - width) * 0.5F,
           box.min.y + (boxHeight - height) * 0.5F);
-      max = ImVec2(min.x + width, min.y + height);
+      max = ui::Point(min.x + width, min.y + height);
       clip = true;
       break;
     }
     case ImageFit::Center: {
       (void)boxAspect;
-      min = ImVec2(box.min.x + (boxWidth - static_cast<float>(textureWidth)) * 0.5F,
+      min = ui::Point(box.min.x + (boxWidth - static_cast<float>(textureWidth)) * 0.5F,
           box.min.y + (boxHeight - static_cast<float>(textureHeight)) * 0.5F);
-      max = ImVec2(min.x + static_cast<float>(textureWidth),
+      max = ui::Point(min.x + static_cast<float>(textureWidth),
           min.y + static_cast<float>(textureHeight));
       break;
     }
   }
-  if (clip) drawList->PushClipRect(box.min, box.max, true);
-  drawList->AddImage(static_cast<ImTextureID>(texture), min, max, ImVec2(0.0F, 0.0F),
-      ImVec2(1.0F, 1.0F), tint);
-  if (clip) drawList->PopClipRect();
+  if (clip) drawList->pushClip(box.min, box.max, true);
+  drawList->image(static_cast<std::uint64_t>(texture), min, max, ui::Point(0.0F, 0.0F),
+      ui::Point(1.0F, 1.0F), tint);
+  if (clip) drawList->popClip();
 }
 
-void drawIconPlate(ImDrawList* drawList, const Canvas& c, const Box& designBox,
+void drawIconPlate(ui::Paint* drawList, const Canvas& c, const Box& designBox,
     const PanelStyle& style, std::uint64_t texture, int textureWidth, int textureHeight,
-    float paddingXDp, float paddingYDp, float translateXDp, ImU32 tint) {
+    float paddingXDp, float paddingYDp, float translateXDp, ui::Color tint) {
   drawPanelShape(drawList, c, designBox, style);
   if (texture == 0) return;
   const PxRect rect = toPixels(c, designBox);
   const float paddingX = c.dp(paddingXDp);
   const float paddingY = c.dp(paddingYDp);
   PxRect content;
-  content.min = ImVec2(rect.min.x + paddingX, rect.min.y + paddingY);
-  content.max = ImVec2(rect.max.x - paddingX, rect.max.y - paddingY);
+  content.min = ui::Point(rect.min.x + paddingX, rect.min.y + paddingY);
+  content.max = ui::Point(rect.max.x - paddingX, rect.max.y - paddingY);
   content.min.x += c.dp(translateXDp);
   content.max.x += c.dp(translateXDp);
   if (content.max.x <= content.min.x || content.max.y <= content.min.y) return;
@@ -585,7 +529,7 @@ float progress(double startSec, float durationSec, Interp interp, double nowSec)
   return interpolate(interp, std::max(0.0F, t));
 }
 
-void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
+void drawTabBar(ui::Paint* drawList, const Canvas& c, const Box& designBox,
     const TabBarStyle& style, double nowSec) {
   if (drawList == nullptr || style.labels == nullptr || style.count <= 0) return;
   const PxRect rect = toPixels(c, designBox);
@@ -598,16 +542,16 @@ void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
   const float skew = std::tan(15.0F * kDegreesToRadians) * (barBottom - barTop);
 
   const auto skewRect = [&drawList, &rect](float leftTop, float top, float rightTop, float bottom,
-      float skewPixels, ImU32 color) {
-    ImVec2 points[4];
-    points[0] = ImVec2(rect.min.x + leftTop, rect.min.y + top);
-    points[1] = ImVec2(rect.min.x + rightTop, rect.min.y + top);
-    points[2] = ImVec2(rect.min.x + rightTop - skewPixels, rect.min.y + bottom);
-    points[3] = ImVec2(rect.min.x + leftTop - skewPixels, rect.min.y + bottom);
-    drawList->AddConvexPolyFilled(points, 4, color);
+      float skewPixels, ui::Color color) {
+    ui::Point points[4];
+    points[0] = ui::Point(rect.min.x + leftTop, rect.min.y + top);
+    points[1] = ui::Point(rect.min.x + rightTop, rect.min.y + top);
+    points[2] = ui::Point(rect.min.x + rightTop - skewPixels, rect.min.y + bottom);
+    points[3] = ui::Point(rect.min.x + leftTop - skewPixels, rect.min.y + bottom);
+    drawList->fillPolygon(points, 4, color);
   };
 
-  skewRect(width * 0.055F + skew, barTop, width * 0.945F, barBottom, skew, IM_COL32(5, 7, 11, 178));
+  skewRect(width * 0.055F + skew, barTop, width * 0.945F, barBottom, skew, ui::color(5, 7, 11, 178));
 
   std::vector<float> centers(static_cast<std::size_t>(style.count));
   std::vector<float> widths(static_cast<std::size_t>(style.count));
@@ -638,7 +582,7 @@ void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
       + (widths[static_cast<std::size_t>(toIndex)] - widths[static_cast<std::size_t>(fromIndex)])
           * p;
   skewRect((selectedCenter - selectedWidth * 0.5F) * width + skew, 0.0F,
-      (selectedCenter + selectedWidth * 0.5F) * width, height, skew, IM_COL32(232, 234, 238, 255));
+      (selectedCenter + selectedWidth * 0.5F) * width, height, skew, ui::color(232, 234, 238, 255));
 
   const float labelSizePx = c.dp(18.0F);
   for (int index = 0; index < style.count; ++index) {
@@ -651,7 +595,7 @@ void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
       selectedAmount = p;
     }
     const int tone = static_cast<int>(std::lround(255.0F * (1.0F - selectedAmount)));
-    const ImU32 color = IM_COL32(tone, tone, tone, 255);
+    const ui::Color color = ui::color(tone, tone, tone, 255);
     const float centerX = rect.min.x + centers[static_cast<std::size_t>(index)] * width;
     const float available = std::max(
         1.0F, std::round(widths[static_cast<std::size_t>(index)] * width - skew - c.dp(8.0F)));
@@ -659,7 +603,7 @@ void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
     float labelPx = labelSizePx;
     float labelAdvance = fontCache().ready()
         ? measureRun(label, labelPx, true)
-        : ImGui::CalcTextSize(label.data(), label.data() + label.size()).x;
+        : ui::measureText(label, labelPx).x;
     if (fontCache().ready() && labelAdvance > available) {
       labelPx = std::max(1.0F, labelPx * available / labelAdvance);
       labelAdvance = measureRun(label, labelPx, true);
@@ -672,14 +616,14 @@ void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
       drawRun(drawList, label, centerX - labelAdvance * 0.5F,
           top + fontCache().ascent(labelPx), labelPx, true, color);
     } else {
-      ImVec2 extent;
-      drawFallback(drawList, ImVec2(centerX - labelAdvance * 0.5F, top), labelPx, color, label,
+      ui::Point extent;
+      drawFallback(drawList, ui::Point(centerX - labelAdvance * 0.5F, top), labelPx, color, label,
           &extent);
     }
   }
 }
 
-int hitTabBar(const Canvas& c, const Box& designBox, ImVec2 screenPoint, int count) {
+int hitTabBar(const Canvas& c, const Box& designBox, ui::Point screenPoint, int count) {
   if (count <= 0) return -1;
   const PxRect rect = toPixels(c, designBox);
   const float width = rect.max.x - rect.min.x;

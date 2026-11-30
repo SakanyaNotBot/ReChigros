@@ -4,7 +4,8 @@
 #include "rechigros/platform/FileSystem.hpp"
 #include "rechigros/render/gl/Gl.hpp"
 
-#include "imstb_truetype.h"
+#include "rechigros/app/Ui.hpp"
+#include "../render/text/stb_truetype.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -88,9 +89,11 @@ struct KeyHash {
 struct UiFontCache::Impl {
   std::vector<std::uint8_t> fontData;
   stbtt_fontinfo info{};
-  std::vector<std::uint8_t> fallbackData;
-  stbtt_fontinfo fallbackInfo{};
-  bool fallbackValid{};
+  struct FallbackFont {
+    std::vector<std::uint8_t> data;
+    stbtt_fontinfo info{};
+  };
+  std::vector<std::unique_ptr<FallbackFont>> fallbacks;
   bool valid{};
   bool ready{};
   GLuint texture{};
@@ -104,12 +107,21 @@ struct UiFontCache::Impl {
   int atlasHeight{kAtlasInitialHeight};
   std::vector<std::uint8_t> scratch;
   std::unordered_map<Key, Glyph, KeyHash> glyphs;
+  struct Measurement {
+    std::string text;
+    float size{};
+    bool bold{};
+    float width{};
+  };
+  std::vector<Measurement> measurements;
+  std::size_t nextMeasurement{};
 
   const stbtt_fontinfo* fontFor(std::uint32_t codepoint) const {
     if (stbtt_FindGlyphIndex(&info, static_cast<int>(codepoint)) > 0) return &info;
-    if (fallbackValid &&
-        stbtt_FindGlyphIndex(&fallbackInfo, static_cast<int>(codepoint)) > 0) {
-      return &fallbackInfo;
+    for (const auto& fallback : fallbacks) {
+      if (stbtt_FindGlyphIndex(&fallback->info, static_cast<int>(codepoint)) > 0) {
+        return &fallback->info;
+      }
     }
     return &info;
   }
@@ -183,22 +195,13 @@ bool UiFontCache::initialize(const std::filesystem::path& assetRoot) {
     return false;
   }
   impl_->valid = true;
-  const auto fallbackPath = findSymbolFontPath();
-  if (!fallbackPath.empty()) {
-    std::error_code error;
-    const auto size = std::filesystem::file_size(fallbackPath, error);
-    if (!error && size > 0) {
-      impl_->fallbackData.resize(static_cast<std::size_t>(size));
-      std::ifstream input(fallbackPath, std::ios::binary);
-      if (input.read(reinterpret_cast<char*>(impl_->fallbackData.data()),
-              static_cast<std::streamsize>(size))) {
-        const int fallbackOffset =
-            stbtt_GetFontOffsetForIndex(impl_->fallbackData.data(), 0);
-        impl_->fallbackValid = fallbackOffset >= 0 &&
-            stbtt_InitFont(&impl_->fallbackInfo, impl_->fallbackData.data(), fallbackOffset) != 0;
-      }
-      if (!impl_->fallbackValid) impl_->fallbackData.clear();
-    }
+  for (const auto& path : platform::AssetManager::fallbackFonts(assetRoot)) {
+    auto fallback = std::make_unique<Impl::FallbackFont>();
+    fallback->data = platform::readBinaryFile(path);
+    if (fallback->data.empty()) continue;
+    const int offset = stbtt_GetFontOffsetForIndex(fallback->data.data(), 0);
+    if (offset < 0 || stbtt_InitFont(&fallback->info, fallback->data.data(), offset) == 0) continue;
+    impl_->fallbacks.push_back(std::move(fallback));
   }
   if (!render::gl::contextAvailable()) return false;
   GLuint texture = 0;
@@ -225,14 +228,20 @@ void UiFontCache::shutdown() noexcept {
     impl_->texture = 0;
   }
   impl_->glyphs.clear();
+  impl_->measurements.clear();
+  impl_->nextMeasurement = 0;
   impl_->fontData.clear();
-  impl_->fallbackData.clear();
-  impl_->fallbackValid = false;
+  impl_->fallbacks.clear();
   impl_->valid = false;
   impl_->ready = false;
 }
 
 bool UiFontCache::ready() const noexcept { return impl_ != nullptr && impl_->ready; }
+
+bool UiFontCache::hasGlyph(std::uint32_t codepoint) const {
+  return impl_ != nullptr && impl_->valid
+      && stbtt_FindGlyphIndex(impl_->fontFor(codepoint), static_cast<int>(codepoint)) > 0;
+}
 
 std::uint64_t UiFontCache::textureId() const noexcept {
   return impl_ != nullptr ? static_cast<std::uint64_t>(impl_->texture) : 0;
@@ -307,6 +316,32 @@ float UiFontCache::advance(std::uint32_t codepoint, float pixelSize, bool bold) 
   int leftSideBearing = 0;
   stbtt_GetCodepointHMetrics(font, static_cast<int>(codepoint), &advance, &leftSideBearing);
   return static_cast<float>(advance) * Impl::emScale(font, size);
+}
+
+float UiFontCache::measure(std::string_view text, float pixelSize, bool bold) {
+  pixelSize = rasterPixelSize(pixelSize);
+  for (const auto& item : impl_->measurements) {
+    if (item.size == pixelSize && item.bold == bold && item.text == text) return item.width;
+  }
+  float width = 0.0F;
+  std::uint32_t previous = 0;
+  for (std::size_t index = 0; index < text.size();) {
+    std::size_t length = 0;
+    const auto codepoint = decode(text, index, length);
+    if (length == 0 || codepoint == '\n') break;
+    index += length;
+    if (codepoint == 0xFE0FU) continue;
+    if (previous != 0) width += kerning(previous, codepoint, pixelSize, bold);
+    width += advance(codepoint, pixelSize, bold);
+    previous = codepoint;
+  }
+  Impl::Measurement item{std::string(text), pixelSize, bold, width};
+  if (impl_->measurements.size() < 512) impl_->measurements.push_back(std::move(item));
+  else {
+    impl_->measurements[impl_->nextMeasurement] = std::move(item);
+    impl_->nextMeasurement = (impl_->nextMeasurement + 1) % impl_->measurements.size();
+  }
+  return width;
 }
 
 float UiFontCache::kerning(std::uint32_t left, std::uint32_t right, float pixelSize,
@@ -473,39 +508,6 @@ const UiFontCache::Glyph* UiFontCache::Impl::rasterise(const Key& key, float pix
 UiFontCache& fontCache() {
   static UiFontCache cache;
   return cache;
-}
-
-std::filesystem::path findSymbolFontPath() {
-#if defined(_WIN32)
-  static const std::filesystem::path candidates[] = {
-      L"C:/Windows/Fonts/seguisym.ttf", L"C:/Windows/Fonts/arialuni.ttf"};
-#elif defined(__ANDROID__)
-  static const std::filesystem::path candidates[] = {
-      "/system/fonts/NotoSansSymbols2-Regular.ttf",
-      "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
-      "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
-      "/system/fonts/NotoSansSymbols-Regular.ttf",
-      "/system/fonts/NotoSansCJK-Regular.ttc"};
-#elif defined(__APPLE__)
-#if TARGET_OS_IPHONE
-  static const std::filesystem::path candidates[] = {
-      "/System/Library/Fonts/Core/AppleSymbols.ttf",
-      "/System/Library/Fonts/Apple Symbols.ttf",
-      "/System/Library/Fonts/Core/ArialUnicode.ttf"};
-#else
-  static const std::filesystem::path candidates[] = {
-      "/System/Library/Fonts/Supplemental/Apple Symbols.ttf",
-      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"};
-#endif
-#else
-  static const std::filesystem::path candidates[] = {
-      "/usr/share/fonts/opentype/noto/NotoSansSymbols2-Regular.ttf",
-      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"};
-#endif
-  for (const auto& candidate : candidates) {
-    if (platform::fileExists(candidate)) return candidate;
-  }
-  return {};
 }
 
 } // namespace rechigros::app::ui

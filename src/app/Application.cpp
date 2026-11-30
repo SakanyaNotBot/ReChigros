@@ -14,14 +14,12 @@
 #include "rechigros/platform/AssetManager.hpp"
 #include "rechigros/platform/FileDialog.hpp"
 #include "rechigros/platform/FileSystem.hpp"
+#include "rechigros/platform/IosInteraction.hpp"
 #include "rechigros/render/GameRenderer.hpp"
 #include "rechigros/render/gl/Gl.hpp"
 #include "rechigros/render/gl/GlDebug.hpp"
 
 #include <SDL3/SDL.h>
-#include <imgui.h>
-#include <backends/imgui_impl_opengl3.h>
-#include <backends/imgui_impl_sdl3.h>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -169,10 +167,10 @@ Application::Application(int argc, char** argv) {
       if (index + 1 < argc && argv[index + 1] != nullptr) {
         swapInterval_ = std::atoi(argv[++index]);
       }
-    } else if (argument == "--no-imgui-skip") {
-      imguiSkipIdle_ = false;
-    } else if (argument == "--imgui-skip") {
-      imguiSkipIdle_ = true;
+    } else if (argument == "--no-ui-skip") {
+      uiSkipIdle_ = false;
+    } else if (argument == "--ui-skip") {
+      uiSkipIdle_ = true;
     } else if (argument == "--screen") {
       if (index + 1 < argc && argv[index + 1] != nullptr) {
         screenSetup_ = argv[++index];
@@ -187,6 +185,8 @@ Application::Application(int argc, char** argv) {
       fixedDelta_ = true;
     } else if (argument == "--gl-debug") {
       glDebug_ = true;
+    } else if (argument == "--input-trace") {
+      SDL_SetLogPriority(SDL_LOG_CATEGORY_INPUT, SDL_LOG_PRIORITY_DEBUG);
     } else if (argument == "--window") {
       if (index + 1 < argc && argv[index + 1] != nullptr) {
         int width = 0;
@@ -257,8 +257,8 @@ bool Application::initialize() {
   // orientations from this hint; the bundle declares the same two, and the intersection is
   // what the system enforces.
   SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
-  // The interface pointer is fed straight from the finger events (feedTouchToImGui). SDL's own
-  // touch-to-mouse synthesis is turned off so the two cannot double-feed ImGui: that synthetic
+  // The interface pointer is fed straight from the finger events (MVC event routing). SDL's own
+  // touch-to-mouse synthesis is turned off so the two cannot double-feed the interface: that synthetic
   // path depends on a process-wide finger latch and the mouse focus, and a tap whose release it
   // misses leaves every immediate-mode button dead while gameplay keeps working.
   SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -365,12 +365,12 @@ bool Application::initialize() {
             << " applied=" << appliedSwapInterval_ << '\n';
   initGpuTimer();
 
-  IMGUI_CHECKVERSION();
-  ImGui::CreateContext();
-  ImGuiIO& io = ImGui::GetIO();
-  io.IniFilename = nullptr;
-  io.LogFilename = nullptr;
-  ui::applyTheme();
+  if (!ui::initialize(window_)) {
+    std::cerr << "ObjectivelyMVC initialization failed\n";
+    return false;
+  }
+  uiReady_ = true;
+  platform::beginIosInteractionObservation();
 
   // The display scale has to be known before the font atlas is built: a glyph atlas
   // rasterised at a single small size and then magnified by the interface scale is the main
@@ -399,111 +399,10 @@ bool Application::initialize() {
     }
     if (!std::isfinite(displayDpi_) || displayDpi_ <= 0.0F) displayDpi_ = 380.0F;
   }
-  // Density is driven by the interface scale, not the raw display DPI: the layout grows
-  // its text by the interface scale, and a glyph atlas built at the base size is then
-  // magnified by that factor. Rasterising at the same factor removes the magnification.
-  // Horizontal oversampling is dropped to 1 so the larger atlas keeps roughly the same
-  // size as before.
-  int windowWidth = 0;
-  int windowHeight = 0;
-  SDL_GetWindowSize(window_, &windowWidth, &windowHeight);
-  const float interfaceScale = std::clamp(
-      std::min(static_cast<float>(std::max(1, windowWidth)) / 731.0F,
-          static_cast<float>(std::max(1, windowHeight)) / 415.0F),
-      1.0F, 2.0F);
-  // Interface labels are drawn through the glyph cache below, which rasterises at the final
-  // pixel size. The ImGui atlas serves the immediate-mode widgets (text fields, tooltips); its
-  // rasterizer density follows the drawable/window ratio so a high-density backbuffer is not
-  // presented with a 1x glyph texture. The floor of 1.75 preserves the previous reference
-  // density on ordinary displays.
-  int fontPixelWidth = 0;
-  int fontPixelHeight = 0;
-  SDL_GetWindowSizeInPixels(window_, &fontPixelWidth, &fontPixelHeight);
-  const float framebufferDensity = (windowWidth > 0 && windowHeight > 0)
-      ? std::min(static_cast<float>(fontPixelWidth) / static_cast<float>(windowWidth),
-            static_cast<float>(fontPixelHeight) / static_cast<float>(windowHeight))
-      : 1.0F;
-  const float fontDensity = std::max(1.75F,
-      std::isfinite(framebufferDensity) ? framebufferDensity : 1.0F);
-  {
-    // A packaged build keeps its assets inside the package rather than on disk, so the
-    // font is materialised to a readable path first.
-    const auto fontPath =
-        platform::AssetManager::materialize(platform::assetRoot(), "res/font.ttf");
-    ImFont* font = nullptr;
-    if (!fontPath.empty() && platform::fileExists(fontPath)) {
-      ImFontConfig config;
-      // Rasterise denser without changing the reported metrics, so the layout keeps its
-      // design sizes while the glyph texture carries more detail.
-      config.RasterizerDensity = fontDensity;
-      config.OversampleH = 1;
-      config.OversampleV = 1;
-      config.PixelSnapH = false;
-      // The common range covers most of the interface but leaves a few characters out. The
-      // extras below are the ones the screens actually use, so they are appended rather than
-      // switching to the full range, which would multiply the atlas size. A glyph range list
-      // is a run of (first, last) pairs ended by a lone zero in the first slot.
-      //
-      // The list must outlive the atlas build: the loader keeps the pointer rather than
-      // copying the values, so it is held statically.
-      static std::vector<ImWchar> ranges;
-      ranges.clear();
-      static const ImWchar kExtraGlyphs[] = {0x8F74, 0x8F74, 0x9891, 0x9891, 0};
-      const ImWchar* common = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
-      for (std::size_t index = 0; common[index] != 0; index += 2) {
-        ranges.push_back(common[index]);
-        ranges.push_back(common[index + 1]);
-      }
-      for (std::size_t index = 0; kExtraGlyphs[index] != 0; index += 2) {
-        ranges.push_back(kExtraGlyphs[index]);
-        ranges.push_back(kExtraGlyphs[index + 1]);
-      }
-      ranges.push_back(0);
-      font = io.Fonts->AddFontFromFileTTF(fontPath.string().c_str(), 20.0F, &config,
-          ranges.data());
-      const auto symbolPath = ui::findSymbolFontPath();
-      if (font != nullptr && !symbolPath.empty()) {
-        // The bundled text font omits pictograms and many symbol ranges. Merge the system
-        // symbol face so labels containing them do not fall back to the missing-glyph box.
-        static const ImWchar kSymbolRanges[] = {
-            0x2190, 0x21FF, 0x2300, 0x23FF, 0x2460, 0x27BF, 0x2B00, 0x2BFF, 0};
-        ImFontConfig symbol;
-        symbol.MergeMode = true;
-        symbol.RasterizerDensity = fontDensity;
-        symbol.OversampleH = 1;
-        symbol.OversampleV = 1;
-        symbol.PixelSnapH = false;
-        (void)io.Fonts->AddFontFromFileTTF(symbolPath.string().c_str(), 20.0F, &symbol,
-            kSymbolRanges);
-      }
-    }
-    if (font == nullptr) io.Fonts->AddFontDefault();
-  }
-  if (batchMode_) {
-    // Reported once so a blurry-text report can be traced to the atlas resolution.
-    unsigned char* atlasPixels = nullptr;
-    int atlasWidth = 0;
-    int atlasHeight = 0;
-    io.Fonts->GetTexDataAsRGBA32(&atlasPixels, &atlasWidth, &atlasHeight);
-    std::cout << "font: dpi=" << displayDpi_ << " density=" << fontDensity
-              << " atlas=" << atlasWidth << "x" << atlasHeight << '\n';
-  }
-  if (!ImGui_ImplSDL3_InitForOpenGL(window_, context_)) {
-    std::cerr << "ImGui SDL3 backend initialization failed\n";
-    return false;
-  }
-#ifdef RECHIGROS_GLES
-  ImGui_ImplOpenGL3_Init("#version 300 es");
-#else
-  ImGui_ImplOpenGL3_Init("#version 330 core");
-#endif
-  imguiReady_ = true;
-  // Build the interface font atlas before the first frame. Leaving it for the frame after the
-  // first swap made that first frame lay its text out with the ImGui fallback and then jump to
-  // the real metrics, which is the "preparing" frame visible on a cold start.
+  // UI labels retain the original pixel-density-aware glyph cache.
   ui::fontCache().initialize(platform::assetRoot());
 
-  reportLaunchStage("GL context + ImGui", launchStage, launchFrequency);
+  reportLaunchStage("GL context + MVC", launchStage, launchFrequency);
   launchStage = launchMark();
   const auto assetRoot = platform::assetRoot();
   // A packaged platform keeps its assets inside the application package, so the level-effect
@@ -514,6 +413,7 @@ bool Application::initialize() {
         return platform::AssetManager::readBinary(root, relative);
       });
   audio_ = std::make_unique<audio::AudioEngine>();
+  audio_->setTimingDiagnostics(SDL_GetLogPriority(SDL_LOG_CATEGORY_INPUT) <= SDL_LOG_PRIORITY_DEBUG);
 
   app_ = std::make_unique<AppContext>(
       dataRootOverride_.empty() ? platform::userDataRoot() / "app" : dataRootOverride_);
@@ -672,41 +572,18 @@ bool Application::stepRecording(AppContext& context) {
 // a window transition, an id reused while the old press was still latched). Reconciling
 // against SDL's own finger table keeps such a contact from judging and from lighting the noise
 // field a frame longer than the finger really exists.
-static void reconcileGameTouches(AppContext& context) {
-  if (context.screen != Screen::Game || context.heldPointers.empty()) return;
-  // Replay touches are synthesised from the file, not from SDL fingers.
-  if (context.game.replayPlayback) return;
-  auto& session = context.game.session;
-  const auto touches = session.liveTouches();
-  bool hasDeviceTouch = false;
-  for (const auto& touch : touches) {
-    if (touch.id >= 0) {
-      hasDeviceTouch = true;
-      break;
+static void reconcileGameTouches(AppContext& context, const TouchSnapshot& snapshot) {
+  if (context.screen != Screen::Game || !snapshot.valid) return;
+  std::vector<std::int64_t> released;
+  for (auto& pointer : context.heldPointers) {
+    if (!pointer.touch) continue;
+    if (snapshot.contains(*pointer.touch) || snapshot.awaiting(*pointer.touch)) {
+      pointer.missing = false;
+    } else if (std::exchange(pointer.missing, true)) {
+      released.push_back(pointer.id);
     }
   }
-  if (!hasDeviceTouch) return;
-
-  std::unordered_set<std::int64_t> alive;
-  int deviceCount = 0;
-  SDL_TouchID* devices = SDL_GetTouchDevices(&deviceCount);
-  if (deviceCount <= 0) {
-    SDL_free(devices);
-    return;
-  }
-  for (int index = 0; index < deviceCount; ++index) {
-    int fingerCount = 0;
-    SDL_Finger** fingers = SDL_GetTouchFingers(devices[index], &fingerCount);
-    for (int finger = 0; finger < fingerCount; ++finger) {
-      if (fingers[finger] != nullptr) alive.insert(static_cast<std::int64_t>(fingers[finger]->id));
-    }
-    SDL_free(fingers);
-  }
-  SDL_free(devices);
-
-  for (const auto& touch : touches) {
-    if (touch.id >= 0 && !alive.contains(touch.id)) gamePointerUp(context, touch.id);
-  }
+  for (const auto id : released) gamePointerUp(context, id);
 }
 
 int Application::run() {
@@ -730,6 +607,7 @@ int Application::run() {
     if (frameClockReset_) {
       delta = 0.0F;
       frameClockReset_ = false;
+      frameRate_.reset();
     }
     if (fixedDelta_) delta = 1.0F / 60.0F;
     // Upper bound only. A zero interval still has to reach the gameplay update so it can
@@ -737,16 +615,27 @@ int Application::run() {
     // between "no time passed" and "one frame passed" before the chart ever sees it.
     delta = std::min(delta, 0.25F);
     elapsed += static_cast<double>(delta);
-    if (delta > 0.0F) {
-      smoothedFps_ = smoothedFps_ * 0.92F + (1.0F / delta) * 0.08F;
-    }
     app_->deltaSec = static_cast<double>(delta);
     app_->nowSec = elapsed;
-    app_->fps = smoothedFps_;
+    app_->wallTimeSec = static_cast<double>(counter - runStartCounter_)
+        / static_cast<double>(frequency);
+    app_->fps = frameRate_.fps();
 
+    ui::Metrics uiMetrics;
+    uiMetrics.size = {static_cast<float>(app_->windowWidth), static_cast<float>(app_->windowHeight)};
+    uiMetrics.framebufferScale = {static_cast<float>(app_->drawableWidth) / std::max(1, app_->windowWidth),
+        static_cast<float>(app_->drawableHeight) / std::max(1, app_->windowHeight)};
+    uiMetrics.deltaSec = delta;
+    uiMetrics.nowSec = app_->nowSec;
+    ui::beginFrame(uiMetrics);
     processEvents(running);
     // A touch the platform cancelled without an UP is released here, before this frame judges.
-    reconcileGameTouches(*app_);
+    if (ui::hasTouch() || std::any_of(app_->heldPointers.begin(), app_->heldPointers.end(),
+            [](const HeldPointer& pointer) { return pointer.touch.has_value(); })) {
+      const auto snapshot = captureTouchSnapshot();
+      ui::reconcileTouches(snapshot);
+      reconcileGameTouches(*app_, snapshot);
+    }
     // Time spent in event dispatch is otherwise invisible: it sits between the frame start
     // and the swap, so a stall there is attributed to neither the scene nor the present.
     if (!frameStatsPath_.empty()) {
@@ -757,15 +646,32 @@ int Application::run() {
     }
     if (!running) break;
     if (suspended_) {
+      frameRate_.reset();
       SDL_Delay(10);
       continue;
     }
 
+    if (renderResetPending_) handleRenderDeviceReset();
     syncWindowMetrics();
+    pollGpuTimer();
+    beginGpuTimer();
+    const auto beforeUpdate = SDL_GetPerformanceCounter();
+    if (app_->screen == Screen::Game && !commandLineRecording_) {
+      gameUpdate(*app_, delta);
+    }
+    const auto afterUpdate = SDL_GetPerformanceCounter();
+    const auto toMs = [frequency](std::uint64_t from, std::uint64_t to) {
+      return static_cast<double>(to - from) * 1000.0 / static_cast<double>(frequency);
+    };
+    updateMs_ = toMs(beforeUpdate, afterUpdate);
+    if (audio_ != nullptr) audio_->maintainOutput();
     // Move decoded images to the GPU once per frame. Prewarmed screen artwork therefore
     // finishes uploading while the previous screen is still up instead of arriving after the
     // new screen has already drawn its first frames.
     app_->textures.pump();
+    std::erase_if(app_->retiredChartLoads, [](const auto& load) {
+      return !load.valid() || load.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    });
     if (!libraryCoversPrewarmed_ && app_->library.ready()) {
       libraryCoversPrewarmed_ = true;
       int requested = 0;
@@ -810,24 +716,6 @@ int Application::run() {
         }
       }
     }
-    pollGpuTimer();
-    beginGpuTimer();
-
-    const auto beforeUpdate = SDL_GetPerformanceCounter();
-    // A command-line encode owns the chart clock itself: it renders offscreen and steps the same
-    // session. Letting the interactive gameplay update run on top would advance the run a second
-    // time and finish it, tearing the chart down while the recorder is still using it.
-    if (app_->screen == Screen::Game && !commandLineRecording_) {
-      gameUpdate(*app_, delta);
-    }
-    const auto afterUpdate = SDL_GetPerformanceCounter();
-    // Split the frame so a stall can be attributed: the update phase, the interface phase and
-    // the scene draw are separate costs and only their sum was measured before.
-    const auto toMs = [frequency](std::uint64_t from, std::uint64_t to) {
-      return static_cast<double>(to - from) * 1000.0 / static_cast<double>(frequency);
-    };
-    updateMs_ = toMs(beforeUpdate, afterUpdate);
-
     // The decision is made after the update: a gameplay frame can change screen (result
     // transition) or open a menu, and this flag must never suppress a frame that will draw
     // an interface.
@@ -835,16 +723,11 @@ int Application::run() {
     // out this frame. Doing it here rather than at the settings screen keeps the value live
     // for every screen that reads density units, including the pause menu and the HUD.
     ui::setInterfaceScale(app_->settings.uiScale);
-    const bool imguiFrame = !(imguiSkipIdle_ && gameplayImGuiIdle());
-    if (imguiFrame) {
-      ImGui_ImplOpenGL3_NewFrame();
-      ImGui_ImplSDL3_NewFrame();
-      ImGui::NewFrame();
-    }
+    const bool uiFrame = !(uiSkipIdle_ && gameplayUiIdle());
 
     if (app_->screen == Screen::Game && !commandLineRecording_) {
       gameRender(*app_);
-      if (imguiFrame) {
+      if (uiFrame) {
         // Gameplay draws its own scene, so the page announcement the other screens get from
         // the screen dispatch is made here, before the overlay lays out its controls.
         ui::beginPage(static_cast<int>(Screen::Game));
@@ -890,7 +773,7 @@ int Application::run() {
       }
       drawCurrentScreen();
     }
-    if (imguiFrame) drawToast(*app_);
+    if (uiFrame) drawToast(*app_);
     // A command-line encode advances a bounded slice per frame instead of running to completion
     // before the loop starts, so the process keeps answering the window manager throughout. It
     // keeps the window hidden and repaints nothing while it runs, so an idle interface frame in
@@ -901,7 +784,7 @@ int Application::run() {
     // A recording advances outside the gameplay loop: it owns its own chart clock and renders
     // offscreen, so it must not also run through the interactive path. The overlay is drawn on top
     // of whatever screen is up, and it carries the cancel action.
-    if (imguiFrame) {
+    if (uiFrame) {
       (void)updateRecording(*app_);
       drawRecordingProgress(*app_);
     }
@@ -923,7 +806,7 @@ int Application::run() {
     // A focused text field needs the platform text input running, otherwise the on-screen
     // keyboard never appears and no character events are produced. Without an immediate-mode
     // frame there cannot be a focused field.
-    const bool wantsText = imguiFrame && ImGui::GetIO().WantTextInput;
+    const bool wantsText = uiFrame && ui::wantsText();
     if (wantsText != textInputActive_) {
       if (wantsText) {
         SDL_StartTextInput(window_);
@@ -933,10 +816,8 @@ int Application::run() {
       textInputActive_ = wantsText;
     }
 
-    if (imguiFrame) {
-      ImGui::Render();
-      ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    }
+    if (uiFrame) ui::render();
+    else ui::idle();
     endGpuTimer();
     // The capture happens after the interface pass, so the saved frame shows the
     // composed result (GPU backdrop or its fallback) exactly as presented. Gameplay is
@@ -951,6 +832,8 @@ int Application::run() {
     SDL_GL_SwapWindow(window_);
     auto& loadingGame = app_->game;
     const auto presentedAt = std::chrono::steady_clock::now();
+    frameRate_.presented(static_cast<double>(SDL_GetPerformanceCounter() - runStartCounter_)
+        / static_cast<double>(frequency));
     const auto milliseconds = [presentedAt](const auto from) {
       return std::chrono::duration<double, std::milli>(presentedAt - from).count();
     };
@@ -984,6 +867,15 @@ int Application::run() {
       sample.eventMs = lastEventMs_;
       sample.updateMs = updateMs_;
       sample.drawMs = drawMs_;
+      sample.audioGeneratedSec = app_->game.playheadSec;
+      sample.audioAudibleSec = app_->game.presentationPlayheadSec;
+      sample.drawPlayheadSec = app_->game.smoothedPlayheadSec;
+      sample.audioOutputDelaySec = app_->game.audioOutputDelaySec;
+      sample.audioDeviceClock = app_->game.audioDeviceClock;
+      sample.presentedFps = frameRate_.fps();
+      sample.gameLoaded = app_->game.loaded;
+      sample.gameIntro = app_->game.inIntro;
+      sample.gameLoading = app_->game.loading;
       sample.wallSec = static_cast<double>(postSwapCounter - runStartCounter_)
           / static_cast<double>(runFrequency_);
       frameSamples_.push_back(sample);
@@ -1202,7 +1094,7 @@ void Application::printBatchSummary() {
   batchOk_ = batchMode_ && renderedFrames_ >= frameLimit_ && (homeOnly ? true : chartRunPass);
   if (!capturePath_.empty() && (!captureDone_ || captureFailed_)) batchOk_ = false;
   std::cout << "BATCH-RUN " << (batchOk_ ? "PASS" : "FAIL") << " frames=" << renderedFrames_
-            << " requested=" << frameLimit_ << " fps=" << smoothedFps_;
+            << " requested=" << frameLimit_ << " fps=" << frameRate_.fps();
   if (audio_ != nullptr) std::cout << " audioHz=" << audio_->outputSampleRate();
   std::cout << " pointerEvents=" << app_->forwardedPointerEvents << '\n';
   if (audio_ != nullptr) {
@@ -1313,13 +1205,17 @@ void Application::writeFrameStats() const {
   }
   std::ofstream csv(frameStatsPath_);
   if (csv) {
-    csv << "index,interval_ms,cpu_ms,screen,now_sec,gpu_ms,swap_ms,wall_sec,event_ms,update_ms,draw_ms\n";
+    csv << "index,interval_ms,cpu_ms,screen,now_sec,gpu_ms,swap_ms,wall_sec,event_ms,update_ms,draw_ms,"
+           "audio_generated_sec,audio_audible_sec,draw_playhead_sec,audio_output_delay_sec,audio_device_clock,presented_fps,game_loaded,game_intro,game_loading\n";
     for (std::size_t index = 0; index < frameSamples_.size(); ++index) {
       const FrameSample& sample = frameSamples_[index];
       csv << index << ',' << sample.intervalMs << ',' << sample.cpuMs << ','
           << sample.screen << ',' << sample.nowSec << ',' << sample.gpuMs << ','
           << sample.swapMs << ',' << sample.wallSec << ',' << sample.eventMs << ','
-          << sample.updateMs << ',' << sample.drawMs << '\n';
+          << sample.updateMs << ',' << sample.drawMs << ',' << sample.audioGeneratedSec << ','
+          << sample.audioAudibleSec << ',' << sample.drawPlayheadSec << ','
+          << sample.audioOutputDelaySec << ',' << sample.audioDeviceClock << ',' << sample.presentedFps << ',' << sample.gameLoaded << ','
+          << sample.gameIntro << ',' << sample.gameLoading << '\n';
     }
   }
   std::cout << "FRAME-STATS frames=" << frameSamples_.size()
@@ -1349,7 +1245,7 @@ void Application::writeFrameStats() const {
             << " swap_interval=" << appliedSwapInterval_ << '\n';
 }
 
-bool Application::gameplayImGuiIdle() const {
+bool Application::gameplayUiIdle() const {
   if (!app_ || app_->screen != Screen::Game) return false;
   const GameRuntime& game = app_->game;
   if (!game.loaded || game.finished) return false;
@@ -1603,9 +1499,33 @@ void Application::drawCurrentScreen() {
 void Application::processEvents(bool& running) {
   SDL_Event event{};
   while (SDL_PollEvent(&event)) {
-    const bool imguiConsumed = ImGui_ImplSDL3_ProcessEvent(&event);
-    (void)imguiConsumed;
-    handleEvent(event, running);
+    const bool input = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP
+        || event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_TEXT_EDITING
+        || event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN
+        || event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL
+        || event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION
+        || event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED;
+    if (suspended_ && input) continue;
+    const bool consumed = ui::processEvent(event);
+    const bool capturedInput = consumed && (event.type == SDL_EVENT_KEY_DOWN
+        || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_MOTION);
+    if (!capturedInput) handleEvent(event, running);
+  }
+  if (platform::takeIosInteractionReset()) {
+    ui::cancelInput();
+    if (app_ != nullptr && app_->screen == Screen::Game) gameCancelTouches(*app_);
+  }
+  if (!suspended_ && app_ != nullptr && platform::takeIosAudioReset()) {
+    ui::cancelInput();
+    if (app_->recording.state() == RecordSession::State::Running) app_->recording.cancel(*app_);
+    if (app_->screen == Screen::Game) {
+      if (app_->game.loading) navigateTo(*app_, Screen::Library);
+      else gameFocusLost(*app_);
+    } else if (app_->screen == Screen::Calibration) {
+      exitCalibration(*app_, false);
+    }
+    if (audio_ != nullptr) audio_->invalidateOutputDevice();
+    notify(*app_, "系统音频服务已重置，请重新开始播放");
   }
 }
 
@@ -1642,6 +1562,7 @@ bool Application::advanceRenderer() {
         app_ != nullptr ? installedSkinDirectory(*app_) : std::filesystem::path{};
     const auto background = app_ != nullptr ? app_->play.bgFile : std::filesystem::path{};
     if (!renderer_->initializeBegin(platform::assetRoot(), skinDirectory, background)) {
+      app_->loadError = "游玩渲染资源初始化失败";
       std::cerr << "Renderer initialization failed\n";
       return false;
     }
@@ -1653,7 +1574,11 @@ bool Application::advanceRenderer() {
   // The artwork decode has been running since the first call; only the uploads block, and
   // they run on the frame after the loading panel has already been presented.
   if (!renderer_->gameplayTexturesReady()) return false;
-  return renderer_->initializeFinish(app_ != nullptr && app_->game.loading);
+  if (!renderer_->initializeFinish(app_ != nullptr && app_->game.loading)) {
+    if (app_ != nullptr) app_->loadError = "游玩文字资源初始化失败，请检查字体文件";
+    return false;
+  }
+  return true;
 }
 
 void Application::runDeferredInitialization() {
@@ -1665,6 +1590,11 @@ void Application::runDeferredInitialization() {
 
 void Application::handleRenderDeviceReset() {
   if (app_ == nullptr) return;
+  if (suspended_) {
+    renderResetPending_ = true;
+    return;
+  }
+  renderResetPending_ = false;
   // SDL recreated the GL context (typically after a native picker or a background/foreground
   // cycle). Every GL object from the old context is now invalid: reload the renderer, the
   // backdrop, the font atlas and the cover textures instead of presenting a black frame.
@@ -1677,23 +1607,14 @@ void Application::handleRenderDeviceReset() {
   app_->textures.reset();
   ui::fontCache().shutdown();
   ui::fontCache().initialize(platform::assetRoot());
-  // The immediate-mode backend's shader and glyph atlas belonged to the old context too.
-  // Rebuilding only the application's own caches left the interface drawing through a
-  // deleted texture, which reads as a black screen until the next context reset.
-  if (imguiReady_) {
-    ImGui_ImplOpenGL3_Shutdown();
-#ifdef RECHIGROS_GLES
-    ImGui_ImplOpenGL3_Init("#version 300 es");
-#else
-    ImGui_ImplOpenGL3_Init("#version 330 core");
-#endif
-  }
+  if (uiReady_) ui::resetGraphics();
 
   renderer_ = std::make_unique<render::GameRenderer>();
   if (!renderer_->initialize(platform::assetRoot())) {
     std::cerr << "Renderer reinitialization after device reset failed\n";
   }
   app_->renderer = renderer_.get();
+  app_->game.loadingPrepared = false;
   renderer_->resize(app_->drawableWidth, app_->drawableHeight);
   if (const auto skin = installedSkinDirectory(*app_); !skin.empty()) {
     renderer_->setSkinDirectory(skin);
@@ -1714,6 +1635,7 @@ void Application::handleRenderDeviceReset() {
 void Application::onEnterBackground() {
   if (suspended_) return;
   suspended_ = true;
+  ui::cancelInput();
   if (app_ != nullptr && app_->screen == Screen::Game) gameFocusLost(*app_);
   if (audio_ != nullptr) audio_->suspend();
 }
@@ -1737,41 +1659,6 @@ void Application::onTerminating() {
   if (audio_ != nullptr) audio_->suspend();
 }
 
-void Application::feedTouchToImGui(const SDL_Event& event) {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-  ImGuiIO& io = ImGui::GetIO();
-  int width = 0;
-  int height = 0;
-  SDL_GetWindowSize(window_, &width, &height);
-  const float x = event.tfinger.x * static_cast<float>(width);
-  const float y = event.tfinger.y * static_cast<float>(height);
-  const std::uint64_t finger = static_cast<std::uint64_t>(event.tfinger.fingerID);
-  if (event.type == SDL_EVENT_FINGER_DOWN) {
-    // The first finger down owns the interface pointer; extra fingers belong to the gameplay
-    // session and must not steal the click the first one is making.
-    if (!uiTouchActive_) {
-      uiTouchActive_ = true;
-      uiTouchFinger_ = finger;
-      io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-      io.AddMousePosEvent(x, y);
-      io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
-    }
-  } else if (event.type == SDL_EVENT_FINGER_MOTION) {
-    if (uiTouchActive_ && finger == uiTouchFinger_) {
-      io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-      io.AddMousePosEvent(x, y);
-    }
-  } else {
-    if (uiTouchActive_ && finger == uiTouchFinger_) {
-      io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-      io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-      uiTouchActive_ = false;
-    }
-  }
-#else
-  (void)event;
-#endif
-}
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 // SDL hands the app-level lifecycle events to watchers synchronously rather than queueing them
@@ -1812,7 +1699,7 @@ void Application::handleEvent(const SDL_Event& event, bool& running) {
       return;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
       if (event.button.button == SDL_BUTTON_LEFT && event.button.which != SDL_TOUCH_MOUSEID
-          && app_->screen == Screen::Game && !ImGui::GetIO().WantCaptureMouse) {
+          && app_->screen == Screen::Game && !ui::wantsPointer()) {
         gamePointerDown(*app_, -1, static_cast<float>(event.button.x),
             static_cast<float>(event.button.y));
       }
@@ -1841,20 +1728,7 @@ void Application::handleEvent(const SDL_Event& event, bool& running) {
       int width = 0;
       int height = 0;
       SDL_GetWindowSize(window_, &width, &height);
-      const float x = event.tfinger.x * static_cast<float>(width);
-      const float y = event.tfinger.y * static_cast<float>(height);
-      // The interface pointer is fed from the finger on every screen, not just gameplay: the
-      // settlement, library and settings controls are immediate-mode buttons that need it.
-      feedTouchToImGui(event);
-      if (app_->screen == Screen::Game) {
-        if (event.type == SDL_EVENT_FINGER_DOWN) {
-          gamePointerDown(*app_, event.tfinger.fingerID, x, y);
-        } else if (event.type == SDL_EVENT_FINGER_MOTION) {
-          gamePointerMove(*app_, event.tfinger.fingerID, x, y);
-        } else {
-          gamePointerUp(*app_, event.tfinger.fingerID);
-        }
-      }
+      dispatchGameTouch(*app_, event, static_cast<float>(width), static_cast<float>(height));
       return;
     }
     case SDL_EVENT_WINDOW_RESIZED:
@@ -1878,7 +1752,7 @@ void Application::handleEvent(const SDL_Event& event, bool& running) {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // The queued window events mirror the watcher-only app events: SDL marks the window
     // minimized on resign-active and restored on become-active. Driving the same hooks from
-    // them keeps the interface from staying suspended (or the ImGui viewport at zero size)
+    // them keeps the interface from staying suspended (or the UI viewport at zero size)
     // if one of the two delivery paths misses a transition, as Guided Access toggles can.
     case SDL_EVENT_WINDOW_MINIMIZED:
       onEnterBackground();
@@ -1926,7 +1800,7 @@ void Application::handleKeyDown(const SDL_Event& event) {
 }
 
 void Application::syncWindowMetrics() {
-  if (window_ == nullptr || app_ == nullptr) return;
+  if (window_ == nullptr || app_ == nullptr || suspended_) return;
   int width = 0;
   int height = 0;
   SDL_GetWindowSize(window_, &width, &height);
@@ -1956,6 +1830,7 @@ void Application::updateAudioFromSettings() {
 }
 
 void Application::shutdown() noexcept {
+  platform::endIosInteractionObservation();
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   SDL_RemoveEventWatch(iosLifecycleWatch, this);
 #endif
@@ -1982,11 +1857,9 @@ void Application::shutdown() noexcept {
     audio_->shutdown();
     audio_.reset();
   }
-  if (imguiReady_) {
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext();
-    imguiReady_ = false;
+  if (uiReady_) {
+    ui::shutdown();
+    uiReady_ = false;
   }
   if (context_ != nullptr) {
     SDL_GL_DestroyContext(context_);

@@ -46,26 +46,13 @@ include(Dependencies)
 add_subdirectory(src/core)
 add_subdirectory(src/chart)
 if(RECHIGROS_BUILD_APP)
-  # The interface framework and its two support libraries are GNU C. MSVC's C front end
-  # rejects the extensions they are written in and its Windows SDK headers redefine
-  # `interface`, which they use as a field name, so on this host the application is built by
-  # the GCC tree instead (see build/wsl-build.sh). The option lets a Windows configure still
-  # build the tests and tools without the framework.
-  # The framework is not built on two hosts:
-  #  * MSVC, because its C front end rejects the GNU extensions the framework uses;
-  #  * Android, because the framework's container code calls the GNU/BSD `qsort_r`, which
-  #    bionic does not provide.
-  # Both keep using the in-process interface layer; the GCC tree builds the framework.
-  if(MSVC OR ANDROID)
-    set(RECHIGROS_WITH_OMVC_DEFAULT OFF)
-  else()
-    set(RECHIGROS_WITH_OMVC_DEFAULT ON)
+  # The framework uses GNU C. Windows builds use clang COFF objects beside MSVC C++;
+  # Android supplies its missing contextual sort and text conversion through SDL.
+  option(RECHIGROS_WITH_OMVC "Build the ObjectivelyMVC interface framework" ON)
+  if(NOT RECHIGROS_WITH_OMVC)
+    message(FATAL_ERROR "Application builds require ObjectivelyMVC. Core-only builds can use RECHIGROS_BUILD_APP=OFF.")
   endif()
-  option(RECHIGROS_WITH_OMVC "Build the ObjectivelyMVC interface framework"
-    ${RECHIGROS_WITH_OMVC_DEFAULT})
-  if(RECHIGROS_WITH_OMVC)
-    include(ObjectivelyMVC)
-  endif()
+  include(ObjectivelyMVC)
   add_subdirectory(src/platform)
   add_subdirectory(src/audio)
   add_subdirectory(src/render)

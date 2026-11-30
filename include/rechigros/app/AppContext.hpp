@@ -7,6 +7,8 @@
 #include "rechigros/app/Replay.hpp"
 #include "rechigros/app/Settings.hpp"
 #include "rechigros/app/SmoothingClock.hpp"
+#include "rechigros/app/TouchInput.hpp"
+#include "rechigros/app/GameplayPresentation.hpp"
 #include "rechigros/game/GameplaySession.hpp"
 #include "rechigros/game/PracticeJudgeWindows.hpp"
 #include "rechigros/game/PlayResult.hpp"
@@ -56,6 +58,10 @@ struct PlaySetup {
 struct GameRuntime {
   std::unique_ptr<game::Chart> chart;
   game::GameplaySession session;
+  GameplayPresentation presentation;
+  double presentationPlayheadSec{};
+  double audioOutputDelaySec{};
+  bool audioDeviceClock{};
   bool loaded{};
   // A dense chart takes a few hundred milliseconds to read, parse and prepare, and the screen
   // that starts a run shows a loading panel while that happens on a worker thread. The runtime
@@ -69,6 +75,7 @@ struct GameRuntime {
   std::chrono::steady_clock::time_point loadingPanelPresentedAt{};
   bool loadingPanelDrawn{};
   bool loadingPanelPresented{};
+  bool loadingPrepared{};
   bool gameplayFrameDrawn{};
   bool gameplayFramePresented{};
   // What the loader produced. The chart is always present when the load succeeded; the music
@@ -102,10 +109,8 @@ struct GameRuntime {
   double outroElapsedSec{};
   double chartTimeSec{};
   double playheadSec{};
-  // Playhead used for drawing. The audio cursor reports the stream position only a few times
-  // per second, so drawing straight from it makes notes step instead of glide. `smoothClock`
-  // corrects it; judgement keeps using `playheadSec`, so the correction never moves a hit
-  // window.
+  // Drawing and manual judgement follow the device's audible position. Scheduled playback
+  // retains the generated playhead and queues its feedback until those samples reach output.
   double smoothedPlayheadSec{};
   SmoothingClock smoothClock;
   bool smoothClockValid{};
@@ -167,6 +172,8 @@ struct HeldPointer {
   std::int64_t id{};
   float x{};
   float y{};
+  std::optional<TouchContact> touch;
+  bool missing{};
 };
 
 // Calibration screen state. Audio is a two second loop; the falling note is a
@@ -238,6 +245,7 @@ struct AppContext {
   float fps{};
   double nowSec{};
   double deltaSec{};
+  double wallTimeSec{};
 
   std::string activeChartId;
   std::string searchQuery;
@@ -258,6 +266,8 @@ struct AppContext {
 
   PlaySetup play;
   GameRuntime game;
+  // Cancelled loads keep their worker-owned data alive without joining on a UI transition.
+  std::vector<std::future<GameRuntime::LoadedRun>> retiredChartLoads;
   CalibrationRuntime calibration;
   // The calibration loop is decoded for the current device rate before the page installs it.
   struct CalibrationAudio {

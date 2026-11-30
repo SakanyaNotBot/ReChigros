@@ -98,7 +98,7 @@ inline constexpr int kMaxComposedGlyphs = 32;
 // keeps a per-size ASCII + Latin-1 advance cache.
 class FontAtlas final {
 public:
-  FontAtlas() = default;
+  FontAtlas();
   ~FontAtlas();
   FontAtlas(const FontAtlas&) = delete;
   FontAtlas& operator=(const FontAtlas&) = delete;
@@ -108,6 +108,7 @@ public:
   bool load(const std::filesystem::path& path);
   void setFallback(const FontAtlas* fallback) noexcept { fallback_ = fallback; }
   [[nodiscard]] bool valid() const noexcept { return fontInfo_ != nullptr; }
+  [[nodiscard]] bool hasGlyph(std::uint32_t codepoint) const;
 
   // Rasterises `text` at `pixelSize` into a tightly cropped RGBA texture.
   // A fake-bold pass thickens the glyphs when requested.
@@ -163,7 +164,9 @@ public:
       std::array<ComposedGlyphPlacement, kMaxComposedGlyphs>& placements, int& placementCount);
 
   [[nodiscard]] bool ready() const noexcept { return font_.valid(); }
+  [[nodiscard]] bool hasGlyph(std::uint32_t codepoint) const { return font_.hasGlyph(codepoint); }
   [[nodiscard]] float measure(const std::string& text, float pixelSize) const;
+  [[nodiscard]] std::size_t cachedMeasurements() const noexcept { return measurements_.size(); }
 
 private:
   struct CacheEntry {
@@ -177,8 +180,14 @@ private:
     std::unique_ptr<GlyphStrip> strip;
   };
 
+  struct Measurement {
+    std::string text;
+    float pixelSize{};
+    float advance{};
+  };
+  mutable std::vector<Measurement> measurements_;
   FontAtlas font_;
-  FontAtlas fallback_;
+  std::vector<std::unique_ptr<FontAtlas>> fallbacks_;
   std::vector<CacheEntry> cache_;
   std::vector<StripEntry> strips_;
   std::size_t cacheLimit_{512};

@@ -31,6 +31,11 @@ public:
   /// Opens the output device. Safe to call repeatedly; returns true when a device
   /// is usable. Decoding music or effects also initialises the device implicitly.
   bool initialize();
+  /// Marks the next run for a fresh Android game stream without waiting on the device.
+  void requestPlaybackOutputPreparation();
+  /// Prepares a run's output on its loading worker and primes it with silence on Android.
+  /// Decoded buffers and playback settings stay installed; overlapping requests coalesce.
+  bool preparePlaybackOutput();
   /// Releases the device and every decoded buffer.
   void shutdown();
 
@@ -79,6 +84,8 @@ public:
   void suspend();
   /// Reopens the device after `suspend()` and resumes playback when it was running.
   void resume();
+  /// Releases invalidated platform objects while retaining PCM; playback needs a new play().
+  void invalidateOutputDevice();
 
   /// Moves the playhead to `second`. Works while playing and while paused.
   void seek(double second);
@@ -110,6 +117,9 @@ public:
   /// leaves the ordinary type bank available as a fallback.
   bool loadHitSound(const std::filesystem::path& path);
   void triggerSoundEffect(int noteType, const std::string& hitSound);
+  void setTimingDiagnostics(bool enabled);
+  // Nonblocking device upkeep, including buffer tuning while a stream is still silent.
+  void maintainOutput();
 
   /// Where the bank a note type reads came from. Hold notes report the tap bank; an unknown
   /// type reports `SoundEffectSource::None`. Read-only and safe from any thread.
@@ -120,10 +130,20 @@ public:
   /// Every bank's label on one line, for logging a run's effect setup once.
   [[nodiscard]] std::string soundEffectSourcesLabel() const;
 
-  /// Interpolated music position in seconds, for animation timing.
+  /// Interpolated mix position in seconds, used for judgement and effect scheduling.
+  /// Real-time drawing follows playbackPosition().audibleSec instead.
   [[nodiscard]] double cursorSeconds() const;
   /// Same as `cursorSeconds`.
   [[nodiscard]] double getPlayheadSeconds() const;
+  struct PlaybackPosition {
+    double generatedSec{};
+    double audibleSec{};
+    double outputDelaySec{};
+    bool deviceClock{};
+  };
+  /// Separates the scheduling cursor from the music currently reaching the output.
+  /// Device timestamps are preferred; actual device buffering is the fallback.
+  [[nodiscard]] PlaybackPosition playbackPosition() const;
   /// Duration of the loaded track in seconds, or 0 when nothing is loaded.
   [[nodiscard]] double getMusicDurationSeconds() const;
 
@@ -138,7 +158,7 @@ public:
   [[nodiscard]] std::uint32_t outputPeriodFrames() const;
   /// Periods buffered between the mixer and the speaker.
   [[nodiscard]] std::uint32_t outputPeriodCount() const;
-  /// Nominal latency of the requested buffering, in seconds.
+  /// Actual working output buffer size in seconds, excluding downstream hardware latency.
   [[nodiscard]] double outputLatencySeconds() const;
   /// Maximum number of effects that can sound simultaneously.
   [[nodiscard]] static std::uint32_t voiceCapacity() noexcept;

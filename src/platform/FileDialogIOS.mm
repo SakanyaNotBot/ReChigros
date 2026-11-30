@@ -43,6 +43,7 @@ static NSURL* g_outputDirectoryURL = nil;
   (void)controller;
   self.completion = nil;
   g_pickerActive = false;
+  ++g_pickerGeneration;
   rechigros::platform::queuePickerResult("pickercancel", std::filesystem::path{});
 }
 @end
@@ -164,7 +165,6 @@ CopyOutcome adoptIntoCache(NSURL* url, const fs::path& target, bool allowMove) {
   fs::create_directories(target.parent_path(), directoryError);
   if (directoryError) return {{}, "无法创建导入缓存目录"};
 
-  const BOOL scoped = [url startAccessingSecurityScopedResource];
   NSFileManager* manager = [NSFileManager defaultManager];
   NSString* destination = nativePath(target);
   NSError* error = nil;
@@ -176,7 +176,6 @@ CopyOutcome adoptIntoCache(NSURL* url, const fs::path& target, bool allowMove) {
   if (!copied) {
     copied = [manager copyItemAtPath:url.path toPath:destination error:&error];
   }
-  if (scoped) [url stopAccessingSecurityScopedResource];
   if (!copied) {
     std::error_code ignored;
     fs::remove_all(target, ignored);
@@ -198,13 +197,18 @@ void finishPicker(UIDocumentPickerViewController* controller, std::string tag,
   const std::string resultTag = std::move(tag);
   const fs::path resultPath = std::move(path);
   const std::string resultError = std::move(error);
-  [controller dismissViewControllerAnimated:YES completion:^{
+  const auto generation = g_pickerGeneration;
+  void (^completed)(void) = ^{
+    if (generation != g_pickerGeneration) return;
+    g_pickerActive = false;
     if (!resultError.empty()) {
       queuePickerResult("pickererror", pathFromUtf8(resultError));
       return;
     }
     if (!resultTag.empty()) queuePickerResult(resultTag, resultPath);
-  }];
+  };
+  if (controller.presentingViewController == nil) completed();
+  else [controller dismissViewControllerAnimated:YES completion:completed];
 }
 
 NSString* trimmedLeafName(NSURL* url, const char* fallback) {
@@ -230,8 +234,9 @@ void presentPicker(bool folder, bool directoryOnly, const std::vector<const char
   g_pickerDelegate = delegate;
   g_pickerActive = true;
   const unsigned long generation = ++g_pickerGeneration;
+  __block BOOL answered = NO;
   delegate.completion = ^(UIDocumentPickerViewController* controller, NSArray<NSURL*>* urls) {
-    g_pickerActive = false;
+    answered = YES;
     if (urls.count == 0) {
       finishPicker(controller, {}, {}, {});
       queuePickerResult("pickercancel", fs::path{});
@@ -261,8 +266,42 @@ void presentPicker(bool folder, bool directoryOnly, const std::vector<const char
     }
     const fs::path target = request / pathFromUtf8(trimmedLeafName(url, "import").UTF8String);
     const bool allowMove = !folder;
-    CopyOutcome copied = adoptIntoCache(url, target, allowMove);
-    finishPicker(controller, requestedTag, std::move(copied.path), std::move(copied.error));
+    const BOOL scoped = [url startAccessingSecurityScopedResource];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      @autoreleasepool {
+        __block CopyOutcome copied;
+        if (allowMove) {
+          copied = adoptIntoCache(url, target, true);
+        } else {
+          NSFileCoordinator* coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+          NSError* coordinationError = nil;
+          [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinationError
+              byAccessor:^(NSURL* coordinatedURL) {
+                copied = adoptIntoCache(coordinatedURL, target, false);
+              }];
+          if (coordinationError != nil) {
+            copied.error = errorText(coordinationError, "无法协调所选目录的访问");
+          }
+        }
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (copied.path.empty() && copied.error.empty()) copied.error = "无法读取所选文件";
+        if (!copied.error.empty()) {
+          std::error_code ignored;
+          fs::remove_all(request, ignored);
+          copied.path.clear();
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (generation != g_pickerGeneration) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+              std::error_code ignored;
+              fs::remove_all(request, ignored);
+            });
+            return;
+          }
+          finishPicker(controller, requestedTag, copied.path, copied.error);
+        });
+      }
+    });
   };
 
   UIDocumentPickerMode mode = (folder || directoryOnly) ? UIDocumentPickerModeOpen
@@ -285,7 +324,7 @@ void presentPicker(bool folder, bool directoryOnly, const std::vector<const char
   // the request silently, the flag must not stay latched and block every later picker.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
       dispatch_get_main_queue(), ^{
-        if (generation != g_pickerGeneration || !g_pickerActive) return;
+        if (generation != g_pickerGeneration || !g_pickerActive || answered) return;
         if (picker.presentingViewController != nil) return;
         g_pickerActive = false;
         queuePickerResult("pickererror", pathFromUtf8("无法显示文件选择器"));

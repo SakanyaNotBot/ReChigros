@@ -2,7 +2,13 @@
 
 #include "rechigros/audio/Decoder.hpp"
 #include "rechigros/audio/Mixer.hpp"
+#include "rechigros/audio/PlaybackTimeline.hpp"
+#include "rechigros/audio/OutputTiming.hpp"
+#include "rechigros/audio/EventQueue.hpp"
+#include "DevicePlaybackClock.hpp"
+#include "DeviceOutput.hpp"
 #include "rechigros/game/GameConstants.hpp"
+#include "rechigros/platform/FileSystem.hpp"
 
 #include <miniaudio.h>
 
@@ -27,10 +33,7 @@
 namespace rechigros::audio {
 namespace {
 constexpr std::uint32_t kOutputChannels = 2;
-/// Requested frames per device callback. Small periods keep hit sounds tight. WASAPI shared
-/// mode may round this up to its 10 ms engine period. Android keeps the larger period: the
-/// callback runs on the audio thread and preempts rendering, so halving it doubles the wakeup
-/// rate on exactly the devices without headroom to spare.
+/// Device period hint. The mixer accepts the negotiated native callback size.
 #if defined(__ANDROID__)
 constexpr std::uint32_t kPeriodFrames = 256;
 #else
@@ -68,7 +71,7 @@ void logAudio(const char* format, ...) noexcept {
 }
 
 #if defined(__ANDROID__)
-/// Shape of an open AAudio stream: the hardware mix burst, plus the sharing and performance
+/// Shape of an open AAudio stream: its mix burst, plus the sharing and performance
 /// modes the service actually granted. Exclusive MMAP is the shortest path, but the service
 /// may downgrade the request, so the granted modes are what the buffer sizing has to follow.
 struct AaudioShape {
@@ -119,45 +122,20 @@ std::string musicFileKey(const std::filesystem::path& path, std::uint32_t sample
   if (error) return {};
   const auto modified = std::filesystem::last_write_time(path, error);
   if (error) return {};
-  return path.generic_string() + "|" + std::to_string(size) + "|"
+  return platform::pathToUtf8(path) + "|" + std::to_string(size) + "|"
       + std::to_string(static_cast<long long>(modified.time_since_epoch().count())) + "|"
       + std::to_string(sampleRate);
 }
 
-/// Single-producer single-consumer queue of effect triggers.
-class SfxQueue final {
-public:
-  struct Event {
-    int noteType{};
-    const AudioBuffer* customBuffer{};
-  };
+struct SoundEvent {
+  int noteType{};
+  const AudioBuffer* customBuffer{};
+  std::int64_t queuedAt{};
+};
 
-  /// Returns false when the queue is full and the trigger has to be dropped.
-  bool push(Event event) noexcept {
-    const auto write = write_.load(std::memory_order_relaxed);
-    const auto next = (write + 1) % kSfxQueueCapacity;
-    if (next == read_.load(std::memory_order_acquire)) return false;
-    events_[write] = event;
-    write_.store(next, std::memory_order_release);
-    return true;
-  }
-
-  bool pop(Event& event) noexcept {
-    const auto read = read_.load(std::memory_order_relaxed);
-    if (read == write_.load(std::memory_order_acquire)) return false;
-    event = events_[read];
-    read_.store((read + 1) % kSfxQueueCapacity, std::memory_order_release);
-    return true;
-  }
-
-  void clear() noexcept {
-    read_.store(write_.load(std::memory_order_acquire), std::memory_order_release);
-  }
-
-private:
-  std::atomic<std::uint32_t> write_{0};
-  std::atomic<std::uint32_t> read_{0};
-  std::array<Event, kSfxQueueCapacity> events_{};
+struct SoundTrace {
+  std::int64_t queuedAt{}, mixedAt{};
+  std::uint64_t outputFrame{};
 };
 
 /// One sounding effect. Owned by the audio thread.
@@ -204,6 +182,10 @@ struct AudioEngine::Impl final {
 
   bool openDevice() {
     std::lock_guard<std::mutex> lock{deviceMutex_};
+    return openDeviceLocked();
+  }
+
+  bool openDeviceLocked() {
     if (deviceOpen_) return true;
 
     ma_device_config config = ma_device_config_init(ma_device_type_playback);
@@ -217,11 +199,20 @@ struct AudioEngine::Impl final {
     config.notificationCallback = &Impl::notificationCallback;
     config.pUserData = this;
     config.noClip = MA_TRUE; // Every mixed frame is clamped here.
+    config.noFixedSizedCallback = MA_TRUE;
+#if defined(__ANDROID__)
+    // Let the output choose its native callback quantum.
+    config.aaudio.allowSetBufferCapacity = MA_FALSE;
+#endif
     config.aaudio.usage = ma_aaudio_usage_game;
     config.aaudio.contentType = ma_aaudio_content_type_music;
     config.opensl.streamType = ma_opensl_stream_type_media;
 #if defined(_WIN32)
+    // Request the shared engine's minimum supported period.
+    config.periodSizeInFrames = 1;
     config.wasapi.usage = ma_wasapi_usage_games;
+    config.wasapi.noHardwareOffloading = MA_TRUE;
+    config.wasapi.noAutoConvertSRC = MA_TRUE;
 #endif
 
     // The default iOS category is play-and-record, which routes playback through the earpiece,
@@ -242,14 +233,17 @@ struct AudioEngine::Impl final {
       const ma_result contextResult = ma_context_init(nullptr, 0, &contextConfig, &context_);
 #endif
       if (contextResult != MA_SUCCESS) return false;
+      configureDeviceOutput(context_);
       contextOpen_ = true;
     }
 
 #if defined(__ANDROID__)
-    // The first stream only exists to learn the hardware burst. It stays shared so it opens on
-    // every device, including the ones that refuse exclusive access to the endpoint.
-    config.playback.shareMode = ma_share_mode_shared;
+    config.playback.shareMode = ma_share_mode_exclusive;
     ma_result deviceResult = ma_device_init(&context_, &config, &device_);
+    if (deviceResult != MA_SUCCESS) {
+      config.playback.shareMode = ma_share_mode_shared;
+      deviceResult = ma_device_init(&context_, &config, &device_);
+    }
     if (deviceResult != MA_SUCCESS) return false;
 #else
     ma_result deviceResult = ma_device_init(&context_, &config, &device_);
@@ -257,34 +251,38 @@ struct AudioEngine::Impl final {
 #endif
 
 #if defined(__ANDROID__)
-    // AAudio keeps a stream on the low-latency path only when the requested capacity and
-    // callback size are multiples of the hardware burst; a size that is merely "small" is
-    // rounded up to the normal mixer, which multiplies the output buffer several times. Once
-    // the burst is known, reopen with burst x 2 and ask for exclusive MMAP first, since that
-    // is the shortest path the platform offers. A shared stream at the same size is the
-    // fallback, and the original request is the last resort.
+    // A granted shared stream can expose the normal mixer's burst rather than a hardware
+    // quantum. Keep the negotiated callback instead of reopening around that larger period.
     {
       auto shape = queryAaudioShape(device_);
-      if (shape.burst >= 32 && shape.burst <= 2048) {
-        const auto originalFrames = config.periodSizeInFrames;
-        const auto originalPeriods = config.periods;
+      if (shape.performanceMode != 12 && device_.pContext->backend == ma_backend_aaudio) {
+        // Some outputs expose their fast path only in PCM16. The mixer remains float and
+        // converts into the callback buffer without allocation or another output stream.
         ma_device_uninit(&device_);
-        config.periodSizeInFrames = shape.burst;
-        config.periods = 2;
+        config.playback.format = ma_format_s16;
+        config.dataCallback = &Impl::integerDataCallback;
         config.playback.shareMode = ma_share_mode_exclusive;
         deviceResult = ma_device_init(&context_, &config, &device_);
         if (deviceResult != MA_SUCCESS) {
           config.playback.shareMode = ma_share_mode_shared;
           deviceResult = ma_device_init(&context_, &config, &device_);
         }
+        if (deviceResult == MA_SUCCESS && queryAaudioShape(device_).performanceMode != 12) {
+          ma_device_uninit(&device_);
+          deviceResult = MA_ERROR;
+        }
         if (deviceResult != MA_SUCCESS) {
-          config.periodSizeInFrames = originalFrames;
-          config.periods = originalPeriods;
+          config.playback.format = ma_format_f32;
+          config.dataCallback = &Impl::dataCallback;
+          config.aaudio.allowSetBufferCapacity = MA_TRUE;
+          config.playback.shareMode = ma_share_mode_shared;
           deviceResult = ma_device_init(&context_, &config, &device_);
         }
         if (deviceResult != MA_SUCCESS) return false;
         shape = queryAaudioShape(device_);
       }
+      logAudio("[audio] native format %d callback format %d\n",
+          static_cast<int>(device_.playback.internalFormat), static_cast<int>(device_.playback.format));
       logAudio("[audio] aaudio burst %u frames, opened %u x %u (%s, performance %d)\n",
           shape.burst, device_.playback.internalPeriodSizeInFrames,
           device_.playback.internalPeriods, aaudioSharingModeName(shape.sharingMode),
@@ -292,6 +290,7 @@ struct AudioEngine::Impl final {
     }
 #endif
 
+    deviceClock_.open(device_);
     deviceOpen_ = true;
     {
       std::lock_guard<std::mutex> state{stateMutex_};
@@ -329,8 +328,15 @@ struct AudioEngine::Impl final {
 
   void closeDevice() {
     std::lock_guard<std::mutex> lock{deviceMutex_};
+    closeDeviceLocked();
+  }
+
+  void closeDeviceLocked() {
     if (deviceOpen_) {
+      if (ma_device_is_started(&device_)) ma_device_stop(&device_);
+      deviceClock_.prepareClose();
       ma_device_uninit(&device_);
+      deviceClock_.close();
       deviceOpen_ = false;
     }
     running_.store(false, std::memory_order_release);
@@ -343,8 +349,16 @@ struct AudioEngine::Impl final {
   bool startDevice() {
     if (!openDevice()) return false;
     std::lock_guard<std::mutex> lock{deviceMutex_};
-    if (!deviceOpen_) return false;
-    if (!ma_device_is_started(&device_) && ma_device_start(&device_) != MA_SUCCESS) return false;
+    if (!deviceOpen_ || suspended_.load(std::memory_order_acquire)) return false;
+    if (!ma_device_is_started(&device_)) {
+      deviceClock_.start(device_, static_cast<std::uint64_t>(
+          generatedOutputFrames_.load(std::memory_order_acquire)));
+      presentationHoldFrames_.store(playheadFrames_.load(std::memory_order_acquire),
+          std::memory_order_release);
+      timingGeneration_.fetch_add(1, std::memory_order_acq_rel);
+      timingResetPending_.store(true, std::memory_order_release);
+      if (ma_device_start(&device_) != MA_SUCCESS) return false;
+    }
     running_.store(true, std::memory_order_release);
     return true;
   }
@@ -359,7 +373,9 @@ struct AudioEngine::Impl final {
   /// Reopens the device after it was lost, restoring the previous run state.
   void repairDevice() {
     if (!deviceLost_.exchange(false, std::memory_order_acq_rel)) return;
-    const bool wasRunning = running_.load(std::memory_order_acquire);
+    const bool wasRunning = running_.load(std::memory_order_acquire)
+        || (playing_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire)
+            && !suspended_.load(std::memory_order_acquire));
     closeDevice();
     if (openDevice() && wasRunning) startDevice();
   }
@@ -411,14 +427,9 @@ struct AudioEngine::Impl final {
     if (fromRate == 0 || toRate == 0 || fromRate == toRate) return;
     const double scale = static_cast<double>(toRate) / static_cast<double>(fromRate);
 
-    auto retime = [&](AudioBuffer& buffer) {
-      if (buffer.empty()) return;
-      auto frames = mixer::resampleStereo(buffer.data(), buffer.frameCount(), fromRate, toRate);
-      buffer.assign(std::move(frames), toRate);
-    };
-    retime(music_);
-    for (auto& bank : banks_) retime(bank);
-    for (auto& [path, bank] : customBanks_) retime(*bank);
+    music_.resample(toRate);
+    for (auto& bank : banks_) bank.resample(toRate);
+    for (auto& [path, bank] : customBanks_) bank->resample(toRate);
 
     const double playhead = playheadFrames_.load(std::memory_order_acquire);
     if (playhead >= 0.0) playheadFrames_.store(playhead * scale, std::memory_order_release);
@@ -464,22 +475,40 @@ struct AudioEngine::Impl final {
   /// Publishes the callback window. Only the audio thread writes it, so the odd/even
   /// sequence has a single writer; readers retry when they land mid-write.
   void publishAnchor(const CallbackAnchor& anchor) noexcept {
-    anchorSequence_.fetch_add(1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    anchor_ = anchor;
-    std::atomic_thread_fence(std::memory_order_release);
-    anchorSequence_.fetch_add(1, std::memory_order_relaxed);
+    anchorSequence_.fetch_add(1, std::memory_order_seq_cst);
+    anchor_.startFrames.store(anchor.startFrames, std::memory_order_seq_cst);
+    anchor_.startNanos.store(anchor.startNanos, std::memory_order_seq_cst);
+    anchor_.startOutputFrames.store(anchor.startOutputFrames, std::memory_order_seq_cst);
+    anchor_.frameCount.store(anchor.frameCount, std::memory_order_seq_cst);
+    anchor_.speed.store(anchor.speed, std::memory_order_seq_cst);
+    anchorSequence_.fetch_add(1, std::memory_order_seq_cst);
   }
 
   [[nodiscard]] bool readAnchor(CallbackAnchor& out) const noexcept {
     for (int attempt = 0; attempt < 4; ++attempt) {
-      const auto before = anchorSequence_.load(std::memory_order_acquire);
+      const auto before = anchorSequence_.load(std::memory_order_seq_cst);
       if ((before & 1U) != 0) continue;
-      out = anchor_;
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (anchorSequence_.load(std::memory_order_relaxed) == before) return true;
+      out.startFrames = anchor_.startFrames.load(std::memory_order_seq_cst);
+      out.startNanos = anchor_.startNanos.load(std::memory_order_seq_cst);
+      out.startOutputFrames = anchor_.startOutputFrames.load(std::memory_order_seq_cst);
+      out.frameCount = anchor_.frameCount.load(std::memory_order_seq_cst);
+      out.speed = anchor_.speed.load(std::memory_order_seq_cst);
+      if (anchorSequence_.load(std::memory_order_seq_cst) == before) return true;
     }
     return false;
+  }
+
+  static void integerDataCallback(ma_device* device, void* output, const void*, ma_uint32 frameCount) {
+    auto& self = *static_cast<Impl*>(device->pUserData);
+    auto* destination = static_cast<ma_int16*>(output);
+    while (destination != nullptr && frameCount > 0) {
+      const auto count = std::min<ma_uint32>(frameCount, kPeriodFrames);
+      self.mix(self.integerMix_.data(), count);
+      ma_pcm_f32_to_s16(destination, self.integerMix_.data(), count * kOutputChannels,
+          ma_dither_mode_none);
+      destination += count * kOutputChannels;
+      frameCount -= count;
+    }
   }
 
   Voice* claimVoice() {
@@ -499,7 +528,7 @@ struct AudioEngine::Impl final {
     return &banks_[static_cast<std::size_t>(noteType)];
   }
 
-  void spawnVoice(const SfxQueue::Event& event) {
+  void spawnVoice(const SoundEvent& event, std::uint64_t outputFrame) {
     auto* bank = event.customBuffer != nullptr
         ? const_cast<AudioBuffer*>(event.customBuffer) : bankFor(event.noteType);
     if (bank == nullptr || bank->empty()) return;
@@ -509,10 +538,23 @@ struct AudioEngine::Impl final {
     voice->frameCount = bank->frameCount();
     voice->frameIndex = 0;
     voice->active = true;
+    if (event.queuedAt != 0) {
+      soundTraces_.push({event.queuedAt, nowNanoseconds(), outputFrame});
+    }
   }
 
   void mix(float* output, std::uint32_t frameCount) {
     if (output == nullptr || frameCount == 0) return;
+    const auto callbackStartOutputFrames = generatedOutputFrames_.fetch_add(frameCount,
+        std::memory_order_acq_rel);
+    auto generation = outputGeneration_;
+    if (timingResetPending_.exchange(false, std::memory_order_acq_rel)) {
+      generation = outputGeneration_ = timingGeneration_.load(std::memory_order_acquire);
+    }
+    const auto publishOutput = [&](double position, float speed) {
+      playbackTimeline_.publish(static_cast<std::uint64_t>(callbackStartOutputFrames),
+          frameCount, position, speed, generation);
+    };
 
     // Honour a pending exclusive window before touching any decoded buffer.
     const auto exclusive = exclusiveRequest_.load(std::memory_order_acquire);
@@ -521,24 +563,19 @@ struct AudioEngine::Impl final {
       queue_.clear();
       lowPass_.reset();
       playheadResetPending_.store(false, std::memory_order_relaxed);
+      publishOutput(playheadFrames_.load(std::memory_order_acquire), 0.0F);
       exclusiveAck_.store(exclusive, std::memory_order_release);
       mixSilence(output, frameCount);
       return;
     }
     if (playheadResetPending_.exchange(false, std::memory_order_relaxed)) lowPass_.reset();
 
-    const auto callbackStartOutputFrames = generatedOutputFrames_.load(std::memory_order_relaxed);
-
-    SfxQueue::Event event;
-    // A trigger becomes the first sample of the next callback. Do not add a dead-reckoned
-    // start offset on top of that: the callback is already the shortest scheduling unit, and
-    // an offset computed from the generated position can only delay the effect further.
-    while (queue_.pop(event)) spawnVoice(event);
-
     const auto rate = sampleRate_.load(std::memory_order_relaxed);
     const bool audible = playing_.load(std::memory_order_relaxed)
         && !paused_.load(std::memory_order_relaxed) && rate != 0;
     if (!audible) {
+      // Silence still occupies device frames, including the lead before music starts.
+      publishOutput(playheadFrames_.load(std::memory_order_acquire), 0.0F);
       // Effects must not pile up while the mixer is silent.
       flushVoices();
       queue_.clear();
@@ -550,6 +587,7 @@ struct AudioEngine::Impl final {
     double position = playheadFrames_.load(std::memory_order_relaxed);
     const double target = seekTargetFrames_.exchange(kNoSeek, std::memory_order_acq_rel);
     if (target >= 0.0) {
+      generation = outputGeneration_ = timingGeneration_.load(std::memory_order_acquire);
       position = target;
       flushVoices();
       queue_.clear();
@@ -571,6 +609,7 @@ struct AudioEngine::Impl final {
     const float targetCutoff = lowPassEnabled_.load(std::memory_order_relaxed)
         ? LowPassFilter::kClosedCutoffHz : LowPassFilter::kOpenCutoffHz;
 
+    publishOutput(position, speed);
     publishAnchor({position, nowNanoseconds(), callbackStartOutputFrames,
         static_cast<std::int32_t>(frameCount), speed});
     // The anchor now describes the audible window, so a seek no longer needs its own
@@ -579,8 +618,16 @@ struct AudioEngine::Impl final {
 
     const float* music = musicFrames > 0 ? music_.data() : nullptr;
     std::size_t outputIndex = 0;
+    // Large native callbacks still admit new effects at short sample boundaries.
+    const auto pollFrames = effectPollFrames(rate);
+    std::uint32_t nextPoll = 0;
 
     for (std::uint32_t frame = 0; frame < frameCount; ++frame) {
+      if (frame == nextPoll) {
+        SoundEvent event;
+        while (queue_.pop(event)) spawnVoice(event, callbackStartOutputFrames + frame);
+        nextPoll += pollFrames;
+      }
       StereoSample mixed;
 
       if (music != nullptr && position >= 0.0
@@ -617,8 +664,6 @@ struct AudioEngine::Impl final {
     }
 
     playheadFrames_.store(position, std::memory_order_release);
-    generatedOutputFrames_.store(callbackStartOutputFrames + static_cast<std::int64_t>(frameCount),
-        std::memory_order_release);
   }
 
   // -- control ---------------------------------------------------------
@@ -640,6 +685,8 @@ struct AudioEngine::Impl final {
       frames = static_cast<double>(musicFrames);
     }
 
+    presentationHoldFrames_.store(frames, std::memory_order_release);
+    timingGeneration_.fetch_add(1, std::memory_order_acq_rel);
     seekTargetFrames_.store(frames, std::memory_order_release);
     playheadFrames_.store(frames, std::memory_order_release);
     seekDisplayFrames_.store(frames, std::memory_order_release);
@@ -670,11 +717,61 @@ struct AudioEngine::Impl final {
     return estimate / static_cast<double>(rate);
   }
 
+  AudioEngine::PlaybackPosition playbackPosition() {
+    std::lock_guard<std::mutex> lock{deviceMutex_};
+    AudioEngine::PlaybackPosition result;
+    result.generatedSec = result.audibleSec = playheadSeconds();
+    const auto rate = sampleRate_.load(std::memory_order_acquire);
+    if (!deviceOpen_ || rate == 0 || !running_.load(std::memory_order_acquire)
+        || !playing_.load(std::memory_order_acquire)) {
+      return result;
+    }
+    deviceClock_.maintainBuffer(device_, !paused_.load(std::memory_order_acquire));
+    double output = 0.0;
+    result.deviceClock = deviceClock_.outputFrame(device_, output);
+    if (!result.deviceClock) {
+      CallbackAnchor anchor;
+      if (!readAnchor(anchor) || anchor.startNanos == 0 || anchor.frameCount <= 0) return result;
+      output = PlaybackTimeline::estimateOutputFrame(
+          static_cast<std::uint64_t>(anchor.startOutputFrames),
+          static_cast<std::uint32_t>(anchor.frameCount),
+          static_cast<double>(nowNanoseconds() - anchor.startNanos) * 1.0e-9,
+          static_cast<double>(rate), deviceClock_.bufferFrames(device_));
+    }
+    double music = 0.0;
+    if (!playbackTimeline_.position(output, timingGeneration_.load(std::memory_order_acquire), music)) {
+      music = presentationHoldFrames_.load(std::memory_order_acquire);
+    }
+    if (timingDiagnostics_.load(std::memory_order_relaxed)) {
+      SoundTrace trace;
+      const auto now = nowNanoseconds();
+      while (soundTraces_.pop(trace)) {
+        const double atOutputMs = static_cast<double>(now - trace.queuedAt) * 1.0e-6
+            + (static_cast<double>(trace.outputFrame) - output) * 1000.0 / static_cast<double>(rate);
+        const double mixedMs = static_cast<double>(trace.mixedAt - trace.queuedAt) * 1.0e-6;
+        const bool valid = atOutputMs + 1000.0 / static_cast<double>(rate) >= mixedMs;
+        logAudio("[audio] sound timing queued=%lld frame=%llu queued_to_mix=%.3f ms queued_to_output=%.3f ms clock=%d output_estimate_valid=%d\n",
+            static_cast<long long>(trace.queuedAt), static_cast<unsigned long long>(trace.outputFrame),
+            mixedMs, valid ? std::max(0.0, atOutputMs) : std::nan(""), result.deviceClock, valid);
+      }
+    }
+    result.audibleSec = music / static_cast<double>(rate);
+    const double speed = playbackSpeed_.load(std::memory_order_acquire);
+    result.outputDelaySec = std::max(0.0, result.generatedSec - result.audibleSec)
+        / std::max(0.05, speed);
+    return result;
+  }
+
   // -- members ---------------------------------------------------------
 
   mutable std::mutex deviceMutex_;
   mutable std::mutex stateMutex_;
   ma_device device_{};
+  DevicePlaybackClock deviceClock_;
+  PlaybackTimeline playbackTimeline_;
+  std::atomic<std::uint64_t> timingGeneration_{1};
+  std::atomic<bool> timingResetPending_{false};
+  std::uint64_t outputGeneration_{1};
   ma_context context_{};
   bool deviceOpen_{};
   bool contextOpen_{};
@@ -684,6 +781,7 @@ struct AudioEngine::Impl final {
   std::atomic<bool> playing_{false};
   std::atomic<bool> paused_{true};
   std::atomic<bool> suspended_{false};
+  std::atomic<bool> playbackOutputPending_{false};
 
   std::atomic<std::uint32_t> sampleRate_{0};
   std::atomic<std::uint32_t> periodFrames_{kPeriodFrames};
@@ -693,7 +791,9 @@ struct AudioEngine::Impl final {
   std::atomic<std::uint32_t> exclusiveRequest_{0};
   std::atomic<std::uint32_t> exclusiveAck_{0};
   std::atomic<bool> playheadResetPending_{false};
-  SfxQueue queue_;
+  EventQueue<SoundEvent, kSfxQueueCapacity> queue_;
+  std::atomic<bool> timingDiagnostics_{false};
+  EventQueue<SoundTrace, kSfxQueueCapacity> soundTraces_;
 
   // Decoded audio, replaced only while the audio thread is standing down.
   AudioBuffer music_;
@@ -722,16 +822,23 @@ struct AudioEngine::Impl final {
 
   // Owned by the audio thread.
   std::array<Voice, kMaxVoices> voices_{};
+  std::array<float, kPeriodFrames * kOutputChannels> integerMix_{};
   LowPassFilter lowPass_;
 
   // Playhead shared with caller threads. The callback window is published as one unit by the
   // audio thread; `seekDisplayFrames_` covers the interval between a seek and the callback that
   // adopts it.
   std::atomic<double> playheadFrames_{0.0};
+  std::atomic<double> presentationHoldFrames_{0.0};
   std::atomic<double> seekTargetFrames_{kNoSeek};
   std::atomic<double> seekDisplayFrames_{kNoSeek};
   std::atomic<std::uint32_t> anchorSequence_{0};
-  CallbackAnchor anchor_{};
+  struct {
+    std::atomic<double> startFrames{0.0};
+    std::atomic<std::int64_t> startNanos{0}, startOutputFrames{0};
+    std::atomic<std::int32_t> frameCount{0};
+    std::atomic<float> speed{1.0F};
+  } anchor_;
   std::atomic<std::int64_t> generatedOutputFrames_{0};
 
   std::atomic<float> playbackSpeed_{1.0F};
@@ -749,6 +856,35 @@ AudioEngine& AudioEngine::operator=(AudioEngine&&) noexcept = default;
 bool AudioEngine::initialize() {
   impl_->repairDevice();
   return impl_->openDevice();
+}
+
+void AudioEngine::requestPlaybackOutputPreparation() {
+  impl_->playbackOutputPending_.store(true, std::memory_order_release);
+}
+
+bool AudioEngine::preparePlaybackOutput() {
+#if defined(__ANDROID__)
+  {
+    std::lock_guard<std::mutex> lock{impl_->deviceMutex_};
+    if (!impl_->playbackOutputPending_.exchange(false, std::memory_order_acq_rel)) {
+      return impl_->deviceOpen_;
+    }
+    // A retired loading task must not replace a stream that is already playing.
+    if (impl_->playing_.load(std::memory_order_acquire)
+        && !impl_->paused_.load(std::memory_order_acquire)) return impl_->deviceOpen_;
+    impl_->closeDeviceLocked();
+    impl_->flushVoices();
+    impl_->queue_.clear();
+    impl_->soundTraces_.clear();
+    if (!impl_->openDeviceLocked()) return false;
+  }
+  if (impl_->suspended_.load(std::memory_order_acquire)) return true;
+  const bool ready = impl_->startDevice();
+  logAudio("[audio] gameplay output prepared, started=%d\n", ready ? 1 : 0);
+  return ready;
+#else
+  return initialize();
+#endif
 }
 
 void AudioEngine::shutdown() {
@@ -788,7 +924,7 @@ void AudioEngine::shutdown() {
 
 void AudioEngine::beginSoundEffectPrefetch(const std::filesystem::path& assetRoot,
     const std::filesystem::path& skinDirectory) {
-  const std::string key = assetRoot.generic_string() + "|" + skinDirectory.generic_string();
+  const std::string key = platform::pathToUtf8(assetRoot) + "|" + platform::pathToUtf8(skinDirectory);
   {
     std::lock_guard<std::mutex> lock{impl_->soundEffectsMutex_};
     if (impl_->soundEffectsLoaded_ && impl_->soundEffectsKey_ == key) return;
@@ -817,26 +953,37 @@ void AudioEngine::beginSoundEffectPrefetch(const std::filesystem::path& assetRoo
     impl_->effectPrefetchKey_ = key;
     impl_->prefetchedEffectsKey_.clear();
     impl_->effectPrefetchRunning_.store(true, std::memory_order_release);
-    impl_->effectPrefetchThread_ = std::thread([this, assetRoot, skinDirectory, key] {
-      SoundEffectSet resolved;
-      // Opening the device is the other one-time cost of the first run, so it happens on the
-      // worker too and needs no graphics context.
-      const auto started = std::chrono::steady_clock::now();
-      if (initialize()) {
-        const auto rate = impl_->sampleRate_.load(std::memory_order_acquire);
-        resolved = resolveSoundEffects(assetRoot, skinDirectory, rate);
-      }
-      const double elapsedMs = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - started).count();
-      std::fprintf(stderr, "[audio] effect bank prefetched in %.1f ms (skin %s, loaded=%d)\n",
-          elapsedMs, skinDirectory.filename().string().c_str(), resolved.anyLoaded() ? 1 : 0);
-      std::lock_guard<std::mutex> lock{impl_->effectPrefetchMutex_};
-      if (impl_->effectPrefetchKey_ == key) {
-        impl_->prefetchedEffects_ = std::move(resolved);
-        impl_->prefetchedEffectsKey_ = key;
-      }
+    try {
+      impl_->effectPrefetchThread_ = std::thread([this, assetRoot, skinDirectory, key] {
+        SoundEffectSet resolved;
+        // Opening the device is the other one-time cost of the first run, so it happens on the
+        // worker too and needs no graphics context.
+        const auto started = std::chrono::steady_clock::now();
+        try {
+          if (initialize()) {
+            const auto rate = impl_->sampleRate_.load(std::memory_order_acquire);
+            resolved = resolveSoundEffects(assetRoot, skinDirectory, rate);
+          }
+        } catch (const std::exception& error) {
+          logAudio("[audio] effect prefetch failed: %s\n", error.what());
+        } catch (...) {
+          logAudio("[audio] effect prefetch failed\n");
+        }
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "[audio] effect bank prefetched in %.1f ms (skin %s, loaded=%d)\n",
+            elapsedMs, platform::pathToUtf8(skinDirectory.filename()).c_str(), resolved.anyLoaded() ? 1 : 0);
+        std::lock_guard<std::mutex> lock{impl_->effectPrefetchMutex_};
+        if (impl_->effectPrefetchKey_ == key) {
+          impl_->prefetchedEffects_ = std::move(resolved);
+          impl_->prefetchedEffectsKey_ = key;
+        }
+        impl_->effectPrefetchRunning_.store(false, std::memory_order_release);
+      });
+    } catch (...) {
       impl_->effectPrefetchRunning_.store(false, std::memory_order_release);
-    });
+      throw;
+    }
   }
 }
 
@@ -846,7 +993,7 @@ bool AudioEngine::soundEffectsPrefetchDone() const {
 
 bool AudioEngine::loadSoundEffects(const std::filesystem::path& assetRoot,
     const std::filesystem::path& skinDirectory) {
-  const std::string key = assetRoot.generic_string() + "|" + skinDirectory.generic_string();
+  const std::string key = platform::pathToUtf8(assetRoot) + "|" + platform::pathToUtf8(skinDirectory);
   {
     std::lock_guard<std::mutex> keyLock{impl_->soundEffectsMutex_};
     if (impl_->soundEffectsLoaded_ && impl_->soundEffectsKey_ == key) return true;
@@ -877,6 +1024,8 @@ bool AudioEngine::loadSoundEffects(const std::filesystem::path& assetRoot,
     resolved = resolveSoundEffects(assetRoot, skinDirectory, rate);
   }
   const bool loaded = resolved.anyLoaded();
+  const auto rate = impl_->sampleRate_.load(std::memory_order_acquire);
+  for (auto& bank : resolved.banks) bank.resample(rate);
 
   {
     std::lock_guard<std::mutex> keyLock{impl_->soundEffectsMutex_};
@@ -898,6 +1047,8 @@ bool AudioEngine::loadSoundEffects(const std::filesystem::path& assetRoot,
 void AudioEngine::installHitSounds(
     std::vector<std::pair<std::string, AudioBuffer>> buffers) {
   if (buffers.empty() || !initialize()) return;
+  const auto rate = impl_->sampleRate_.load(std::memory_order_acquire);
+  for (auto& entry : buffers) entry.second.resample(rate);
   // One exclusive window for the whole set; the frame that installs them does no decoding.
   Impl::ExclusiveScope scope{*impl_};
   std::lock_guard<std::mutex> lock{impl_->customMutex_};
@@ -948,6 +1099,7 @@ bool AudioEngine::loadMusic(const std::filesystem::path& path) {
 bool AudioEngine::installDecodedMusic(AudioBuffer decoded, const std::filesystem::path& source) {
   if (!initialize()) return false;
   if (decoded.empty()) return false;
+  decoded.resample(impl_->sampleRate_.load(std::memory_order_acquire));
 
   impl_->paused_.store(true, std::memory_order_release);
   {
@@ -956,6 +1108,8 @@ bool AudioEngine::installDecodedMusic(AudioBuffer decoded, const std::filesystem
     std::lock_guard<std::mutex> lock{impl_->stateMutex_};
     impl_->musicKey_ = musicFileKey(source, impl_->sampleRate_.load(std::memory_order_acquire));
   }
+  impl_->presentationHoldFrames_.store(0.0, std::memory_order_release);
+  impl_->timingGeneration_.fetch_add(1, std::memory_order_acq_rel);
   impl_->playheadFrames_.store(0.0, std::memory_order_release);
   // A seek target of zero makes the first callback start at the top even if it raced the
   // buffer swap, and the display position follows immediately.
@@ -986,6 +1140,7 @@ void AudioEngine::pause() {
 }
 
 void AudioEngine::stop() {
+  impl_->playbackOutputPending_.store(false, std::memory_order_release);
   impl_->playing_.store(false, std::memory_order_release);
   impl_->paused_.store(true, std::memory_order_release);
   impl_->seekTo(0.0);
@@ -1003,6 +1158,13 @@ void AudioEngine::resume() {
   // Keep the paused flag as it was before the suspension: a game that is still in its pause
   // menu must not start playing music just because the app came back to the foreground.
   impl_->startDevice();
+}
+
+void AudioEngine::invalidateOutputDevice() {
+  impl_->paused_.store(true, std::memory_order_release);
+  impl_->playing_.store(false, std::memory_order_release);
+  impl_->closeDevice();
+  impl_->deviceLost_.store(true, std::memory_order_release);
 }
 
 void AudioEngine::seek(double second) {
@@ -1054,8 +1216,9 @@ void AudioEngine::triggerSoundEffect(int noteType) {
   if (!impl_->running_.load(std::memory_order_acquire)) return;
   if (noteType == game::NOTE_HOLD) noteType = game::NOTE_TAP;
 
-  SfxQueue::Event event;
+  SoundEvent event;
   event.noteType = noteType;
+  if (impl_->timingDiagnostics_.load(std::memory_order_relaxed)) event.queuedAt = nowNanoseconds();
   impl_->queue_.push(event);
 }
 
@@ -1067,14 +1230,27 @@ void AudioEngine::triggerSoundEffect(int noteType, const std::string& hitSound) 
   if (impl_->suspended_.load(std::memory_order_acquire)) return;
   if (!impl_->running_.load(std::memory_order_acquire)) return;
   if (noteType == game::NOTE_HOLD) noteType = game::NOTE_TAP;
-  SfxQueue::Event event;
+  SoundEvent event;
   event.noteType = noteType;
+  if (impl_->timingDiagnostics_.load(std::memory_order_relaxed)) event.queuedAt = nowNanoseconds();
   {
     std::lock_guard<std::mutex> lock{impl_->customMutex_};
     const auto found = impl_->customBanks_.find(hitSound);
     if (found != impl_->customBanks_.end()) event.customBuffer = found->second.get();
   }
   impl_->queue_.push(event);
+}
+
+void AudioEngine::setTimingDiagnostics(bool enabled) {
+  impl_->timingDiagnostics_.store(enabled, std::memory_order_release);
+}
+
+void AudioEngine::maintainOutput() {
+  std::unique_lock<std::mutex> lock(impl_->deviceMutex_, std::try_to_lock);
+  if (lock.owns_lock() && impl_->deviceOpen_ && impl_->running_.load(std::memory_order_acquire)) {
+    impl_->deviceClock_.maintainBuffer(impl_->device_,
+        impl_->playing_.load(std::memory_order_acquire) && !impl_->paused_.load(std::memory_order_acquire));
+  }
 }
 
 SoundEffectSource AudioEngine::soundEffectSource(int noteType) const {
@@ -1104,6 +1280,11 @@ std::string AudioEngine::soundEffectSourcesLabel() const {
 double AudioEngine::cursorSeconds() const { return impl_->playheadSeconds(); }
 
 double AudioEngine::getPlayheadSeconds() const { return impl_->playheadSeconds(); }
+
+AudioEngine::PlaybackPosition AudioEngine::playbackPosition() const {
+  impl_->repairDevice();
+  return impl_->playbackPosition();
+}
 
 double AudioEngine::getMusicDurationSeconds() const { return impl_->music_.durationSeconds(); }
 
@@ -1136,9 +1317,9 @@ std::uint32_t AudioEngine::outputPeriodCount() const {
 double AudioEngine::outputLatencySeconds() const {
   const auto rate = outputSampleRate();
   if (rate == 0) return 0.0;
-  const auto frames = static_cast<double>(outputPeriodFrames())
-      * static_cast<double>(outputPeriodCount());
-  return frames / static_cast<double>(rate);
+  std::lock_guard<std::mutex> lock{impl_->deviceMutex_};
+  return impl_->deviceOpen_
+      ? impl_->deviceClock_.bufferFrames(impl_->device_) / static_cast<double>(rate) : 0.0;
 }
 
 std::uint32_t AudioEngine::voiceCapacity() noexcept { return kMaxVoices; }

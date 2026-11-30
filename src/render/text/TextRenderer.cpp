@@ -96,17 +96,21 @@ struct FontInfo {
 };
 
 const FontInfo* FontAtlas::selectFont(std::uint32_t codepoint) const {
-  if (fontInfo_ != nullptr && stbtt_FindGlyphIndex(&fontInfo_->info,
-          static_cast<int>(codepoint)) > 0) {
-    return fontInfo_.get();
-  }
-  if (fallback_ != nullptr && fallback_->fontInfo_ != nullptr &&
-      stbtt_FindGlyphIndex(&fallback_->fontInfo_->info, static_cast<int>(codepoint)) > 0) {
-    return fallback_->fontInfo_.get();
+  for (const auto* font = this; font != nullptr; font = font->fallback_) {
+    if (font->fontInfo_ != nullptr
+        && stbtt_FindGlyphIndex(&font->fontInfo_->info, static_cast<int>(codepoint)) > 0) {
+      return font->fontInfo_.get();
+    }
   }
   return fontInfo_.get();
 }
 
+bool FontAtlas::hasGlyph(std::uint32_t codepoint) const {
+  const auto* font = selectFont(codepoint);
+  return font != nullptr && stbtt_FindGlyphIndex(&font->info, static_cast<int>(codepoint)) > 0;
+}
+
+FontAtlas::FontAtlas() = default;
 FontAtlas::~FontAtlas() = default;
 
 bool FontAtlas::load(const std::filesystem::path& path) {
@@ -651,6 +655,7 @@ TextRenderer::TextRenderer() = default;
 TextRenderer::~TextRenderer() = default;
 
 bool TextRenderer::initialize(const std::filesystem::path& assetRoot) {
+  shutdown();
   // A packaged build keeps its assets inside the package, where they are not files. The
   // font is materialised to a readable path first, the same way the interface font is;
   // opening the packaged path directly fails on the device, which used to report the
@@ -663,31 +668,13 @@ bool TextRenderer::initialize(const std::filesystem::path& assetRoot) {
     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[render] text font unavailable: %s",
         fontPath.string().c_str());
   }
-  std::vector<std::filesystem::path> candidates;
-#if defined(_WIN32)
-  candidates = {L"C:/Windows/Fonts/seguisym.ttf", L"C:/Windows/Fonts/arialuni.ttf"};
-#elif defined(__ANDROID__)
-  candidates = {"/system/fonts/NotoSansSymbols2-Regular.ttf",
-      "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
-      "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
-      "/system/fonts/NotoSansSymbols-Regular.ttf", "/system/fonts/NotoSansCJK-Regular.ttc"};
-#elif defined(__APPLE__)
-#if TARGET_OS_IPHONE
-  candidates = {"/System/Library/Fonts/Core/AppleSymbols.ttf",
-      "/System/Library/Fonts/Apple Symbols.ttf",
-      "/System/Library/Fonts/Core/ArialUnicode.ttf"};
-#else
-  candidates = {"/System/Library/Fonts/Supplemental/Apple Symbols.ttf",
-      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"};
-#endif
-#else
-  candidates = {"/usr/share/fonts/opentype/noto/NotoSansSymbols2-Regular.ttf",
-      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"};
-#endif
-  for (const auto& candidate : candidates) {
-    if (!fallback_.load(candidate)) continue;
-    font_.setFallback(&fallback_);
-    break;
+  auto* previous = &font_;
+  for (const auto& candidate : platform::AssetManager::fallbackFonts(assetRoot)) {
+    auto fallback = std::make_unique<FontAtlas>();
+    if (!fallback->load(candidate)) continue;
+    previous->setFallback(fallback.get());
+    previous = fallback.get();
+    fallbacks_.push_back(std::move(fallback));
   }
   return loaded;
 }
@@ -695,10 +682,20 @@ bool TextRenderer::initialize(const std::filesystem::path& assetRoot) {
 void TextRenderer::shutdown() noexcept {
   cache_.clear();
   strips_.clear();
+  measurements_.clear();
+  font_.setFallback(nullptr);
+  fallbacks_.clear();
 }
 
 float TextRenderer::measure(const std::string& text, float pixelSize) const {
-  return font_.measure(text, glyphPixelSize(pixelSize));
+  pixelSize = glyphPixelSize(pixelSize);
+  for (const auto& entry : measurements_) {
+    if (entry.pixelSize == pixelSize && entry.text == text) return entry.advance;
+  }
+  const float advance = font_.measure(text, pixelSize);
+  if (measurements_.size() >= cacheLimit_) measurements_.erase(measurements_.begin());
+  measurements_.push_back({text, pixelSize, advance});
+  return advance;
 }
 
 TextTexture* TextRenderer::get(const std::string& text, float pixelSize, bool bold) {

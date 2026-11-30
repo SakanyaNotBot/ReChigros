@@ -9,7 +9,7 @@
 #include "rechigros/platform/FileDialog.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
-#include <imgui.h>
+#include "rechigros/app/Ui.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -52,7 +52,6 @@ constexpr int kOnlinePageSize = 16;
 constexpr float kSlope = 0.2679492F; // tan(15 degrees)
 constexpr double kTabSwitchIntervalSeconds = 0.26;
 constexpr double kDialogEnterSeconds = 0.2;
-constexpr double kReentryGuardSeconds = 0.25;
 // A press that stays inside the tap slop for this long claims the card it landed on and
 // opens manage mode. The value is the platform's own long-press timeout.
 constexpr double kLongPressSeconds = 0.5;
@@ -70,8 +69,8 @@ const char* const kChartTabs[] = {"本地", "上架", "未上架"};
 // origin; boxes are finally converted to the centred design canvas the draw helpers use.
 struct ScreenMap {
   ui::Canvas canvas;
-  ImVec2 origin{};
-  ImVec2 viewport{};
+  ui::Point origin{};
+  ui::Point viewport{};
   float scale{1.0F};
 
   static ScreenMap current() {
@@ -99,7 +98,7 @@ struct ScreenMap {
   }
 };
 
-[[nodiscard]] ui::TextStyle labelStyle(float sizeDp, bool bold, ImU32 color,
+[[nodiscard]] ui::TextStyle labelStyle(float sizeDp, bool bold, ui::Color color,
     ui::HAlign align = ui::HAlign::Left, ui::VAlign valign = ui::VAlign::Middle) {
   ui::TextStyle style;
   style.sizeDp = sizeDp;
@@ -116,7 +115,7 @@ struct ScreenMap {
   return ui::labelLineHeight(map.canvas, sizeDp) * map.scale;
 }
 
-[[nodiscard]] bool insideRect(float x0, float y0, float x1, float y1, ImVec2 point) {
+[[nodiscard]] bool insideRect(float x0, float y0, float x1, float y1, ui::Point point) {
   return point.x >= x0 && point.x < x1 && point.y >= y0 && point.y < y1;
 }
 
@@ -130,11 +129,11 @@ struct RectInteraction {
     float y1) {
   RectInteraction result;
   if (x1 <= x0 || y1 <= y0) return result;
-  ImGui::SetCursorScreenPos(ImVec2(x0, y0));
+  const auto state = ui::control(id, {{x0, y0}, {x1, y1}});
   // The button only reports a release after a press of its own, so a gesture that started on
   // another control or on the page before this one never reaches the handler.
-  result.pressed = ImGui::InvisibleButton(id, ImVec2(x1 - x0, y1 - y0));
-  result.hovered = ImGui::IsItemHovered();
+  result.pressed = state.pressed;
+  result.hovered = state.hovered;
   return result;
 }
 
@@ -180,7 +179,7 @@ std::string formatScore(int score) {
 bool matchesSearch(const ChartRecord& record, const std::string& query) {
   if (query.empty()) return true;
   const std::string haystack = toLower(record.songName + " " + record.difficulty);
-  return haystack.find(toLower(query)) != std::string::npos;
+  return haystack.find(query) != std::string::npos;
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +196,7 @@ struct GridState {
   int scroll{};
   bool dragging{};
   bool armed{};
-  ImVec2 dragStart{};
+  ui::Point dragStart{};
   int dragStartScroll{};
   float dragDistance{};
   // Press-and-hold bookkeeping. The target is fixed when the press lands, because by the
@@ -224,8 +223,8 @@ struct ListState {
   // 0 none, 1 chart package, 2 chart folder, 3 loose files. Set by the import dialog and
   // serviced after the frame so the picker never opens inside a draw.
   int pendingImport{};
+  std::vector<const ChartRecord*> visible;
   double lastTabSwitchSec{-100.0};
-  double lastDrawSec{-1.0};
 };
 
 // Immediate-mode screens keep their animation and scroll state next to the draw code.
@@ -320,35 +319,35 @@ GridGeometry computeGrid(const ScreenMap& map) {
 
 // Draws the card name. The shared label pass owns the marquee motion and the continuous
 // edge fade; the card only supplies the label box and its text style.
-void drawCardName(ImDrawList* drawList, const ScreenMap& map, const ui::Box& designBox,
+void drawCardName(ui::Paint* drawList, const ScreenMap& map, const ui::Box& designBox,
     const std::string& text, const ui::TextStyle& style, double nowSec) {
   ui::drawLabel(drawList, map.canvas, designBox, text, style, nowSec);
 }
 
 void drawChartCard(const ScreenMap& map, AppContext& context, const ChartRecord& record,
     int x0, int y0, int x1, int y1, bool manageMode, bool selected, double nowSec) {
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
   if (x1 <= x0 || y1 <= y0) return;
-  const ImVec2 topLeft(static_cast<float>(x0), static_cast<float>(y0));
-  const ImVec2 bottomRight(static_cast<float>(x1), static_cast<float>(y1));
+  const ui::Point topLeft(static_cast<float>(x0), static_cast<float>(y0));
+  const ui::Point bottomRight(static_cast<float>(x1), static_cast<float>(y1));
 
   // Plate fill, then the artwork and its shade, then the plate stroke on top.
-  drawList->AddRectFilled(topLeft, bottomRight, ui::argb(kCardFill));
+  drawList->fillRect(topLeft, bottomRight, ui::argb(kCardFill));
   const std::uint64_t cover = coverTexture(context, record, 320);
   if (cover != 0) {
-    drawList->PushClipRect(topLeft, bottomRight, true);
+    drawList->pushClip(topLeft, bottomRight, true);
     ui::drawImage(drawList, ui::PxRect{topLeft, bottomRight}, cover,
         context.textures.width(cover), context.textures.height(cover), ui::ImageFit::CenterCrop,
-        IM_COL32(255, 255, 255, kCoverAlpha));
-    drawList->PopClipRect();
+        ui::color(255, 255, 255, kCoverAlpha));
+    drawList->popClip();
   }
-  drawList->AddRectFilled(topLeft, bottomRight, ui::argb(kCoverShade));
+  drawList->fillRect(topLeft, bottomRight, ui::argb(kCoverShade));
   ui::PanelStyle border = ui::rectPanel(0x00000000U, ui::argb(kCardStroke));
   border.strokeWidthDp = 1.0F;
   ui::drawPanelShape(drawList, map.canvas, map.box(static_cast<float>(x0), static_cast<float>(y0),
       static_cast<float>(x1), static_cast<float>(y1)), border);
 
-  const ImU32 white = ui::argb(0xFFFFFFFFU);
+  const ui::Color white = ui::argb(0xFFFFFFFFU);
   const int halfWidth = (x1 - x0) / 2;
   const int bandHeight = map.rpx(28.0F);
 
@@ -407,9 +406,9 @@ void drawChartCard(const ScreenMap& map, AppContext& context, const ChartRecord&
         const int padRight = map.rpx(5.0F);
         const int padBottom = map.rpx(3.0F);
         ui::drawImage(drawList,
-            ui::PxRect{ImVec2(static_cast<float>(checkX + padLeft),
+            ui::PxRect{ui::Point(static_cast<float>(checkX + padLeft),
                           static_cast<float>(checkY + padTop)),
-                ImVec2(static_cast<float>(x1 - padRight),
+                ui::Point(static_cast<float>(x1 - padRight),
                     static_cast<float>(y1 - padBottom))},
             checked, context.textures.width(checked), context.textures.height(checked),
             ui::ImageFit::FitCenter);
@@ -465,7 +464,7 @@ bool drawSidePlate(const ScreenMap& map, AppContext& context, const char* id, co
     interaction = ui::panelInteraction(id, map.canvas, box, style);
   }
   const std::uint64_t texture = assetTexture(context, asset, 96);
-  ui::drawIconPlate(ImGui::GetWindowDrawList(), map.canvas, box, style, texture,
+  ui::drawIconPlate(ui::paint(), map.canvas, box, style, texture,
       context.textures.width(texture), context.textures.height(texture), 16.0F, 10.0F, 3.0F);
   return interaction.pressed;
 }
@@ -489,10 +488,10 @@ bool drawPagePlate(const ScreenMap& map, int page, int pageCount, bool interacti
   if (interactive) {
     interaction = ui::panelInteraction("##library_page", map.canvas, box, style);
   }
-  ui::drawPanelShape(ImGui::GetWindowDrawList(), map.canvas, box, style);
+  ui::drawPanelShape(ui::paint(), map.canvas, box, style);
   ui::TextStyle textStyle = labelStyle(12.4F, true, ui::argb(0xFFFFFFFFU), ui::HAlign::Center);
   const std::string text = std::to_string(page + 1) + "/" + std::to_string(pageCount);
-  ui::drawLabel(ImGui::GetWindowDrawList(), map.canvas, box, text, textStyle, 0.0);
+  ui::drawLabel(ui::paint(), map.canvas, box, text, textStyle, 0.0);
   return interaction.pressed;
 }
 
@@ -520,7 +519,7 @@ bool drawBackPlate(const ScreenMap& map, AppContext& context, bool interactive) 
   const float imageSizeDp = std::min(widthDp - 32.0F, heightDp - 20.0F);
   const float translateXDp = -skewDp * 0.25F + imageSizeDp * (0.5F - 87.337F / 200.0F);
   const std::uint64_t texture = assetTexture(context, "res/return.png", 96);
-  ui::drawIconPlate(ImGui::GetWindowDrawList(), map.canvas, box, style, texture,
+  ui::drawIconPlate(ui::paint(), map.canvas, box, style, texture,
       context.textures.width(texture), context.textures.height(texture), 16.0F, 10.0F,
       translateXDp);
   return interaction.pressed;
@@ -542,12 +541,12 @@ int drawTabStrip(const ScreenMap& map, AppContext& context, bool interactive) {
       // The slice comes from the press position, so a finger that slides from one tab to the
       // next before lifting selects the tab it was pressed on.
       clicked = ui::hitTabBar(map.canvas, box,
-          ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left],
+          ui::input().pressOrigin,
           static_cast<int>(std::size(kChartTabs)));
     }
   }
   const ListState& current = state();
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
   const float pixelWidth = static_cast<float>(width);
   const float pixelHeight = static_cast<float>(height);
   const float barTop = pixelHeight * 0.14F;
@@ -558,13 +557,13 @@ int drawTabStrip(const ScreenMap& map, AppContext& context, bool interactive) {
   // the dark track behind it.
   const float plateSkew = std::tan(15.0F * 3.14159265358979323846F / 180.0F) * pixelHeight;
   const auto skewRect = [&](float leftTop, float top, float rightTop, float bottom,
-      float skew, ImU32 color) {
-    ImVec2 points[4];
-    points[0] = ImVec2(static_cast<float>(x0) + leftTop, static_cast<float>(y0) + top);
-    points[1] = ImVec2(static_cast<float>(x0) + rightTop, static_cast<float>(y0) + top);
-    points[2] = ImVec2(static_cast<float>(x0) + rightTop - skew, static_cast<float>(y0) + bottom);
-    points[3] = ImVec2(static_cast<float>(x0) + leftTop - skew, static_cast<float>(y0) + bottom);
-    drawList->AddConvexPolyFilled(points, 4, color);
+      float skew, ui::Color color) {
+    ui::Point points[4];
+    points[0] = ui::Point(static_cast<float>(x0) + leftTop, static_cast<float>(y0) + top);
+    points[1] = ui::Point(static_cast<float>(x0) + rightTop, static_cast<float>(y0) + top);
+    points[2] = ui::Point(static_cast<float>(x0) + rightTop - skew, static_cast<float>(y0) + bottom);
+    points[3] = ui::Point(static_cast<float>(x0) + leftTop - skew, static_cast<float>(y0) + bottom);
+    drawList->fillPolygon(points, 4, color);
   };
 
   static constexpr float kCenters[3] = {0.22F, 0.50F, 0.78F};
@@ -582,9 +581,9 @@ int drawTabStrip(const ScreenMap& map, AppContext& context, bool interactive) {
   const float selectedRight = selectedCenter + selectedWidth * 0.5F;
 
   skewRect(pixelWidth * 0.055F + trackSkew, barTop, pixelWidth * 0.945F, barBottom, trackSkew,
-      IM_COL32(5, 7, 11, 178));
+      ui::color(5, 7, 11, 178));
   skewRect(selectedLeft * pixelWidth + trackSkew, 0.0F, selectedRight * pixelWidth, pixelHeight,
-      plateSkew, IM_COL32(232, 234, 238, 255));
+      plateSkew, ui::color(232, 234, 238, 255));
 
   for (int index = 0; index < 3; ++index) {
     float selectedAmount = 0.0F;
@@ -596,7 +595,7 @@ int drawTabStrip(const ScreenMap& map, AppContext& context, bool interactive) {
       selectedAmount = progress;
     }
     const int tone = static_cast<int>(std::lround(255.0F * (1.0F - selectedAmount)));
-    const ImU32 color = IM_COL32(tone, tone, tone, 255);
+    const ui::Color color = ui::color(tone, tone, tone, 255);
     const float available = std::max(1.0F,
         std::round(kWidths[index] * pixelWidth - trackSkew - map.px(8.0F)));
     const float centerX = static_cast<float>(x0) + kCenters[index] * pixelWidth;
@@ -628,13 +627,13 @@ bool drawSearchField(const ScreenMap& map, AppContext& context, bool interactive
         static_cast<float>(y1));
     pressed = interaction.pressed;
   }
-  ui::drawPanelShape(ImGui::GetWindowDrawList(), map.canvas, box, style);
+  ui::drawPanelShape(ui::paint(), map.canvas, box, style);
   ui::TextStyle textStyle = labelStyle(11.9F, true, ui::argb(0xFFFFFFFFU));
   textStyle.paddingLeftDp = 18.0F;
   textStyle.paddingRightDp = 14.0F;
   const std::string text = context.searchQuery.empty() ? std::string("搜索曲名")
                                                        : context.searchQuery;
-  ui::drawLabel(ImGui::GetWindowDrawList(), map.canvas, box, text, textStyle, context.nowSec);
+  ui::drawLabel(ui::paint(), map.canvas, box, text, textStyle, context.nowSec);
   return pressed;
 }
 
@@ -651,7 +650,7 @@ void clampScroll(const GridGeometry& grid, int rows) {
 // Index of the card under a screen point, or -1 when the point is outside the grid or on
 // the gutters between cards. The scroll offset is passed in because a press and its release
 // are resolved against the offset that was current at that moment.
-int cardAtPoint(const GridGeometry& grid, ImVec2 point, int scroll, int recordCount) {
+int cardAtPoint(const GridGeometry& grid, ui::Point point, int scroll, int recordCount) {
   if (!insideRect(static_cast<float>(grid.gridL), static_cast<float>(grid.gridT),
           static_cast<float>(grid.gridR), static_cast<float>(grid.gridB), point)) {
     return -1;
@@ -697,36 +696,35 @@ GridInputResult updateGridInput(const ScreenMap& map, const GridGeometry& grid, 
     const std::vector<const ChartRecord*>& visible, double nowSec, bool gestureOwned) {
   GridInputResult result;
   ListState& current = state();
-  ImGuiIO& io = ImGui::GetIO();
   const int recordCount = static_cast<int>(visible.size());
   const int maxScroll = std::max(0, grid.contentHeight(rows) - grid.gridHeight());
   const bool hovered = insideRect(static_cast<float>(grid.gridL), static_cast<float>(grid.gridT),
-      static_cast<float>(grid.gridR), static_cast<float>(grid.gridB), io.MousePos);
+      static_cast<float>(grid.gridR), static_cast<float>(grid.gridB), ui::input().pointer);
   const float tapSlop = map.px(kTapSlopDp);
 
-  if (hovered && io.MouseWheel != 0.0F) {
-    current.grid.scroll -= static_cast<int>(std::lround(io.MouseWheel * map.px(80.0F)));
+  if (hovered && ui::input().wheel.y != 0.0F) {
+    current.grid.scroll -= static_cast<int>(std::lround(ui::input().wheel.y * map.px(80.0F)));
   }
-  if (hovered && gestureOwned && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+  if (hovered && gestureOwned && ui::input().pressed) {
     current.grid.dragging = true;
     current.grid.armed = true;
-    current.grid.dragStart = io.MousePos;
+    current.grid.dragStart = ui::input().pointer;
     current.grid.dragStartScroll = current.grid.scroll;
     current.grid.dragDistance = 0.0F;
     // The card is resolved on the press, not when the hold expires: by then the grid may
     // have scrolled and the finger would no longer sit over the card it started on.
     current.grid.pressStartSec = nowSec;
-    current.grid.pressedCard = cardAtPoint(grid, io.MousePos, current.grid.scroll, recordCount);
+    current.grid.pressedCard = cardAtPoint(grid, ui::input().pointer, current.grid.scroll, recordCount);
     current.grid.longPressFired = false;
   }
   if (current.grid.dragging) {
-    const ImVec2 delta(io.MousePos.x - current.grid.dragStart.x,
-        io.MousePos.y - current.grid.dragStart.y);
+    const ui::Point delta(ui::input().pointer.x - current.grid.dragStart.x,
+        ui::input().pointer.y - current.grid.dragStart.y);
     current.grid.dragDistance = std::max(current.grid.dragDistance,
         std::sqrt(delta.x * delta.x + delta.y * delta.y));
     current.grid.scroll = current.grid.dragStartScroll
         - static_cast<int>(std::lround(delta.y));
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    if (!ui::input().down) {
       current.grid.dragging = false;
     }
   }
@@ -737,14 +735,14 @@ GridInputResult updateGridInput(const ScreenMap& map, const GridGeometry& grid, 
   // between two frames never reached the hold threshold while the finger was down.
   if (current.grid.armed && !current.grid.longPressFired && current.grid.pressedCard >= 0
       && current.grid.dragDistance <= tapSlop
-      && ImGui::IsMouseDown(ImGuiMouseButton_Left)
+      && ui::input().down
       && nowSec - current.grid.pressStartSec >= kLongPressSeconds) {
     current.grid.longPressFired = true;
     result.heldCard = current.grid.pressedCard;
   }
 
   if (current.grid.armed) {
-    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) return result;
+    if (ui::input().down) return result;
     current.grid.armed = false;
     const bool wasDrag = current.grid.dragDistance > tapSlop;
     const bool consumedByHold = current.grid.longPressFired;
@@ -756,10 +754,10 @@ GridInputResult updateGridInput(const ScreenMap& map, const GridGeometry& grid, 
   } else {
     return result;
   }
-  if (!ImGui::IsMouseReleased(ImGuiMouseButton_Left)) return result;
+  if (!ui::input().released) return result;
   // The tap is resolved against the offset on screen at release, which is the one the user
   // was looking at when the finger came up.
-  const int tapped = cardAtPoint(grid, io.MousePos, current.grid.scroll, recordCount);
+  const int tapped = cardAtPoint(grid, ui::input().pointer, current.grid.scroll, recordCount);
   if (tapped < 0) return result;
   // The click was released this frame; consume the drag bookkeeping.
   current.grid.dragDistance = 0.0F;
@@ -795,8 +793,7 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
   ListState& current = state();
   DialogState& dialog = current.dialog;
   if (dialog.kind == DialogState::Kind::None) return;
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
-  ImGuiIO& io = ImGui::GetIO();
+  ui::Paint* drawList = ui::paint();
   const double nowSec = context.nowSec;
   const bool justOpened = nowSec <= dialog.openSec;
   const float eased = justOpened ? 0.0F
@@ -842,7 +839,7 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
   const float panelAlpha = eased;
 
   const auto point = [&](float x, float y) {
-    return ImVec2(centerX + (x - centerX) * zoom, centerY + (y - centerY) * zoom);
+    return ui::Point(centerX + (x - centerX) * zoom, centerY + (y - centerY) * zoom);
   };
   const auto transformBox = [&](float x0, float y0, float x1, float y1) {
     return map.box(centerX + (x0 - centerX) * zoom, centerY + (y0 - centerY) * zoom,
@@ -854,22 +851,22 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
 
   // Dimmed backdrop behind the panel.
   const int backdropAlpha = static_cast<int>(std::lround(0.5F * panelAlpha * 255.0F));
-  drawList->AddRectFilled(ImVec2(0.0F, 0.0F), ImVec2(map.viewport.x, map.viewport.y),
-      IM_COL32(0, 0, 0, std::clamp(backdropAlpha, 0, 255)));
+  drawList->fillRect(ui::Point(0.0F, 0.0F), ui::Point(map.viewport.x, map.viewport.y),
+      ui::color(0, 0, 0, std::clamp(backdropAlpha, 0, 255)));
 
   const float slant = static_cast<float>(totalHeight) * kSlope;
   const float stripSlant = static_cast<float>(stripHeight) * kSlope;
   const float contentBottom = panelTop + static_cast<float>(contentHeight);
-  ImVec2 contentPoints[4];
+  ui::Point contentPoints[4];
   contentPoints[0] = point(panelLeft + slant, panelTop);
   contentPoints[1] = point(panelLeft + static_cast<float>(panelWidth), panelTop);
   contentPoints[2] = point(panelLeft + static_cast<float>(panelWidth)
           - static_cast<float>(contentHeight) * kSlope,
       contentBottom);
   contentPoints[3] = point(panelLeft + stripSlant, contentBottom);
-  drawList->AddConvexPolyFilled(contentPoints, 4, fadeColor(kDialogContent));
+  drawList->fillPolygon(contentPoints, 4, fadeColor(kDialogContent));
 
-  ImVec2 stripPoints[4];
+  ui::Point stripPoints[4];
   stripPoints[0] = point(panelLeft + stripSlant, contentBottom);
   stripPoints[1] = point(panelLeft + static_cast<float>(panelWidth)
           - static_cast<float>(contentHeight) * kSlope,
@@ -877,14 +874,14 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
   stripPoints[2] = point(panelLeft + static_cast<float>(panelWidth) - slant,
       panelTop + static_cast<float>(totalHeight));
   stripPoints[3] = point(panelLeft, panelTop + static_cast<float>(totalHeight));
-  drawList->AddConvexPolyFilled(stripPoints, 4, fadeColor(kDialogStrip));
+  drawList->fillPolygon(stripPoints, 4, fadeColor(kDialogStrip));
 
-  ImVec2 accentPoints[4];
+  ui::Point accentPoints[4];
   accentPoints[0] = point(panelLeft + slant, panelTop);
   accentPoints[1] = point(panelLeft + slant + static_cast<float>(accentWidth), panelTop);
   accentPoints[2] = point(panelLeft + stripSlant + static_cast<float>(accentWidth), contentBottom);
   accentPoints[3] = point(panelLeft + stripSlant, contentBottom);
-  drawList->AddConvexPolyFilled(accentPoints, 4, fadeColor(0xFFFFFFFFU));
+  drawList->fillPolygon(accentPoints, 4, fadeColor(0xFFFFFFFFU));
 
   // Content rows follow the slanted left edge, shifted by their own centre height.
   const float contentLeft = panelLeft + static_cast<float>(std::lround(stripSlant))
@@ -920,11 +917,11 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
     const float shift = rowShift(static_cast<float>(titleBand + ruleTop),
         static_cast<float>(ruleHeight));
     const float ruleY = panelTop + static_cast<float>(padTop + titleBand + ruleTop);
-    const ImVec2 min(centerX + (contentLeft + shift - centerX) * zoom,
+    const ui::Point min(centerX + (contentLeft + shift - centerX) * zoom,
         centerY + (ruleY - centerY) * zoom);
-    const ImVec2 max(centerX + (contentLeft + shift + map.px(44.0F) - centerX) * zoom,
+    const ui::Point max(centerX + (contentLeft + shift + map.px(44.0F) - centerX) * zoom,
         centerY + (ruleY + static_cast<float>(ruleHeight) - centerY) * zoom);
-    drawList->AddRectFilled(min, max, fadeColor(0x99FFFFFFU));
+    drawList->fillRect(min, max, fadeColor(0x99FFFFFFU));
   }
 
   // Slanted input box with a bright underline; the message-only dialogs use the same band
@@ -954,62 +951,35 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
     const float left = contentLeft + shift;
     const float right = left + contentWidth;
     const float inputSlant = static_cast<float>(inputHeight) * kSlope;
-    ImVec2 points[4];
+    ui::Point points[4];
     points[0] = point(left + inputSlant, inputTopY);
     points[1] = point(right, inputTopY);
     points[2] = point(right - inputSlant, inputTopY + static_cast<float>(inputHeight));
     points[3] = point(left, inputTopY + static_cast<float>(inputHeight));
-    drawList->AddConvexPolyFilled(points, 4, fadeColor(0x24FFFFFFU));
+    drawList->fillPolygon(points, 4, fadeColor(0x24FFFFFFU));
     const float lineHeight = std::max(1.0F, static_cast<float>(inputHeight) * 0.045F);
-    ImVec2 linePoints[4];
+    ui::Point linePoints[4];
     linePoints[0] = point(left, inputTopY + static_cast<float>(inputHeight) - lineHeight);
     linePoints[1] = point(right - inputSlant, inputTopY + static_cast<float>(inputHeight)
             - lineHeight);
     linePoints[2] = point(right - inputSlant, inputTopY + static_cast<float>(inputHeight));
     linePoints[3] = point(left, inputTopY + static_cast<float>(inputHeight));
-    drawList->AddConvexPolyFilled(linePoints, 4, fadeColor(0xCCFFFFFFU));
+    drawList->fillPolygon(linePoints, 4, fadeColor(0xCCFFFFFFU));
 
-    // Editable text: a transparent ImGui input handles typing while the label below
-    // renders the value with the interface glyph rasteriser.
     const float textPadX = static_cast<float>(map.rpx(14.0F) + map.rpx(6.0F));
     const float textPadY = static_cast<float>(map.rpx(10.0F));
-    const float innerWidth = std::max(1.0F, contentWidth - textPadX * 2.0F);
-    const float innerHeight = std::max(1.0F, static_cast<float>(inputHeight) - textPadY * 2.0F);
-    ImGui::SetCursorScreenPos(ImVec2(centerX + (left + textPadX - centerX) * zoom,
-        centerY + (inputTopY + textPadY - centerY) * zoom));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-    const float inputFramePadding = std::max(0.0F,
-        (innerHeight - ImGui::GetFontSize()) * 0.5F);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0F, inputFramePadding));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0F);
-    if (dialog.focusPending) {
-      ImGui::SetKeyboardFocusHere();
-      dialog.focusPending = false;
-    }
-    ImGui::SetNextItemWidth(innerWidth * zoom);
-    const ImGuiInputTextFlags flags = dialog.kind == DialogState::Kind::PageJump
-        ? ImGuiInputTextFlags_CharsDecimal
-        : ImGuiInputTextFlags_None;
-    ImGui::InputText("##library_dialog_input", dialog.buffer, sizeof(dialog.buffer), flags);
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(5);
-
-    ui::TextStyle inputStyle = labelStyle(textSize(18.0F), true, fadeColor(0xFFFFFFFFU));
+    const ui::Point inputMin = point(left + textPadX, inputTopY + textPadY);
+    const ui::Point inputMax = point(right - textPadX, inputTopY + inputHeight - textPadY);
+    const bool decimal = dialog.kind == DialogState::Kind::PageJump;
+    (void)ui::textField("##library_dialog_input", {inputMin, inputMax}, dialog.buffer,
+        sizeof(dialog.buffer), map.px(18.0F) * zoom, decimal, dialog.focusPending, fadeColor(0xFFFFFFFFU));
+    dialog.focusPending = false;
     if (dialog.buffer[0] == '\0') {
-      inputStyle.color = fadeColor(0x80FFFFFFU);
+      ui::TextStyle inputStyle = labelStyle(textSize(18.0F), true, fadeColor(0x80FFFFFFU));
       ui::drawLabel(drawList, map.canvas,
           transformBox(left + textPadX, inputTopY + textPadY, right - textPadX,
               inputTopY + static_cast<float>(inputHeight) - textPadY),
           "输入曲名", inputStyle, nowSec);
-    } else {
-      ui::drawLabel(drawList, map.canvas,
-          transformBox(left + textPadX, inputTopY + textPadY, right - textPadX,
-              inputTopY + static_cast<float>(inputHeight) - textPadY),
-          dialog.buffer, inputStyle, nowSec);
     }
   }
 
@@ -1066,21 +1036,21 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
     const float cellB = centerY + (cellBottom - centerY) * zoom;
     bool hovered = false;
     if (interactionsAllowed) {
-      hovered = insideRect(cellL, cellT, cellR, cellB, io.MousePos);
-      if (hovered && io.MouseDown[0]) {
-        ImVec2 points[4];
+      hovered = insideRect(cellL, cellT, cellR, cellB, ui::input().pointer);
+      if (hovered && ui::input().down) {
+        ui::Point points[4];
         points[0] = point(cellLeft + stripSlant, cellTop);
         points[1] = point(cellRight, cellTop);
         points[2] = point(cellRight - stripSlant, cellBottom);
         points[3] = point(cellLeft, cellBottom);
-        drawList->AddConvexPolyFilled(points, 4, fadeColor(0x33FFFFFFU));
+        drawList->fillPolygon(points, 4, fadeColor(0x33FFFFFFU));
       }
       // Both ends of the gesture have to sit in this cell: releasing over a button after
       // pressing the dimmed backdrop is not a press of the button.
       if (pageOwned && hovered
           && insideRect(cellL, cellT, cellR, cellB,
-              io.MouseClickedPos[ImGuiMouseButton_Left])
-          && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+              ui::input().pressOrigin)
+          && ui::input().released) {
         pressedButton = index;
       }
     }
@@ -1151,19 +1121,19 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
     // A tap outside the panel dismisses the dialog, like the reference modal. The press has to
     // start outside as well, so dragging out of a dialog button does not count as a backdrop
     // tap, and a press left over from the page before this one is ignored.
-    const auto outsidePanel = [&](ImVec2 point) {
+    const auto outsidePanel = [&](ui::Point point) {
       return !insideRect(centerX + (panelLeft - centerX) * zoom,
           centerY + (panelTop - centerY) * zoom,
           centerX + (panelLeft + static_cast<float>(panelWidth) - centerX) * zoom,
           centerY + (panelTop + static_cast<float>(totalHeight) - centerY) * zoom, point);
     };
     const bool pressedOutside =
-        outsidePanel(io.MouseClickedPos[ImGuiMouseButton_Left]);
-    if (pageOwned && pressedOutside && outsidePanel(io.MousePos)
-        && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        outsidePanel(ui::input().pressOrigin);
+    if (pageOwned && pressedOutside && outsidePanel(ui::input().pointer)
+        && ui::input().released) {
       cancelRequested = true;
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) cancelRequested = true;
+    if (ui::keyPressed(SDLK_ESCAPE)) cancelRequested = true;
   }
   if (cancelRequested) closeDialog(dialog);
 }
@@ -1174,22 +1144,24 @@ void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
 // Screen entry point
 // ---------------------------------------------------------------------------
 
+void leaveLibraryScreen() {
+  auto& current = state();
+  const int scroll = current.grid.scroll;
+  current.grid = GridState{};
+  current.grid.scroll = scroll;
+  current.dialog = DialogState{};
+  current.pendingImport = 0;
+}
+
+int libraryScrollPosition() { return state().grid.scroll; }
+
 void drawLibraryScreen(AppContext& context) {
   const ScreenMap map = ScreenMap::current();
   ListState& current = state();
   const double nowSec = context.nowSec;
-  // A large gap between draws means the screen was left and re-entered; drop transient UI.
-  if (current.lastDrawSec >= 0.0 && nowSec - current.lastDrawSec > kReentryGuardSeconds) {
-    current.dialog = DialogState{};
-    current.grid = GridState{};
-    current.onlinePage = 0;
-    current.pendingImport = 0;
-  }
-  current.lastDrawSec = nowSec;
 
-  ui::beginFullscreenWindow("##library");
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
-  ui::drawBackdrop(drawList, ImVec2(map.viewport.x, map.viewport.y), nowSec);
+  ui::Paint* drawList = ui::paint();
+  ui::drawBackdrop(drawList, ui::Point(map.viewport.x, map.viewport.y), nowSec);
 
   context.libraryTab = std::clamp(context.libraryTab, 0, 2);
   if (context.libraryTab != current.tabs.to) {
@@ -1212,12 +1184,12 @@ void drawLibraryScreen(AppContext& context) {
   const int viewportWidth = static_cast<int>(std::lround(map.viewport.x));
   const int viewportHeight = static_cast<int>(std::lround(map.viewport.y));
 
-  // Popups are opened from the action handlers at the end of the frame; the ImGui popup
+  // Popups are opened from the action handlers at the end of the frame; the modal
   // stack needs a current window, so the request is serviced here at the start of the
   // next frame.
   // List panel.
-  drawList->AddRectFilled(ImVec2(static_cast<float>(grid.panelL), static_cast<float>(grid.panelT)),
-      ImVec2(static_cast<float>(grid.panelR), static_cast<float>(grid.panelB)),
+  drawList->fillRect(ui::Point(static_cast<float>(grid.panelL), static_cast<float>(grid.panelT)),
+      ui::Point(static_cast<float>(grid.panelR), static_cast<float>(grid.panelB)),
       ui::argb(kPanelFill));
 
   // Records shown by the current tab. The catalogue tabs have no network content in this
@@ -1225,10 +1197,14 @@ void drawLibraryScreen(AppContext& context) {
   // The warm-up scan never blocks this screen: until it has published the index the grid
   // draws an empty scanning state and the list appears on the frame it completes.
   const bool libraryReady = context.library.ready();
-  std::vector<const ChartRecord*> visible;
+  auto& visible = current.visible;
+  visible.clear();
   if (localTab && libraryReady) {
-    for (const auto& record : context.library.records()) {
-      if (matchesSearch(record, context.searchQuery)) visible.push_back(&record);
+    const auto query = toLower(context.searchQuery);
+    const auto& records = context.library.records();
+    visible.reserve(records.size());
+    for (const auto& record : records) {
+      if (matchesSearch(record, query)) visible.push_back(&record);
     }
   }
   const int onlinePageCount = std::max(1,
@@ -1243,10 +1219,10 @@ void drawLibraryScreen(AppContext& context) {
   if (!interactive) {
     // Keep the scroll inside the content while a dialog is up.
   }
-  clampScroll(grid, rows);
+  if (!localTab || libraryReady) clampScroll(grid, rows);
   int clickedCard = -1;
   int heldCard = -1;
-  if (interactive) {
+  if (interactive && (!localTab || libraryReady)) {
     const GridInputResult input =
         updateGridInput(map, grid, rows, visible, nowSec, ui::pagePressOwned());
     clickedCard = input.tappedCard;
@@ -1254,16 +1230,14 @@ void drawLibraryScreen(AppContext& context) {
   }
 
   // Card grid, clipped to the scroll viewport.
-  drawList->PushClipRect(ImVec2(static_cast<float>(grid.gridL), static_cast<float>(grid.gridT)),
-      ImVec2(static_cast<float>(grid.gridR), static_cast<float>(grid.gridB)), true);
+  drawList->pushClip(ui::Point(static_cast<float>(grid.gridL), static_cast<float>(grid.gridT)),
+      ui::Point(static_cast<float>(grid.gridR), static_cast<float>(grid.gridB)), true);
   if (localTab && !libraryReady) {
     const char* scanning = "正在扫描本地谱面...";
-    ImFont* font = ImGui::GetFont();
     const float textSize = map.px(16.0F);
-    const ImVec2 extent = font->CalcTextSizeA(textSize, FLT_MAX, 0.0F, scanning);
-    const ImVec2 centre((grid.gridL + grid.gridR) * 0.5F, (grid.gridT + grid.gridB) * 0.5F);
-    drawList->AddText(font, textSize,
-        ImVec2(centre.x - extent.x * 0.5F, centre.y - extent.y * 0.5F),
+    const ui::Point extent = ui::measureText(std::string_view(scanning), textSize);
+    const ui::Point centre((grid.gridL + grid.gridR) * 0.5F, (grid.gridT + grid.gridB) * 0.5F);
+    drawList->text({centre.x - extent.x * 0.5F, centre.y - extent.y * 0.5F}, textSize,
         ui::argb(ui::kTextSecondary), scanning);
   }
   for (std::size_t index = 0; index < visible.size(); ++index) {
@@ -1280,7 +1254,7 @@ void drawLibraryScreen(AppContext& context) {
     drawChartCard(map, context, *visible[index], x0, y0, x1, y1, context.manageMode, selected,
         nowSec);
   }
-  drawList->PopClipRect();
+  drawList->popClip();
 
   // Empty / loading state inside the panel. While the local index is still scanning the
   // placeholder above owns the panel; the empty-state label must not claim the library is
@@ -1355,7 +1329,6 @@ void drawLibraryScreen(AppContext& context) {
     drawDialog(map, context, onlinePageCount);
   }
 
-ui::endFullscreenWindow();
 
   // Actions are applied after the window closes so navigation does not disturb drawing.
   if (backPressed) {

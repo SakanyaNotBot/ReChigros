@@ -1,11 +1,15 @@
 #include "rechigros/audio/AudioEngine.hpp"
 #include "rechigros/audio/Decoder.hpp"
 #include "rechigros/audio/Mixer.hpp"
+#include "rechigros/audio/PlaybackTimeline.hpp"
+#include "rechigros/audio/OutputTiming.hpp"
+#include "rechigros/audio/EventQueue.hpp"
 #include "rechigros/audio/SkinSoundEffects.hpp"
 
 #include "rechigros/game/GameConstants.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -13,7 +17,10 @@
 #include <fstream>
 #include <iostream>
 #include "TestScratch.hpp"
+#include "AudioCodecFixtures.hpp"
+#include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -193,6 +200,74 @@ void testWavResampling() {
   require(std::abs(measuredFrequency - 300.0) < 8.0, "resampling preserves pitch");
 }
 
+void testCompressedDecoding() {
+  using rechigros::audio::Decoder;
+  using namespace rechigros::test::audio_fixtures;
+  struct Fixture {
+    const char* name;
+    std::span<const std::uint8_t> bytes;
+    double durationTolerance;
+  };
+  const Fixture fixtures[] = {
+      {"sine.ogg", kVorbis, 0.005},
+      {"sine.mp3", kMp3, 0.08},
+      {"sine.flac", kFlac, 0.005},
+  };
+  for (const auto& fixture : fixtures) {
+    const auto path = temporaryWavPath(fixture.name);
+    {
+      std::ofstream output{path, std::ios::binary | std::ios::trunc};
+      output.write(reinterpret_cast<const char*>(fixture.bytes.data()),
+          static_cast<std::streamsize>(fixture.bytes.size()));
+      require(output.good(), "write compressed audio fixture");
+    }
+    for (const std::uint32_t rate : {24000U, 44100U, 48000U}) {
+      const auto file = Decoder::decodeFile(path, rate);
+      const auto memory = Decoder::decodeMemory(fixture.bytes.data(), fixture.bytes.size(), rate);
+      require(!file.empty() && !memory.empty(), "compressed file and memory decode");
+      require(file.sampleRate() == rate && memory.sampleRate() == rate,
+          "compressed decoder honors the requested rate");
+      require(file.frameCount() == memory.frameCount(), "file and memory frame counts match");
+      require(std::abs(file.durationSeconds() - 0.25) < fixture.durationTolerance,
+          "compressed duration survives decoding and resampling");
+      const auto start = static_cast<std::int64_t>(rate * 0.09);
+      const auto count = static_cast<std::int64_t>(rate * 0.10);
+      require(file.frameCount() >= start + count, "compressed tone has enough PCM");
+      require(std::abs(measureFrequency(file.data() + start * 2, count, rate) - 440.0) < 12.0,
+          "compressed decoding preserves pitch");
+      const double level = rms(file.data() + start * 2, count);
+      require(level > 0.04 && level < 0.14, "compressed tone preserves audible energy");
+      for (std::int64_t frame = 0; frame < file.frameCount(); ++frame) {
+        const float left = file.data()[frame * 2];
+        const float right = file.data()[frame * 2 + 1];
+        require(std::isfinite(left) && std::isfinite(right), "compressed PCM is finite");
+        require(close(left, right, 1e-6), "mono compressed audio fills both stereo channels");
+        require(close(left, memory.data()[frame * 2], 1e-6)
+                && close(right, memory.data()[frame * 2 + 1], 1e-6),
+            "file and memory decoding produce the same PCM");
+      }
+    }
+    require(Decoder::decodeMemory(fixture.bytes.data(), 16, 48000).empty(),
+        "truncated compressed header is rejected");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+  }
+}
+
+void testWavMemoryAndBoundaries() {
+  using rechigros::audio::Decoder;
+  const auto wav = makeWav(makeSine(440.0F, 24000, 2400, 0.5F), 24000);
+  const auto memory = Decoder::decodeMemory(wav.data(), wav.size(), 48000);
+  require(!memory.empty() && memory.sampleRate() == 48000, "WAV memory resampling");
+  require(std::abs(memory.durationSeconds() - 0.1) < 0.002, "WAV memory duration");
+  require(Decoder::decodeMemory(wav.data(), wav.size(), 0).empty(),
+      "zero output sample rate is rejected");
+  require(Decoder::decodeMemory(wav.data(), 12, 48000).empty(), "truncated WAV header is rejected");
+  const auto empty = makeWav({}, 24000);
+  require(Decoder::decodeMemory(empty.data(), empty.size(), 48000).empty(),
+      "empty WAV contains no PCM");
+}
+
 void testMixerSumAndClamp() {
   using namespace rechigros::audio;
 
@@ -293,6 +368,142 @@ void testLoopWrap() {
   require(close(lastFrame.left, 1.0), "final frame holds without looping");
   const auto wrappedLastFrame = mixer::sampleMusic(ramp.data(), 3, 2.5, true);
   require(close(wrappedLastFrame.left, 0.5), "final frame interpolates to the start when looping");
+}
+
+void testPlaybackTimeline() {
+  using rechigros::audio::PlaybackTimeline;
+  for (const double rate : {44100.0, 48000.0}) {
+    const double secondsPerTick = 125.0 / 3.0 * 1.0e-9;
+    const double output = PlaybackTimeline::renderOutputFrame(5000.0, 100000000, 124000000,
+        secondsPerTick, rate, 1.001, 0.02);
+    require(close(output, 5000.0 + 0.98 * rate / 1.001),
+        "CoreAudio host ticks include rate scalar and downstream latency exactly once");
+    const double future = PlaybackTimeline::renderOutputFrame(5000.0, 100240000, 100000000,
+        secondsPerTick, rate, 1.0, 0.02);
+    require(close(future, 5000.0 - 0.03 * rate),
+        "a future CoreAudio render deadline is not treated as already audible");
+  }
+  require(!std::isfinite(PlaybackTimeline::renderOutputFrame(0, 1, 2, 1.0e-9, 48000, 0, 0)),
+      "an invalid CoreAudio rate scalar cannot poison the presentation clock");
+  require(close(PlaybackTimeline::extrapolateOutputFrame(2400.0, 10.025, 10.0, 48000.0), 1200.0),
+      "a future output timestamp is projected backwards to the frame audible now");
+  require(close(PlaybackTimeline::extrapolateOutputFrame(2205.0, 9.975, 10.0, 44100.0), 3307.5),
+      "a past output timestamp advances at the native sample rate");
+  for (const auto rate : {44100U, 48000U}) {
+    for (const auto period : {128U, 256U, 480U}) {
+      require(close(PlaybackTimeline::estimateOutputFrame(4096, period,
+              0.5 * period / rate, rate, 1024.0), 4096.0 + 0.5 * period - 1024.0),
+          "the fallback keeps the client prefetch separate from the device queue");
+      for (const auto speed : {0.5F, 1.0F, 2.0F}) {
+        PlaybackTimeline timeline;
+        double music = 0.0;
+        require(!timeline.position(0.0, 1, music), "an empty device timeline has no position");
+        for (unsigned index = 0; index < 20; ++index) {
+          timeline.publish(index * period, period, index * period * speed, speed, 1);
+        }
+        const double heard = 15.5 * period;
+        require(timeline.position(heard, 1, music) && close(music, heard * speed),
+            "the device position selects the heard callback rather than the newest mix");
+        require(close(music / rate, heard / rate * speed), "device frames preserve sample rate and speed");
+        timeline.publish(20 * period, period, 20 * period * speed, 0.0F, 1);
+        require(timeline.position(20.5 * period, 1, music) && close(music, 20 * period * speed),
+            "paused silence does not advance the music cursor");
+        timeline.publish(21 * period, period, 5.0 * rate, speed, 2);
+        require(timeline.position(20.0 * period, 2, music) && close(music, 5.0 * rate),
+            "a seek holds its new position until the new samples reach the output");
+        require(timeline.position(21.5 * period, 2, music)
+                && close(music, 5.0 * rate + 0.5 * period * speed),
+            "a seek resumes at the device's position inside the new callback");
+        require(!timeline.position(21.5 * period, 3, music), "device reopen rejects old stream generations");
+      }
+    }
+  }
+  PlaybackTimeline timeline;
+  for (std::size_t index = 0; index < PlaybackTimeline::kCapacity * 3; ++index) {
+    timeline.publish(index * 128, 128, static_cast<double>(index * 128), 1.0F, 1);
+  }
+  double music = 0.0;
+  const double position = static_cast<double>((PlaybackTimeline::kCapacity * 3 - 10) * 128 + 64);
+  require(timeline.position(position, 1, music) && music == position,
+      "the bounded output timeline survives ring-buffer wraparound");
+}
+
+void testOutputTiming() {
+  using namespace rechigros::audio;
+  for (const auto rate : {8000U, 22050U, 44100U, 48000U, 96000U, 192000U}) {
+    const auto frames = effectPollFrames(rate);
+    require(frames > 0 && static_cast<double>(frames) / rate <= 0.002,
+        "effect polling never adds more than two milliseconds of generated audio");
+  }
+  require(outputRefillFrames(1056, 480, 0) == 480,
+      "device capacity does not become an extra prefilled audio queue");
+  require(outputRefillFrames(1056, 480, 96) == 384,
+      "only the missing frames of the next period are generated");
+  require(outputRefillFrames(1056, 480, 600) == 0,
+      "buffered audio is consumed before more is generated");
+  require(outputRefillFrames(128, 480, 32) == 96,
+      "refill stays inside a smaller negotiated device buffer");
+  OutputBufferTuner tuner;
+  constexpr std::int64_t second = 1'000'000'000;
+  require(tuner.update(256, 4096, 4096, 0, 0, false) == 512,
+      "a stream starts with two native bursts");
+  require(tuner.update(256, 4096, 512, 80, second, false) == 512,
+      "cold-start underruns do not increase the gameplay buffer");
+  require(tuner.update(256, 4096, 512, 80, 2 * second, true) == 512,
+      "playback establishes a new underrun baseline");
+  require(tuner.update(256, 4096, 512, 81, 3 * second, true) == 768,
+      "an active underrun adds only one burst");
+  require(tuner.update(256, 4096, 768, 81, 4 * second, true) == 768,
+      "the enlarged buffer is retained until output stabilizes");
+  require(tuner.update(256, 4096, 768, 81, 5 * second, true) == 512,
+      "stable playback recovers the smaller buffer");
+  require(tuner.update(256, 4096, 512, 82, 6 * second, true) == 768,
+      "a later real underrun can still increase buffering");
+  require(tuner.update(256, 4096, 768, 82, 9 * second, true) == 768,
+      "an underrun after reduction establishes a stable floor instead of oscillating");
+  require(tuner.update(256, 4096, 768, 82, 10 * second, false) == 512,
+      "pause removes accumulated buffering");
+  tuner.reset();
+  require(tuner.update(512, 600, 0, 0, 0, true) == 600,
+      "native bursts are clamped to the actual capacity");
+  require(tuner.update(0, 600, 600, 1, second, true) == 600,
+      "invalid device sizes do not alter the buffer");
+}
+
+void testEffectQueue() {
+  using rechigros::audio::EventQueue;
+  struct Event { int type{}; const float* buffer{}; };
+  EventQueue<Event, 8> queue;
+  const float sample = 0.5F;
+  Event event;
+  for (int lap = 0; lap < 100; ++lap) {
+    for (int index = 0; index < 7; ++index) {
+      require(queue.push({index, &sample}), "simultaneous effects fit in the queue");
+    }
+    require(!queue.push({99, nullptr}), "a full effect queue does not block or overwrite");
+    for (int index = 0; index < 7; ++index) {
+      require(queue.pop(event) && event.type == index && event.buffer == &sample,
+          "effects preserve order and custom buffers across ring wraparound");
+    }
+    require(!queue.pop(event), "each effect is consumed exactly once");
+  }
+  queue.push({1, &sample});
+  queue.clear();
+  require(!queue.pop(event), "buffer replacement discards stale effect references");
+  require(queue.push({2, &sample}) && queue.pop(event) && event.type == 2,
+      "new effects are ready immediately after a queue reset");
+  std::atomic<bool> ordered{true};
+  std::thread producer([&] {
+    for (int index = 0; index < 100000; ++index) {
+      while (!queue.push({index, &sample})) std::this_thread::yield();
+    }
+  });
+  for (int index = 0; index < 100000; ++index) {
+    while (!queue.pop(event)) std::this_thread::yield();
+    if (event.type != index || event.buffer != &sample) ordered.store(false);
+  }
+  producer.join();
+  require(ordered.load(), "audio and input threads exchange complete ordered effects");
 }
 
 void testPlayheadInterpolation() {
@@ -454,6 +665,43 @@ void testResampleStereo() {
   require(mixer::resampleStereo(nullptr, 0, 48000, 44100).empty(), "null input resamples to nothing");
 }
 
+void testCachedPcmRateChange() {
+  using rechigros::audio::AudioBuffer;
+  for (const auto sourceRate : {44100U, 48000U, 96000U}) {
+    for (const auto targetRate : {44100U, 48000U, 96000U}) {
+      const auto source = makeSine(400.0F, sourceRate, sourceRate / 10, 0.4F);
+      AudioBuffer buffer{source, sourceRate};
+      const auto* original = buffer.data();
+      buffer.resample(sourceRate);
+      require(buffer.data() == original && buffer.frameCount() == sourceRate / 10,
+          "a cached bank at the negotiated rate is reused without copying");
+      buffer.resample(targetRate);
+      require(buffer.sampleRate() == targetRate
+              && close(buffer.durationSeconds(), 0.1, 1.0 / targetRate),
+          "a new output rate preserves the duration of prefetched PCM");
+      require(std::abs(measureFrequency(buffer.data(), buffer.frameCount(), targetRate) - 400.0) < 6.0,
+          "a new output rate preserves cached music and effect pitch");
+      require(std::abs(rms(buffer.data(), buffer.frameCount()) - 0.4 / std::sqrt(2.0)) < 0.002,
+          "a new output rate preserves the effect gain");
+      buffer.resample(sourceRate);
+      require(buffer.sampleRate() == sourceRate
+              && close(buffer.durationSeconds(), 0.1, 1.0 / sourceRate),
+          "returning to the original route preserves PCM duration");
+    }
+  }
+  AudioBuffer onset{std::vector<float>(960, 0.5F), 48000};
+  onset.resample(44100);
+  require(close(onset.data()[0], 0.5) && close(onset.data()[1], 0.5),
+      "cached effect conversion does not prepend silence");
+  const auto* samples = onset.data();
+  onset.resample(0);
+  require(onset.sampleRate() == 44100 && onset.data() == samples,
+      "a failed route negotiation leaves cached PCM intact");
+  AudioBuffer empty;
+  empty.resample(48000);
+  require(empty.empty() && empty.sampleRate() == 0, "an empty bank stays empty");
+}
+
 constexpr std::uint32_t kEffectRate = 48000;
 
 void writeEffectWav(const std::filesystem::path& path, float frequencyHz, float seconds) {
@@ -586,15 +834,21 @@ void testSoundEffectDiagnostics() {
 int main() {
   testWavDecoding();
   testWavResampling();
+  testCompressedDecoding();
+  testWavMemoryAndBoundaries();
   testMixerSumAndClamp();
   testGainAndSpeedClamping();
   testPlayheadAdvance();
   testLoopWrap();
+  testPlaybackTimeline();
+  testOutputTiming();
+  testEffectQueue();
   testPlayheadInterpolation();
   testLowPass();
   testSynthesizedTone();
   testDecoderRejectsInvalidInput();
   testResampleStereo();
+  testCachedPcmRateChange();
   testSkinSoundEffects();
   testSoundEffectDiagnostics();
 

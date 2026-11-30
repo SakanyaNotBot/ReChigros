@@ -2,7 +2,7 @@
 
 #include "rechigros/app/UiText.hpp"
 
-#include "imgui.h"
+#include "rechigros/app/Ui.hpp"
 
 #include <cstdint>
 #include <string_view>
@@ -30,10 +30,10 @@ void setInterfaceScale(float scale);
 
 struct Canvas {
   float scale{1.0F};
-  ImVec2 origin{};
-  ImVec2 viewport{};
-  [[nodiscard]] ImVec2 point(float x, float y) const {
-    return ImVec2(origin.x + x * scale, origin.y + y * scale);
+  ui::Point origin{};
+  ui::Point viewport{};
+  [[nodiscard]] ui::Point point(float x, float y) const {
+    return ui::Point(origin.x + x * scale, origin.y + y * scale);
   }
   [[nodiscard]] float units(float design) const { return design * scale; }
   // Density units to pixels.
@@ -57,8 +57,8 @@ struct Box {
 };
 
 struct PxRect {
-  ImVec2 min{};
-  ImVec2 max{};
+  ui::Point min{};
+  ui::Point max{};
 };
 
 [[nodiscard]] inline PxRect toPixels(const Canvas& c, const Box& box) {
@@ -66,17 +66,17 @@ struct PxRect {
 }
 
 // Colours are written as 0xAARRGGBB, matching the palette notation of the layout.
-[[nodiscard]] inline ImU32 argb(std::uint32_t value) {
-  return IM_COL32(static_cast<int>((value >> 16) & 0xFFU),
+[[nodiscard]] inline ui::Color argb(std::uint32_t value) {
+  return ui::color(static_cast<int>((value >> 16) & 0xFFU),
       static_cast<int>((value >> 8) & 0xFFU), static_cast<int>(value & 0xFFU),
       static_cast<int>((value >> 24) & 0xFFU));
 }
-[[nodiscard]] inline ImU32 fade(ImU32 color, float alpha) {
-  const int base = static_cast<int>((color >> IM_COL32_A_SHIFT) & 0xFFU);
+[[nodiscard]] inline ui::Color fade(ui::Color color, float alpha) {
+  const int base = static_cast<int>((color >> ui::kAlphaShift) & 0xFFU);
   const int applied = static_cast<int>(static_cast<float>(base) * alpha + 0.5F);
-  return (color & ~IM_COL32_A_MASK)
-      | (static_cast<ImU32>(applied <= 0 ? 0 : (applied >= 255 ? 255 : applied))
-          << IM_COL32_A_SHIFT);
+  return (color & ~ui::kAlphaMask)
+      | (static_cast<ui::Color>(applied <= 0 ? 0 : (applied >= 255 ? 255 : applied))
+          << ui::kAlphaShift);
 }
 // ---------------------------------------------------------------------------
 // Panels
@@ -86,25 +86,25 @@ struct PxRect {
 // a 15 degree leading-edge skew with an optional straight edge, a top-wider variant and a
 // bright accent strip along one edge.
 struct PanelStyle {
-  ImU32 fill{};
-  ImU32 stroke{};
+  ui::Color fill{};
+  ui::Color stroke{};
   float strokeWidthDp{1.0F};
   float skewDegrees{15.0F};
   bool straightLeft{};
   bool straightRight{};
   bool topWider{};
   int accentEdge{}; // 0 none, 1 left, 2 right
-  ImU32 accent{0xFFFFFFFFU};
+  ui::Color accent{0xFFFFFFFFU};
   float accentWidthDp{};
 };
 
-[[nodiscard]] PanelStyle glassPanel(ImU32 fill, ImU32 stroke);
-[[nodiscard]] PanelStyle rectPanel(ImU32 fill, ImU32 stroke);
+[[nodiscard]] PanelStyle glassPanel(ui::Color fill, ui::Color stroke);
+[[nodiscard]] PanelStyle rectPanel(ui::Color fill, ui::Color stroke);
 
-void drawPanelShape(ImDrawList* drawList, const Canvas& c, const Box& designBox,
+void drawPanelShape(ui::Paint* drawList, const Canvas& c, const Box& designBox,
     const PanelStyle& style);
 [[nodiscard]] bool panelContains(const Canvas& c, const Box& designBox, const PanelStyle& style,
-    ImVec2 screenPoint);
+    ui::Point screenPoint);
 
 // Invisible interactive area shaped like the panel. Returns true once per release inside after
 // a press that started inside the same shape.
@@ -141,7 +141,7 @@ enum class VAlign { Top, Middle, Bottom };
 struct TextStyle {
   float sizeDp{18.0F};
   bool bold{};
-  ImU32 color{0xFFFFFFFFU};
+  ui::Color color{0xFFFFFFFFU};
   HAlign align{HAlign::Left};
   VAlign valign{VAlign::Middle};
   bool fitWidth{true};
@@ -153,11 +153,11 @@ struct TextStyle {
 };
 
 // Draws one line of text inside the design box. Returns the advance width in design units.
-float drawLabel(ImDrawList* drawList, const Canvas& c, const Box& designBox, std::string_view text,
+float drawLabel(ui::Paint* drawList, const Canvas& c, const Box& designBox, std::string_view text,
     const TextStyle& style, double nowSec);
 // Line-box top-left variant for text placed by custom controls.
-void drawLabelLine(ImDrawList* drawList, const Canvas& c, ImVec2 designTopLeft,
-    std::string_view text, float sizeDp, bool bold, ImU32 color, ImVec2* measured = nullptr);
+void drawLabelLine(ui::Paint* drawList, const Canvas& c, ui::Point designTopLeft,
+    std::string_view text, float sizeDp, bool bold, ui::Color color, ui::Point* measured = nullptr);
 // Advance width of a single line, in design units.
 float labelWidth(const Canvas& c, std::string_view text, float sizeDp, bool bold);
 // Height of a one-line layout box, in design units (includes the font's vertical padding).
@@ -169,13 +169,13 @@ float labelLineHeight(const Canvas& c, float sizeDp);
 
 enum class ImageFit { Fill, FitCenter, CenterCrop, Center };
 
-void drawImage(ImDrawList* drawList, const PxRect& box, std::uint64_t texture, int textureWidth,
-    int textureHeight, ImageFit fit, ImU32 tint = 0xFFFFFFFFU);
+void drawImage(ui::Paint* drawList, const PxRect& box, std::uint64_t texture, int textureWidth,
+    int textureHeight, ImageFit fit, ui::Color tint = 0xFFFFFFFFU);
 
 // Skewed plate carrying a centred icon, the shape used by the corner actions.
-void drawIconPlate(ImDrawList* drawList, const Canvas& c, const Box& designBox,
+void drawIconPlate(ui::Paint* drawList, const Canvas& c, const Box& designBox,
     const PanelStyle& style, std::uint64_t texture, int textureWidth, int textureHeight,
-    float paddingXDp, float paddingYDp, float translateXDp, ImU32 tint = 0xFFFFFFFFU);
+    float paddingXDp, float paddingYDp, float translateXDp, ui::Color tint = 0xFFFFFFFFU);
 
 // ---------------------------------------------------------------------------
 // Motion
@@ -209,9 +209,9 @@ struct TabBarStyle {
   double startSec{0.0};
 };
 
-void drawTabBar(ImDrawList* drawList, const Canvas& c, const Box& designBox,
+void drawTabBar(ui::Paint* drawList, const Canvas& c, const Box& designBox,
     const TabBarStyle& style, double nowSec);
 // Index of the slice under a screen point, or -1 outside the strip.
-[[nodiscard]] int hitTabBar(const Canvas& c, const Box& designBox, ImVec2 screenPoint, int count);
+[[nodiscard]] int hitTabBar(const Canvas& c, const Box& designBox, ui::Point screenPoint, int count);
 
 } // namespace rechigros::app::ui

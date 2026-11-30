@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rechigros::render::asset {
@@ -59,8 +60,8 @@ public:
 
   // Starts decoding the named assets on worker threads. Decoding is pure computation on bytes and
   // is the expensive half of a texture load, so it runs beside whatever the caller does next; the
-  // upload still happens on the caller's thread, which owns the graphics context. A name that
-  // fails stays uncached and loadAsset decodes it again.
+  // upload still happens on the caller's thread, which owns the graphics context. Failed names
+  // stay settled until the caller starts a new load with retryFailedPrefetch().
   //
   // Split in two so the work can overlap a stage that does not load textures: begin, do that
   // stage, then await. Starting and waiting back to back is still correct, just not overlapped.
@@ -72,6 +73,8 @@ public:
   // Waits for a started prefetch. Every decoded image is then available to loadAsset, which only
   // has to upload it.
   void awaitPrefetchAssets();
+  void retryFailedPrefetch();
+  [[nodiscard]] std::size_t failedPrefetches() const;
   // A copy of the prefetched pixels, used by material crops before the texture upload consumes them.
   Image imageForFile(const std::filesystem::path& path);
   gl::Texture* loadAssetDeferred(const std::string& relativePath);
@@ -94,6 +97,14 @@ public:
   void clear() noexcept;
 
 private:
+  struct PrefetchRequest {
+    std::string key;
+    std::string asset;
+    std::filesystem::path file;
+  };
+  void beginPrefetch(std::vector<PrefetchRequest> requested);
+  [[nodiscard]] bool failed(const std::string& key) const;
+  void markFailed(const std::string& key);
   gl::Texture* store(const std::string& key, Image image, bool white);
 
   std::filesystem::path assetRoot_;
@@ -101,7 +112,9 @@ private:
   // prefetchAssets so the startup load only has to upload.
   std::unordered_map<std::string, Image> decoded_;
   std::vector<std::thread> prefetchThreads_;
-  std::mutex prefetchMutex_;
+  mutable std::mutex prefetchMutex_;
+  std::unordered_set<std::string> prefetching_;
+  std::unordered_set<std::string> failed_;
   std::atomic<std::size_t> prefetchPending_{0};
   struct DeferredUpload {
     Image image;

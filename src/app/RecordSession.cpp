@@ -139,17 +139,29 @@ float RecordSession::progress() const noexcept {
 }
 
 bool RecordSession::preparingAudio() const noexcept {
-  return state_ == State::Running
+  return state_ == State::Running && !finalizing()
       && encoder_.audioTrackState() == VideoEncoder::AudioTrackState::Preparing;
 }
 
-float RecordSession::audioProgress() const noexcept { return encoder_.audioTrackProgress(); }
+float RecordSession::audioProgress() const noexcept {
+  return finalizing() ? 1.0F : encoder_.audioTrackProgress();
+}
 
 bool RecordSession::start(AppContext& context, const Settings& settings, std::string& error) {
   if (state_ == State::Running) {
     error = "a recording is already running";
     return false;
   }
+  if (finalization_.valid()) {
+    if (finalization_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      error = "the previous recording is still finishing";
+      return false;
+    }
+    (void)finalization_.get();
+    releaseResources(context);
+  }
+  finalizationCancelled_.store(false);
+  captureReleased_ = false;
   if (context.renderer == nullptr) {
     error = "the renderer is not available";
     return false;
@@ -239,6 +251,7 @@ bool RecordSession::start(AppContext& context, const Settings& settings, std::st
   context.game.session.setViewport(viewport);
   if (!context.renderer->beginCapture(probe, context.game.chart.get(), resolution.width,
           resolution.height)) {
+    stopEncoderThread();
     encoder_.abort();
     state_ = State::Failed;
     error_ = "the offscreen render target could not be allocated";
@@ -253,11 +266,36 @@ bool RecordSession::start(AppContext& context, const Settings& settings, std::st
 
 bool RecordSession::step(AppContext& context) {
   if (state_ != State::Running) return false;
+  if (finalization_.valid()) {
+    if (finalization_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
+    auto result = finalization_.get();
+    releaseResources(context);
+    if (!result.success) {
+      error_ = std::move(result.error);
+      state_ = State::Failed;
+      discardIncompleteOutput();
+    } else {
+      if (!result.path.empty()) outputPath_ = std::move(result.path);
+      if (!result.error.empty()) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[record] video is complete; publishing failed: %s",
+            result.error.c_str());
+      }
+      state_ = State::Finished;
+      SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[record] finished %s frames=%d",
+          platform::pathToUtf8(outputPath_).c_str(), renderedFrames_);
+      reportTimings();
+    }
+    return false;
+  }
   if (!context.game.chart || context.renderer == nullptr) {
     state_ = State::Failed;
     error_ = "the chart went away while recording";
     return false;
   }
+  const auto hasQueueSpace = [&] {
+    std::lock_guard<std::mutex> guard(queueMutex_);
+    return frameQueue_.size() < kMaxQueuedFrames || encoderStop_ || !encoderError_.empty();
+  };
   const auto& resolutions = RecordSession::resolutions();
   const auto& resolution =
       resolutions[static_cast<std::size_t>(settings_.resolutionIndex)];
@@ -287,6 +325,7 @@ bool RecordSession::step(AppContext& context) {
       context.game.musicDurationSec > 0.05 ? context.game.musicDurationSec : chartEnd;
 
   for (int index = 0; index < kFramesPerStep && renderedFrames_ < totalFrames_; ++index) {
+    if (!hasQueueSpace()) return true;
     const int frame = renderedFrames_;
     // The recording covers the opening transition, the chart and the exit animation. Time is
     // derived from the frame number, not accumulated, so the video cannot drift.
@@ -465,7 +504,9 @@ bool RecordSession::step(AppContext& context) {
     // The last frame is still in its transfer; collect it before the encoder is told the stream
     // is over, otherwise the tail of the video is short by the frames the pipeline holds.
     if (encoderUsesPlanar_) {
-      while (context.renderer->takePendingCaptureFrame(framePixels_)) {
+      while (context.renderer->hasPendingCaptureFrame()) {
+        if (!hasQueueSpace()) return true;
+        if (!context.renderer->takePendingCaptureFrame(framePixels_)) break;
         if (!enqueueTimedFrame(framePixels_)) return false;
       }
       if (context.renderer->hasPendingCaptureFrame()) {
@@ -476,7 +517,7 @@ bool RecordSession::step(AppContext& context) {
       }
     }
     finish(context);
-    return false;
+    return state_ == State::Running;
   }
   return true;
 }
@@ -511,6 +552,12 @@ void RecordSession::reportTimings() const {
 }
 
 void RecordSession::cancel(AppContext& context) {
+  if (finalization_.valid()) {
+    finalizationCancelled_.store(true);
+    releaseCapture(context);
+    state_ = State::Cancelled;
+    return;
+  }
   // The reader is stopped first: it owns the queue the encoder thread is draining, and stopping
   // the encoder underneath it would leave the thread writing to a closed stream.
   stopEncoderThread();
@@ -525,37 +572,57 @@ void RecordSession::cancel(AppContext& context) {
 }
 
 void RecordSession::finish(AppContext& context) {
-  if (state_ != State::Running) return;
-  // Every queued frame has to be written before the container is closed, or the tail of the
-  // recording would be missing.
-  std::string error;
-  if (!drainEncoder(error)) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[record] drain failed: %s", error.c_str());
+  if (state_ != State::Running || finalization_.valid()) return;
+  // All readbacks are handed off before this point. GL resources stay on the UI thread;
+  // queue draining, codec completion and media publishing do not block that thread.
+  releaseCapture(context);
+  const auto output = outputPath_;
+  const auto audio = audioTrackPath_;
+  finalizationCancelled_.store(false);
+  try {
+    finalization_ = std::async(std::launch::async, [this, output, audio] {
+      struct Cleanup {
+        std::filesystem::path file, output;
+        bool completed{};
+        ~Cleanup() {
+          std::error_code ignored;
+          if (!file.empty()) std::filesystem::remove(file, ignored);
+          if (!completed && !output.empty()) std::filesystem::remove(output, ignored);
+        }
+      } cleanup{audio, output};
+      Finalization result;
+      result.path = output;
+      try {
+        if (!drainEncoder(result.error) || !encoder_.finish(result.error)) {
+          encoder_.abort();
+          return result;
+        }
+        cleanup.completed = true;
+        result.success = true;
+        if (!finalizationCancelled_.load()) {
+          const auto published = platform::publishMedia(output, "Movies");
+          if (!published.empty()) result.path = published;
+        }
+      } catch (const std::exception& exception) {
+        if (!result.success) {
+          stopEncoderThread();
+          encoder_.abort();
+        }
+        result.error = exception.what();
+      } catch (...) {
+        if (!result.success) {
+          stopEncoderThread();
+          encoder_.abort();
+        }
+        result.error = "the recording could not be finalized";
+      }
+      return result;
+    });
+  } catch (const std::exception& exception) {
+    error_ = exception.what();
     state_ = State::Failed;
-    error_ = error;
     failAndRelease(context);
-    return;
   }
-  if (!encoder_.finish(error)) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[record] finish failed: %s", error.c_str());
-    state_ = State::Failed;
-    error_ = error;
-    failAndRelease(context);
-    return;
-  }
-  // The shared video folder is where the player looks for the file, but a recent release does not
-  // allow writing it by path. A recording that landed in the staging folder is handed to the
-  // platform media service here, which also deletes the private copy; a published path becomes the
-  // reported one so the interface says where the video actually is.
-  const auto published = platform::publishMedia(outputPath_, "Movies");
-  if (!published.empty() && published != outputPath_) {
-    outputPath_ = published;
-  }
-  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[record] finished %s frames=%d",
-      platform::pathToUtf8(outputPath_).c_str(), renderedFrames_);
-  releaseResources(context);
-  state_ = State::Finished;
-  reportTimings();
 }
 
 void RecordSession::failAndRelease(AppContext& context) noexcept {
@@ -703,9 +770,14 @@ void RecordSession::stopEncoderThread() {
   encoderRunning_ = false;
 }
 
-void RecordSession::releaseResources(AppContext& context) noexcept {
-  if (context.renderer != nullptr) context.renderer->endCapture();
+void RecordSession::releaseCapture(AppContext& context) noexcept {
+  if (!captureReleased_ && context.renderer != nullptr) context.renderer->endCapture();
+  captureReleased_ = true;
   framePixels_.clear();
+}
+
+void RecordSession::releaseResources(AppContext& context) noexcept {
+  releaseCapture(context);
   // The raw sample file is only an input to the encoder; once the encode is over it would just be a
   // stray copy of the music next to the video.
   if (!audioTrackPath_.empty()) {

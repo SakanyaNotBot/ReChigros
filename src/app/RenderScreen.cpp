@@ -77,7 +77,7 @@ void startRender(AppContext& context, const RecordSession::Settings& settings) {
   }
 }
 
-void drawRowLabel(ImDrawList* drawList, const ui::Canvas& canvas, const Layout& layout, int row,
+void drawRowLabel(ui::Paint* drawList, const ui::Canvas& canvas, const Layout& layout, int row,
     std::string_view text) {
   ui::TextStyle style;
   style.sizeDp = 13.0F;
@@ -85,17 +85,17 @@ void drawRowLabel(ImDrawList* drawList, const ui::Canvas& canvas, const Layout& 
   const float y = layout.top + static_cast<float>(row) * kRowHeight;
   ui::drawLabel(drawList, canvas,
       ui::Box{layout.left, y, layout.left + kLabelWidth, y + kRowHeight - 4.0F}, text, style,
-      ImGui::GetTime());
+      ui::time());
 }
 
 // The plate behind a value: a dark field with a hairline border, which is what makes the column read
 // as a console list. Shared so an editable row and a clickable row look identical.
 void drawValuePlate(const ui::Canvas& canvas, const ui::Box& box, bool highlighted) {
-  const ImU32 fill = highlighted ? ui::rgba(0xFF1E3A5FU) : ui::rgba(0xFF161B22U);
-  ImGui::GetWindowDrawList()->AddRectFilled(canvas.point(box.x0, box.y0),
+  const ui::Color fill = highlighted ? ui::rgba(0xFF1E3A5FU) : ui::rgba(0xFF161B22U);
+  ui::paint()->fillRect(canvas.point(box.x0, box.y0),
       canvas.point(box.x1, box.y1), fill, 3.0F);
-  ImGui::GetWindowDrawList()->AddRect(canvas.point(box.x0, box.y0), canvas.point(box.x1, box.y1),
-      ui::rgba(0xFF30363DU), 3.0F, 0, 1.0F);
+  ui::drawRect(ui::paint(), canvas.point(box.x0, box.y0),
+      canvas.point(box.x1, box.y1), ui::rgba(0xFF30363DU), 3.0F);
 }
 
 // A value cell that looks like a console field: a dark plate with the value inside. Returns the
@@ -112,7 +112,7 @@ ui::Interaction valueCell(const char* id, const ui::Canvas& canvas, const Layout
   style.paddingLeftDp = 6.0F;
   style.paddingRightDp = 6.0F;
   style.ellipsize = true;
-  ui::drawLabel(ImGui::GetWindowDrawList(), canvas, box, value, style, ImGui::GetTime());
+  ui::drawLabel(ui::paint(), canvas, box, value, style, ui::time());
   return ui::panelInteraction(id, canvas, box, ui::rectPanel(0x00000000U, 0x00000000U));
 }
 
@@ -120,7 +120,7 @@ ui::Interaction valueCell(const char* id, const ui::Canvas& canvas, const Layout
 
 void drawRenderScreen(AppContext& context) {
   const ui::Canvas canvas = ui::canvas();
-  ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+  ui::Paint* drawList = ui::paint(ui::Layer::Background);
   RecordSession::Settings& settings = settingsState(context);
   if (auto picked = platform::takePickedDirectory()) {
     settings.outputDirectory = *picked;
@@ -128,8 +128,7 @@ void drawRenderScreen(AppContext& context) {
   const auto& resolutions = RecordSession::resolutions();
   const bool busy = context.recording.state() == RecordSession::State::Running;
 
-  ui::beginFullscreenWindow("##render");
-  drawList = ImGui::GetWindowDrawList();
+  drawList = ui::paint();
 
   Layout layout = pageLayout(canvas);
   drawRowLabel(drawList, canvas, layout, 0, "渲染设置");
@@ -205,25 +204,15 @@ void drawRenderScreen(AppContext& context) {
     style.paddingLeftDp = 6.0F;
     style.paddingRightDp = 6.0F;
     if (busy) {
-      ui::drawLabel(ImGui::GetWindowDrawList(), canvas, box, settings.fileName, style,
-          ImGui::GetTime());
+      ui::drawLabel(ui::paint(), canvas, box, settings.fileName, style,
+          ui::time());
     } else {
-      ImGui::SetCursorScreenPos(canvas.point(box.x0 + 4.0F, box.y0 + 1.0F));
-      ImGui::SetNextItemWidth(canvas.units(box.width() - 8.0F));
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.902F, 0.929F, 0.953F, 1.0F));
-      ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-      ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-          ImVec2(0.0F, std::max(0.0F, (canvas.units(box.height() - 4.0F) - ImGui::GetFontSize())
-                      * 0.5F)));
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0F);
       char buffer[256];
       std::snprintf(buffer, sizeof(buffer), "%s", settings.fileName.c_str());
-      if (ImGui::InputText("##render_file_name", buffer, sizeof(buffer))) {
-        settings.fileName = buffer;
-      }
-      ImGui::PopStyleVar(2);
-      ImGui::PopStyleColor(3);
+      const auto input = ui::textField("##render_file_name",
+          {canvas.point(box.x0 + 4.0F, box.y0 + 1.0F), canvas.point(box.x1 - 4.0F, box.y1 - 1.0F)},
+          buffer, sizeof(buffer), 20.0F, false, false, ui::rgba(0xFFE6EDF3U));
+      if (input.changed) settings.fileName = buffer;
       // An empty name would produce a file called ".mp4", so the field falls back to a fresh
       // timestamp as soon as it loses focus.
       if (settings.fileName.empty()) settings.fileName = RecordSession::defaultFileName();
@@ -245,25 +234,15 @@ void drawRenderScreen(AppContext& context) {
       style.color = ui::rgba(0xFFE6EDF3U);
       style.paddingLeftDp = 6.0F;
       style.paddingRightDp = 6.0F;
-      ui::drawLabel(ImGui::GetWindowDrawList(), canvas, box, settings.comboLabel, style,
-          ImGui::GetTime());
+      ui::drawLabel(ui::paint(), canvas, box, settings.comboLabel, style,
+          ui::time());
     } else {
-      ImGui::SetCursorScreenPos(canvas.point(box.x0 + 4.0F, box.y0 + 1.0F));
-      ImGui::SetNextItemWidth(canvas.units(box.width() - 8.0F));
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.902F, 0.929F, 0.953F, 1.0F));
-      ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-      ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
-      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-          ImVec2(0.0F, std::max(0.0F, (canvas.units(box.height() - 4.0F) - ImGui::GetFontSize())
-                      * 0.5F)));
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0F);
       char buffer[64];
       std::snprintf(buffer, sizeof(buffer), "%s", settings.comboLabel.c_str());
-      if (ImGui::InputText("##render_combo", buffer, sizeof(buffer))) {
-        settings.comboLabel = buffer;
-      }
-      ImGui::PopStyleVar(2);
-      ImGui::PopStyleColor(3);
+      const auto input = ui::textField("##render_combo",
+          {canvas.point(box.x0 + 4.0F, box.y0 + 1.0F), canvas.point(box.x1 - 4.0F, box.y1 - 1.0F)},
+          buffer, sizeof(buffer), 20.0F, false, false, ui::rgba(0xFFE6EDF3U));
+      if (input.changed) settings.comboLabel = buffer;
       // A run label is drawn in the HUD position, so an empty one leaves a blank readout and has
       // nothing to fall back on; the recorded run then carries the default word.
       if (settings.comboLabel.empty()) settings.comboLabel = "RECORD";
@@ -294,15 +273,15 @@ void drawRenderScreen(AppContext& context) {
   row += 1;
   const float actionY = layout.top + static_cast<float>(row) * kRowHeight;
   const ui::Box startBox{layout.left, actionY, layout.left + 160.0F, actionY + 34.0F};
-  ImGui::GetWindowDrawList()->AddRectFilled(canvas.point(startBox.x0, startBox.y0),
+  ui::paint()->fillRect(canvas.point(startBox.x0, startBox.y0),
       canvas.point(startBox.x1, startBox.y1),
       busy ? ui::rgba(0xFF24303FU) : ui::rgba(0xFF1F6FEBU), 4.0F);
   ui::TextStyle buttonStyle;
   buttonStyle.sizeDp = 14.0F;
   buttonStyle.bold = true;
   buttonStyle.align = ui::HAlign::Center;
-  ui::drawLabel(ImGui::GetWindowDrawList(), canvas, startBox, busy ? "渲染中" : "开始渲染",
-      buttonStyle, ImGui::GetTime());
+  ui::drawLabel(ui::paint(), canvas, startBox, busy ? "渲染中" : "开始渲染",
+      buttonStyle, ui::time());
   if (!busy && ui::panelInteraction("##render_start", canvas, startBox,
                         ui::rectPanel(0x00000000U, 0x00000000U))
                         .pressed) {
@@ -310,9 +289,9 @@ void drawRenderScreen(AppContext& context) {
   }
 
   const ui::Box backBox{startBox.x1 + 12.0F, actionY, startBox.x1 + 112.0F, actionY + 34.0F};
-  ImGui::GetWindowDrawList()->AddRectFilled(canvas.point(backBox.x0, backBox.y0),
+  ui::paint()->fillRect(canvas.point(backBox.x0, backBox.y0),
       canvas.point(backBox.x1, backBox.y1), ui::rgba(0xFF21262DU), 4.0F);
-  ui::drawLabel(ImGui::GetWindowDrawList(), canvas, backBox, "返回", buttonStyle, ImGui::GetTime());
+  ui::drawLabel(ui::paint(), canvas, backBox, "返回", buttonStyle, ui::time());
   if (ui::panelInteraction("##render_back", canvas, backBox,
           ui::rectPanel(0x00000000U, 0x00000000U))
           .pressed
@@ -320,7 +299,6 @@ void drawRenderScreen(AppContext& context) {
     navigateTo(context, context.renderReturn);
   }
 
-  ui::endFullscreenWindow();
 }
 
 bool updateRecording(AppContext& context) {
@@ -351,18 +329,17 @@ void drawRecordingProgress(AppContext& context) {
   // Submitting it with none open makes the toolkit create its own fallback window, which then
   // shows up as a stray panel over the recording.
   // The settings page owns focus when the run starts, so explicitly raise this window above it.
-  ImGui::SetNextWindowFocus();
-  ui::beginFullscreenWindow("##recording_progress", true);
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+  ui::Paint* drawList = ui::paint();
   // The window rectangle in draw-list coordinates: the draw list spans the whole window, so this
   // does not go through the canvas at all.
-  const ImVec2 windowSize = ImGui::GetIO().DisplaySize;
+  const ui::Point windowSize = ui::metrics().size;
   // The full-screen window starts at the viewport's work position, which is not necessarily the
   // draw list origin, so the rectangle is measured against the window's own top-left.
-  const ImVec2 windowOrigin = ImGui::GetWindowPos();
+  const ui::Point windowOrigin = ui::Point{};
   const ui::PxRect full{windowOrigin,
-      ImVec2(windowOrigin.x + windowSize.x, windowOrigin.y + windowSize.y)};
-  drawList->AddRectFilled(full.min, full.max, ui::rgba(0xC0080B10U));
+      ui::Point(windowOrigin.x + windowSize.x, windowOrigin.y + windowSize.y)};
+  drawList->fillRect(full.min, full.max, ui::rgba(0xC0080B10U));
 
   constexpr float kPanelWidth = 420.0F;
   constexpr float kPanelHeight = 118.0F;
@@ -376,7 +353,7 @@ void drawRecordingProgress(AppContext& context) {
   const float x0 = std::round(full.min.x + (viewWidth - panelWidthPixels) * 0.5F);
   const float y0 = std::round(full.min.y + (viewHeight - panelHeightPixels) * 0.5F);
   const auto fillPixels = [&](float bx, float by, float bw, float bh, std::uint32_t colour) {
-    drawList->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), ui::rgba(colour), 4.0F);
+    drawList->fillRect(ui::Point(bx, by), ui::Point(bx + bw, by + bh), ui::rgba(colour), 4.0F);
   };
   const auto designBox = [&](float bx, float by, float bw, float bh) {
     return ui::Box{(bx - canvas.origin.x) / canvas.scale, (by - canvas.origin.y) / canvas.scale,
@@ -392,7 +369,7 @@ void drawRecordingProgress(AppContext& context) {
   ui::drawLabel(drawList, canvas,
       designBox(x0 + pad, y0 + canvas.units(14.0F), panelWidth - pad * 2.0F,
           canvas.units(26.0F)),
-      "正在渲染", title, ImGui::GetTime());
+      "正在渲染", title, ui::time());
 
   const float barY = y0 + canvas.units(50.0F);
   const float barHeight = canvas.units(16.0F);
@@ -407,7 +384,9 @@ void drawRecordingProgress(AppContext& context) {
   }
 
   char status[128];
-  if (preparingAudio) {
+  if (recording.finalizing()) {
+    std::snprintf(status, sizeof(status), "正在完成录像");
+  } else if (preparingAudio) {
     std::snprintf(status, sizeof(status), "正在编码音频  %d%%",
         static_cast<int>(progress * 100.0F));
   } else {
@@ -420,7 +399,7 @@ void drawRecordingProgress(AppContext& context) {
   ui::drawLabel(drawList, canvas,
       designBox(x0 + pad, y0 + canvas.units(70.0F), panelWidth - pad * 2.0F,
           canvas.units(20.0F)),
-      status, detail, ImGui::GetTime());
+      status, detail, ui::time());
 
   const float cancelX = x0 + pad;
   const float cancelY = y0 + panelHeight - canvas.units(34.0F);
@@ -432,13 +411,13 @@ void drawRecordingProgress(AppContext& context) {
   cancelText.align = ui::HAlign::Center;
   ui::drawLabel(drawList, canvas,
       designBox(cancelX, cancelY, cancelWidth, cancelHeight), "取消", cancelText,
-      ImGui::GetTime());
+      ui::time());
   const bool cancelPressed =
       ui::panelInteraction("##render_cancel", canvas,
           designBox(cancelX, cancelY, cancelWidth, cancelHeight),
           ui::rectPanel(0x00000000U, 0x00000000U))
           .pressed;
-  ui::endFullscreenWindow();
+
   if (cancelPressed) {
     recording.cancel(context);
     notify(context, "已取消渲染");

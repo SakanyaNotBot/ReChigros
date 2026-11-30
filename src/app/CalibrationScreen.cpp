@@ -7,7 +7,7 @@
 
 #include "rechigros/audio/AudioEngine.hpp"
 
-#include <imgui.h>
+#include "rechigros/app/Ui.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -66,8 +66,8 @@ Metrics metrics() {
   return result;
 }
 
-void drawTextPx(ImDrawList* drawList, const Metrics& m, float left, float centerY, float width,
-    float sizeDp, bool bold, ImU32 color, const std::string& text,
+void drawTextPx(ui::Paint* drawList, const Metrics& m, float left, float centerY, float width,
+    float sizeDp, bool bold, ui::Color color, const std::string& text,
     ui::HAlign align = ui::HAlign::Left) {
   if (drawList == nullptr || text.empty() || width <= 0.0F) return;
   // Platform text views measure a little taller than the bare font metrics; use the same
@@ -181,6 +181,7 @@ struct TouchMarker {
 
 struct StageState {
   bool wasBeforeHit{};
+  bool wasBeforeSound{};
   double previousLoopTime{-1.0};
   float lastNoteY{};
   // Height of the tap marker for this frame. It follows the marker progress alone, so it stays
@@ -207,6 +208,7 @@ StageState& stageState() {
 void resetStage() {
   StageState& state = stageState();
   state.wasBeforeHit = false;
+  state.wasBeforeSound = false;
   state.previousLoopTime = -1.0;
   state.lastNoteY = 0.0F;
   state.markerY = 0.0F;
@@ -271,19 +273,18 @@ PanelLayout panelLayout(const Metrics& m) {
 
 // Small helper mirroring the immediate-mode pointer handling used elsewhere on the screens.
 struct PointerSnapshot {
-  ImVec2 position{};
+  ui::Point position{};
   bool down{};
   bool clicked{};
   bool released{};
 };
 
 PointerSnapshot pointerSnapshot() {
-  const ImGuiIO& io = ImGui::GetIO();
   PointerSnapshot snapshot;
-  snapshot.position = io.MousePos;
-  snapshot.down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
-  snapshot.clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-  snapshot.released = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+  snapshot.position = ui::input().pointer;
+  snapshot.down = ui::input().down;
+  snapshot.clicked = ui::input().pressed;
+  snapshot.released = ui::input().released;
   return snapshot;
 }
 
@@ -296,14 +297,17 @@ PanelPointer& panelPointer() {
   return pointer;
 }
 
-bool contains(ImVec2 point, float x0, float y0, float x1, float y1) {
+bool contains(ui::Point point, float x0, float y0, float x1, float y1) {
   return point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1;
 }
 
 bool buttonPressed(const char* key, float x0, float y0, float x1, float y1) {
   PanelPointer& pointer = panelPointer();
   const PointerSnapshot snapshot = pointerSnapshot();
+  const auto control = ui::control(key, {{x0, y0}, {x1, y1}});
   const bool inside = contains(snapshot.position, x0, y0, x1, y1);
+  if (control.pressed && snapshot.clicked && snapshot.released && inside
+      && pointer.activeKey.empty()) return true;
   if (snapshot.clicked && inside && pointer.activeKey.empty()) {
     pointer.activeKey = key;
     return false;
@@ -315,13 +319,13 @@ bool buttonPressed(const char* key, float x0, float y0, float x1, float y1) {
   return false;
 }
 
-void drawRoundedButton(ImDrawList* drawList, const Metrics& m, float x, float y, float width,
+void drawRoundedButton(ui::Paint* drawList, const Metrics& m, float x, float y, float width,
     float height, const std::string& label) {
   const float radius = m.dp(8.0F);
-  drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + width, y + height), ui::argb(0xFF263343U),
+  drawList->fillRect(ui::Point(x, y), ui::Point(x + width, y + height), ui::argb(0xFF263343U),
       radius);
-  drawList->AddRect(ImVec2(x, y), ImVec2(x + width, y + height), ui::argb(0xFF4A5A6EU), radius, 0,
-      std::max(1.0F, m.dp(1.0F)));
+  ui::drawRect(drawList, ui::Point(x, y), ui::Point(x + width, y + height),
+      ui::argb(0xFF4A5A6EU), radius, std::max(1.0F, m.dp(1.0F)));
   const float centerY = y + height * 0.5F;
   drawTextPx(drawList, m, x, centerY, width, 14.0F, true, ui::argb(0xFFF3F7FBU), label,
       ui::HAlign::Center);
@@ -329,7 +333,7 @@ void drawRoundedButton(ImDrawList* drawList, const Metrics& m, float x, float y,
 
 // Material slider: rounded track with the active part in the accent colour and a circular
 // thumb with a translucent halo.
-void drawSlider(ImDrawList* drawList, const Metrics& m, float x, float y, float width,
+void drawSlider(ui::Paint* drawList, const Metrics& m, float x, float y, float width,
     float height, float value, float from, float to) {
   const float trackHeight = std::max(2.0F, m.dp(4.0F));
   const float trackLeft = x + m.dp(10.0F);
@@ -339,17 +343,17 @@ void drawSlider(ImDrawList* drawList, const Metrics& m, float x, float y, float 
   const float thumbRadius = m.dp(10.0F);
   const float thumbX = trackLeft + (trackRight - trackLeft) * fraction;
   const float radius = trackHeight * 0.5F;
-  drawList->AddRectFilled(ImVec2(trackLeft, centerY - radius),
-      ImVec2(trackRight, centerY + radius), ui::argb(0x3DFFFFFFU), radius);
-  drawList->AddRectFilled(ImVec2(trackLeft, centerY - radius), ImVec2(thumbX, centerY + radius),
+  drawList->fillRect(ui::Point(trackLeft, centerY - radius),
+      ui::Point(trackRight, centerY + radius), ui::argb(0x3DFFFFFFU), radius);
+  drawList->fillRect(ui::Point(trackLeft, centerY - radius), ui::Point(thumbX, centerY + radius),
       ui::argb(0xFF56D6C9U), radius);
-  drawList->AddCircleFilled(ImVec2(thumbX, centerY), thumbRadius * 2.0F,
+  drawList->circle(ui::Point(thumbX, centerY), thumbRadius * 2.0F,
       ui::argb(0x1F56D6C9U), 32);
-  drawList->AddCircleFilled(ImVec2(thumbX, centerY), thumbRadius, ui::argb(0xFF56D6C9U), 32);
+  drawList->circle(ui::Point(thumbX, centerY), thumbRadius, ui::argb(0xFF56D6C9U), 32);
 }
 
 // One frame of the reference hit effect atlas plus its square particles.
-void drawHitEffects(const Metrics& m, ImDrawList* drawList, float stageWidth, float noteWidth,
+void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, float noteWidth,
     double nowSec) {
   StageState& state = stageState();
   const float effectSize = noteWidth * 1.375F * 1.12F;
@@ -384,12 +388,12 @@ void drawHitEffects(const Metrics& m, ImDrawList* drawList, float stageWidth, fl
             / static_cast<float>(state.hitFxWidth);
         const float v1 = static_cast<float>(row * frameHeight + frameHeight - 1)
             / static_cast<float>(state.hitFxHeight);
-        const ImU32 tint = IM_COL32(255, 236, 160,
+        const ui::Color tint = ui::color(255, 236, 160,
             static_cast<int>(std::lround(kPerfectAlpha * 255.0F)));
-        drawList->AddImage(static_cast<ImTextureID>(state.hitFxTexture),
-            ImVec2(iterator->x - effectSize * 0.5F, iterator->y - effectSize * 0.5F),
-            ImVec2(iterator->x + effectSize * 0.5F, iterator->y + effectSize * 0.5F),
-            ImVec2(u0, v0), ImVec2(u1, v1), tint);
+        drawList->image(static_cast<std::uint64_t>(state.hitFxTexture),
+            ui::Point(iterator->x - effectSize * 0.5F, iterator->y - effectSize * 0.5F),
+            ui::Point(iterator->x + effectSize * 0.5F, iterator->y + effectSize * 0.5F),
+            ui::Point(u0, v0), ui::Point(u1, v1), tint);
       }
     }
 
@@ -397,7 +401,7 @@ void drawHitEffects(const Metrics& m, ImDrawList* drawList, float stageWidth, fl
     const float alpha = 1.0F - p;
     const float size = baseParticleSize
         * ((((0.2078F * p - 1.6524F) * p) + 1.6399F) * p + 0.4988F);
-    const ImU32 particleColor = IM_COL32(255, 236, 160,
+    const ui::Color particleColor = ui::color(255, 236, 160,
         static_cast<int>(std::lround(std::clamp(alpha, 0.0F, 1.0F) * 255.0F)));
     for (int index = 0; index < 4; ++index) {
       const float particleRadius = particleScale * iterator->radiusBase[index] * k;
@@ -405,14 +409,14 @@ void drawHitEffects(const Metrics& m, ImDrawList* drawList, float stageWidth, fl
           / 180.0;
       const float px = iterator->x + static_cast<float>(particleRadius * std::cos(radians));
       const float py = iterator->y + static_cast<float>(particleRadius * std::sin(radians));
-      drawList->AddRectFilled(ImVec2(px - size * 0.5F, py - size * 0.5F),
-          ImVec2(px + size * 0.5F, py + size * 0.5F), particleColor);
+      drawList->fillRect(ui::Point(px - size * 0.5F, py - size * 0.5F),
+          ui::Point(px + size * 0.5F, py + size * 0.5F), particleColor);
     }
     ++iterator;
   }
 }
 
-void drawTouchMarkers(const Metrics& m, ImDrawList* drawList, float centerX, float lineWidth,
+void drawTouchMarkers(const Metrics& m, ui::Paint* drawList, float centerX, float lineWidth,
     double nowSec) {
   StageState& state = stageState();
   const float halfThickness = 1.0F * m.density;
@@ -424,24 +428,24 @@ void drawTouchMarkers(const Metrics& m, ImDrawList* drawList, float centerX, flo
     }
     const float clamped = std::max(0.0F, progress);
     const float alpha = 1.0F - clamped;
-    const ImU32 color = IM_COL32(255, 255, 255,
+    const ui::Color color = ui::color(255, 255, 255,
         static_cast<int>(std::lround(255.0F * std::clamp(alpha, 0.0F, 1.0F))));
     const float half = lineWidth * 0.5F * clamped;
-    drawList->AddRectFilled(ImVec2(centerX - half, iterator->y - halfThickness),
-        ImVec2(centerX + half, iterator->y + halfThickness), color);
+    drawList->fillRect(ui::Point(centerX - half, iterator->y - halfThickness),
+        ui::Point(centerX + half, iterator->y + halfThickness), color);
     ++iterator;
   }
 }
 
 void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, double nowSec) {
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
   StageState& state = stageState();
 
   // Vertical gradient backdrop of the reference stage.
-  drawList->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(m.width, m.height * 0.5F),
+  drawList->fillGradient(ui::Point(0.0F, 0.0F), ui::Point(m.width, m.height * 0.5F),
       ui::argb(0xFF10131AU), ui::argb(0xFF10131AU), ui::argb(0xFF151A23U),
       ui::argb(0xFF151A23U));
-  drawList->AddRectFilledMultiColor(ImVec2(0.0F, m.height * 0.5F), ImVec2(m.width, m.height),
+  drawList->fillGradient(ui::Point(0.0F, m.height * 0.5F), ui::Point(m.width, m.height),
       ui::argb(0xFF151A23U), ui::argb(0xFF151A23U), ui::argb(0xFF0D1016U),
       ui::argb(0xFF0D1016U));
 
@@ -455,10 +459,16 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
       : 0.36F;
   const float noteHeight = noteWidth * noteAspect;
 
-  const double playhead = context.audio != nullptr ? context.audio->cursorSeconds() : 0.0;
-  const double loopTime =
-      wrapLoop(playhead - static_cast<double>(context.calibration.offsetMs) / 1000.0);
+  const auto position = context.audio != nullptr
+      ? context.audio->playbackPosition() : audio::AudioEngine::PlaybackPosition{};
+  const double offset = static_cast<double>(context.calibration.offsetMs) / 1000.0;
+  const double loopTime = wrapLoop(position.audibleSec - offset);
   const double progress = noteDrawProgress(loopTime);
+  const bool beforeSound = std::isfinite(noteDrawProgress(wrapLoop(position.generatedSec - offset)));
+  if (state.wasBeforeSound && !beforeSound && context.audio != nullptr) {
+    context.audio->triggerSoundEffect(1);
+  }
+  state.wasBeforeSound = beforeSound;
 
   // The tap marker sits at the position the note would occupy at the marker progress. That
   // position is recorded every frame, before and independently of the drawing branch, so input
@@ -472,27 +482,26 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
   }
 
   // Judgement line; the reference draws it in the AP indicator colour when that is enabled.
-  const ImU32 lineColor = context.settings.apfcIndicator ? ui::argb(kApIndicatorColor)
-                                                         : IM_COL32(255, 255, 255, 255);
-  drawList->AddRectFilled(ImVec2(centerX - lineHalf, lineY - m.dp(2.0F)),
-      ImVec2(centerX + lineHalf, lineY + m.dp(2.0F)), lineColor);
+  const ui::Color lineColor = context.settings.apfcIndicator ? ui::argb(kApIndicatorColor)
+                                                         : ui::color(255, 255, 255, 255);
+  drawList->fillRect(ui::Point(centerX - lineHalf, lineY - m.dp(2.0F)),
+      ui::Point(centerX + lineHalf, lineY + m.dp(2.0F)), lineColor);
 
   if (std::isfinite(progress)) {
     const float y = lineY * static_cast<float>(progress);
     state.lastNoteY = y;
     if (state.noteTexture != 0) {
-      drawList->AddImage(static_cast<ImTextureID>(state.noteTexture),
-          ImVec2(centerX - noteWidth * 0.5F, y - noteHeight * 0.5F),
-          ImVec2(centerX + noteWidth * 0.5F, y + noteHeight * 0.5F));
+      drawList->image(static_cast<std::uint64_t>(state.noteTexture),
+          ui::Point(centerX - noteWidth * 0.5F, y - noteHeight * 0.5F),
+          ui::Point(centerX + noteWidth * 0.5F, y + noteHeight * 0.5F));
     } else {
-      drawList->AddRectFilled(ImVec2(centerX - noteWidth * 0.5F, y - noteHeight * 0.5F),
-          ImVec2(centerX + noteWidth * 0.5F, y + noteHeight * 0.5F), ui::argb(0xFF56D6C9U),
+      drawList->fillRect(ui::Point(centerX - noteWidth * 0.5F, y - noteHeight * 0.5F),
+          ui::Point(centerX + noteWidth * 0.5F, y + noteHeight * 0.5F), ui::argb(0xFF56D6C9U),
           noteHeight * 0.5F);
     }
     state.wasBeforeHit = true;
   } else {
     if (state.wasBeforeHit) {
-      if (context.audio != nullptr) context.audio->triggerSoundEffect(1);
       HitEffect effect;
       effect.x = centerX;
       effect.y = lineY;
@@ -524,11 +533,11 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
 }
 
 void drawPanel(AppContext& context, const Metrics& m, const PanelLayout& panel, double nowSec) {
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
   PanelPointer& pointer = panelPointer();
 
   // Panel surface.
-  drawList->AddRectFilled(ImVec2(panel.x, 0.0F), ImVec2(m.width, m.height),
+  drawList->fillRect(ui::Point(panel.x, 0.0F), ui::Point(m.width, m.height),
       ui::argb(0xCC1B222DU));
 
   const float contentX = panel.x + panel.paddingX;
@@ -666,7 +675,7 @@ void prepareCalibrationScreen(AppContext& context) {
   };
   static PreparedGlyphs prepared;
   const auto texture = ui::fontCache().textureId();
-  const float framebuffer = ImGui::GetIO().DisplayFramebufferScale.x;
+  const float framebuffer = ui::metrics().framebufferScale.x;
   if (texture == 0) return;
   if (prepared.density != m.density || prepared.framebufferScale != framebuffer
       || prepared.texture != texture) {
@@ -703,7 +712,7 @@ void prepareCalibrationScreen(AppContext& context) {
 
 void drawCalibrationScreen(AppContext& context) {
   const Metrics m = metrics();
-  ui::beginFullscreenWindow("##calibration");
+
   StageState& state = stageState();
 
   // Load the calibration loop on the first frame. A missing audio device still draws one
@@ -762,18 +771,18 @@ void drawCalibrationScreen(AppContext& context) {
   if (loadFailed) {
     // One frame of the stage and the panel surface, then report and return to the caller.
     drawStage(context, m, panel, context.nowSec);
-    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(panel.x, 0.0F), ImVec2(m.width, m.height),
+    ui::paint()->fillRect(ui::Point(panel.x, 0.0F), ui::Point(m.width, m.height),
         ui::argb(0xCC1B222DU));
-    ui::endFullscreenWindow();
+
     notify(context, "校准音频加载失败");
     exitCalibration(context, false);
     return;
   }
 
   // The reference activity finishes with the current offset on the system back gesture.
-  if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+  if (ui::keyPressed(SDLK_ESCAPE)) {
     exitCalibration(context, true);
-    ui::endFullscreenWindow();
+
     return;
   }
 
@@ -793,9 +802,8 @@ void drawCalibrationScreen(AppContext& context) {
   drawStage(context, m, panel, context.nowSec);
   drawPanel(context, m, panel, context.nowSec);
 
-  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) panelPointer().activeKey.clear();
+  if (!ui::input().down) panelPointer().activeKey.clear();
 
-  ui::endFullscreenWindow();
 }
 
 void exitCalibration(AppContext& context, bool apply) {

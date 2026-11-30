@@ -1,7 +1,7 @@
 plugins { id 'com.android.application' }
 
 def projectRoot = file('../../..')
-def sdlRoot = new File(projectRoot, 'third_party/SDL3')
+def sdlRoot = new File(projectRoot, 'third_party/SDL3-3.4.20')
 def releaseKeystore = System.getenv('RECHIGROS_KEYSTORE')
 
 android {
@@ -31,6 +31,7 @@ android {
             cmake {
                 cppFlags '-std=c++20', '-O2', '-fexceptions', '-frtti'
                 arguments '-DRECHIGROS_BUILD_TESTS=OFF',
+                          '-DRECHIGROS_WITH_OMVC=ON',
                           "-DRECHIGROS_SDL_SOURCE=${sdlRoot.absolutePath.replace('\\', '/')}",
                           '-DANDROID_STL=c++_shared'
             }
@@ -39,7 +40,13 @@ android {
     }
 
     externalNativeBuild {
-        cmake { path projectRoot.toPath().resolve('CMakeLists.txt').toFile(); version '3.22.1' }
+        cmake {
+            path projectRoot.toPath().resolve('CMakeLists.txt').toFile()
+            version '3.22.1'
+            if (project.hasProperty('rechigrosNativeBuildDir')) {
+                buildStagingDirectory file(project.property('rechigrosNativeBuildDir'))
+            }
+        }
     }
     testBuildType 'release'
     sourceSets {

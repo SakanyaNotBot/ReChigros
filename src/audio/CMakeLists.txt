@@ -1,5 +1,7 @@
 set(RECHIGROS_AUDIO_SOURCES
   AudioEngine.cpp
+  DevicePlaybackClock.cpp
+  DeviceOutput.cpp
   Decoder.cpp
   SkinSoundEffects.cpp)
 if(IOS)
@@ -17,6 +19,11 @@ target_link_libraries(rechigros_audio PUBLIC miniaudio_headers rechigros_platfor
 target_compile_features(rechigros_audio PUBLIC cxx_std_20)
 
 if(APPLE)
+  target_sources(rechigros_audio PRIVATE CoreAudioClock.cpp)
+  if(NOT IOS)
+    find_library(RECHIGROS_AUDIOUNIT_FRAMEWORK AudioUnit REQUIRED)
+    target_link_libraries(rechigros_audio PUBLIC "${RECHIGROS_AUDIOUNIT_FRAMEWORK}")
+  endif()
   # miniaudio talks to the system audio frameworks directly.
   find_library(RECHIGROS_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
   find_library(RECHIGROS_COREAUDIO_FRAMEWORK CoreAudio REQUIRED)
@@ -35,6 +42,8 @@ if(APPLE)
 endif()
 
 if(ANDROID)
+  # Preserve AAudio on API 26 and keep the burst-aligned period hints used by openDevice().
+  target_compile_definitions(miniaudio_headers INTERFACE MA_AAUDIO_MIN_ANDROID_SDK_VERSION=26)
   # The device-setup diagnostic goes to logcat.
   target_link_libraries(rechigros_audio PUBLIC log)
 endif()

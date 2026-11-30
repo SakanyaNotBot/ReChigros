@@ -51,6 +51,7 @@
 #include <SDL3/SDL_log.h>
 
 #include <algorithm>
+#include <unordered_map>
 #include <chrono>
 #include <fstream>
 #include <sstream>
@@ -335,6 +336,7 @@ struct GameRenderer::Impl {
   // Fully resolved material values from the built-in pack and the selected skin layer.
   skin::ResolvedMaterials skinMaterials;
   std::filesystem::path skinDirectory;
+  std::unordered_map<std::string, std::filesystem::path> deferredSkinFiles;
   bool materialsLoaded{};
   bool useChartBackground{};
   std::filesystem::path backgroundPath;
@@ -457,6 +459,7 @@ struct GameRenderer::Impl {
 
 void GameRenderer::Impl::loadGameplayTextures() {
   textures.cancelDeferredUploads();
+  deferredSkinFiles.clear();
   if (!useChartBackground) {
     defaultBackground = textures.loadAsset("res/background.jpg");
     if (defaultBackground != nullptr) background = defaultBackground;
@@ -641,9 +644,10 @@ gl::Texture* GameRenderer::Impl::loadSkinAwareTexture(
 gl::Texture* GameRenderer::Impl::loadSkinAwareTextureDeferred(
     const char* fileName, const char* assetFallback) {
   if (!skinDirectory.empty()) {
-    const auto skinPath = skin::resolveSkinFile(skinDirectory, fileName);
-    if (!skinPath.empty()) {
-      if (gl::Texture* texture = textures.loadFileDeferred(skinPath)) return texture;
+    auto [entry, inserted] = deferredSkinFiles.try_emplace(fileName);
+    if (inserted) entry->second = skin::resolveSkinFile(skinDirectory, fileName);
+    if (!entry->second.empty()) {
+      if (gl::Texture* texture = textures.loadFileDeferred(entry->second)) return texture;
     }
   }
   if (assetFallback == nullptr) return nullptr;
@@ -984,7 +988,21 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     }
     const auto& frame = lineFrames[static_cast<std::size_t>(lineIndex)];
     if (!frame.valid || (frame.hideLine && !reveal.hiddenObjects)) continue;
-    const bool backdropLine = line.isCover || !line.texture.empty() || frame.hasTextEvents;
+    gl::Texture* lineTexture = nullptr;
+    if (!frame.hasTextEvents && !line.texture.empty()) {
+      const auto path = platform::pathFromUtf8(line.texture);
+      auto* animated = (line.textureIsGif || asset::TextureCache::isGifPath(path))
+          ? textures.loadGifFile(path) : nullptr;
+      lineTexture = animated != nullptr
+          ? &animated->frameAt(std::isfinite(frame.gifPosition)
+                  ? animated->frameForPosition(frame.gifPosition)
+                  : animated->frameForTime(input.visualTimeSec))
+          : textures.loadFile(path);
+    }
+    // A missing or undecodable image uses the normal line material, including its tint and
+    // exit animation. The authored path stays intact so a later load can retry a repaired file.
+    const bool hasTexture = lineTexture != nullptr;
+    const bool backdropLine = line.isCover || hasTexture || frame.hasTextEvents;
     // Backdrop lines leave with the stage scenery: they fade over the first second of the
     // exit, then the note canvas collapses without carrying the artwork or black plates.
     if (backdropLine && input.transition.inOutro &&
@@ -1011,7 +1029,7 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     // uses the event colour, and a line that draws a texture or storyboard text keeps the
     // default white tint instead of the indicator colour.
     const bool plainLine =
-        !frame.hasColorEvent && line.texture.empty() && !frame.hasTextEvents;
+        !frame.hasColorEvent && !hasTexture && !frame.hasTextEvents;
     scene::LineTint tint = plainLine ? indicatorTint : scene::LineTint{};
     if (frame.hasColorEvent) {
       tint.red = frame.colorR;
@@ -1020,18 +1038,9 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     }
     const bool hideStoryboard = !scene::storyboardVisibleDuringOutro(input.transition.inOutro,
         input.transition.outroElapsedSec);
-    if (!hideStoryboard && !frame.hasTextEvents && !line.texture.empty()) {
-      // A GIF line texture advances frames with the visual clock, or pins a frame when a
-      // GIF event supplies a position.
-      asset::AnimatedTexture* animated = (line.textureIsGif || asset::TextureCache::isGifPath(line.texture))
-          ? textures.loadGifFile(line.texture)
-          : nullptr;
-      gl::Texture* texture = animated != nullptr
-          ? &animated->frameAt(std::isfinite(frame.gifPosition)
-                  ? animated->frameForPosition(frame.gifPosition)
-                  : animated->frameForTime(input.visualTimeSec))
-          : textures.loadFile(line.texture);
-      if (texture != nullptr) {
+    if (!hideStoryboard && hasTexture) {
+      gl::Texture* texture = lineTexture;
+      {
         // RPE authors in a 1350x900 space, so the texture is scaled by the stage.
         const float baseScaleX = std::max(0.1F, layout.stage.width / 1350.0F);
         float texScaleX = frame.scaleX;
@@ -1074,7 +1083,7 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
       drawStoryboardText(batch, text, layout, frame, tint, alpha, textures.white());
       continue;
     }
-    if (hideStoryboard && (!line.texture.empty() || frame.hasTextEvents)) continue;
+    if (hideStoryboard && (hasTexture || frame.hasTextEvents)) continue;
     // A line that owns text events draws nothing once its text is empty.
     if (frame.hasTextEvents) continue;
 
@@ -1176,6 +1185,7 @@ void GameRenderer::Impl::drawNotePasses(const scene::StageLayout& layout,
 
   scene::NotePassParams params;
   params.chartTimeSec = input.chartTimeSec;
+  params.presentedNotes = input.presentedNotes;
   params.visibilityIndex = &noteVisibility;
   params.chartGlobalBeat = chart->bpmTimeline != nullptr
       ? chart->bpmTimeline->secToBeat(input.chartTimeSec)
@@ -1447,7 +1457,10 @@ void GameRenderer::Impl::drawHudPass(const RenderFrameInput& input,
   hitOffset.suppressed = input.hud.hitOffsetSuppressed;
   if (judgement != nullptr) {
     auto& indicator = const_cast<game::HitOffsetIndicator&>(judgement->indicator());
-    indicator.update(input.hud.visualTimeSec);
+    const double indicatorTime = std::isfinite(input.hud.judgementTimeSec)
+        ? input.hud.judgementTimeSec
+        : input.presentedNotes.empty() ? input.hud.visualTimeSec : input.chartTimeSec;
+    indicator.update(indicatorTime);
     hitOffset.perfectWindowSec = static_cast<float>(judgement->tapPerfectWindow());
     hitOffset.goodWindowSec = static_cast<float>(judgement->tapGoodWindow());
     hitOffset.badWindowSec = static_cast<float>(judgement->windows().bad);
@@ -1455,7 +1468,7 @@ void GameRenderer::Impl::drawHudPass(const RenderFrameInput& input,
     for (const auto& mark : indicator.marks()) {
       if (hitOffset.markCount >= static_cast<int>(hitOffset.marks.size())) break;
       if (!mark.active) continue;
-      const float age = game::HitOffsetIndicator::markAge(input.hud.visualTimeSec, mark);
+      const float age = game::HitOffsetIndicator::markAge(indicatorTime, mark);
       if (age < 0.0F || age >= 1.0F) continue;
       auto& destination = hitOffset.marks[static_cast<std::size_t>(hitOffset.markCount)];
       destination.active = true;
@@ -1586,8 +1599,12 @@ void GameRenderer::resize(int width, int height) noexcept {
     impl_->capturePreviousHeight = std::max(1, height);
     return;
   }
-  impl_->width = std::max(1, width);
-  impl_->height = std::max(1, height);
+  width = std::max(1, width);
+  height = std::max(1, height);
+  if (impl_->width == width && impl_->height == height && impl_->sceneFbo.valid()
+      && impl_->sceneFbo.width() == width && impl_->sceneFbo.height() == height) return;
+  impl_->width = width;
+  impl_->height = height;
   glViewport(0, 0, impl_->width, impl_->height);
   impl_->sceneFbo.resize(impl_->width, impl_->height);
   impl_->blockResultFbo.resize(impl_->width, impl_->height);
@@ -1615,6 +1632,22 @@ void GameRenderer::prepareAntialias(bool enabled) noexcept {
   }
   if (!impl_->initialized) return;
   (void)impl_->msaaFbo.resizeMultisample(impl_->width, impl_->height, kMsaaSamples);
+}
+
+void GameRenderer::prepareGameplayFrame(const RenderFrameInput& input) {
+  if (!impl_->initialized || !impl_->sceneFbo.valid()) return;
+  (void)impl_->backgroundBlur.ensure(impl_->width, impl_->height, impl_->background);
+  impl_->sceneFbo.bind();
+  glViewport(0, 0, impl_->width, impl_->height);
+  bindDefaultBlend();
+  const float aspect = input.chartReveal || !(input.aspectRatio > 0.0F)
+      ? 16.0F / 9.0F : input.aspectRatio;
+  const auto layout = scene::computeStageLayout(static_cast<float>(impl_->width),
+      static_cast<float>(impl_->height), aspect, false);
+  impl_->drawHudPass(input, layout, nullptr, nullptr, scene::RevealCameraState{});
+  resetHudDisplay();
+  gl::bindScreenFramebuffer();
+  glViewport(0, 0, impl_->width, impl_->height);
 }
 
 void GameRenderer::Impl::drawLevelEffectObjects(game::Chart* chart,
@@ -2368,6 +2401,10 @@ void GameRenderer::prefetchChartTextures(const game::Chart& chart) {
   if (impl_ != nullptr) impl_->prefetchLineTextures(chart);
 }
 
+void GameRenderer::retryFailedTextures() {
+  if (impl_ != nullptr) impl_->textures.retryFailedPrefetch();
+}
+
 void GameRenderer::prefetchGameplayTextures(const std::filesystem::path& skinDirectory) {
   if (impl_ == nullptr) return;
   if (impl_->prefetchStarted && impl_->prefetchSkinKey_ == skinDirectory) return;
@@ -2416,6 +2453,18 @@ bool GameRenderer::gameplayTexturesReady() const {
   return impl_ == nullptr || !impl_->prefetchStarted || impl_->textures.prefetchFinished();
 }
 
+bool GameRenderer::prepareGameplay(game::Chart* chart, bool disableChartShader) {
+  if (impl_ == nullptr || !impl_->initialized) return true;
+  impl_->disableChartShaderSetting = disableChartShader;
+  impl_->prepareForChart(chart);
+  if (!impl_->textures.deferredUploadsComplete()) {
+    impl_->textures.advanceDeferredUploads(12.0);
+    if (!impl_->textures.deferredUploadsComplete()) return false;
+    impl_->hitFx = impl_->loadSkinAwareTextureDeferred("hit_fx.png", "res/hit_fx.png");
+  }
+  return true;
+}
+
 void GameRenderer::setSkinDirectory(const std::filesystem::path& skinDirectory) {
   if (impl_ == nullptr || (impl_->materialsLoaded && impl_->skinDirectory == skinDirectory)) return;
   impl_->skinDirectory = skinDirectory;
@@ -2448,7 +2497,6 @@ void GameRenderer::render(const RenderFrameInput& input, game::Chart* chart,
   const auto refreshHitFx = [this]() {
     impl_->hitFx = impl_->loadSkinAwareTextureDeferred("hit_fx.png", "res/hit_fx.png");
   };
-  if (!impl_->textures.deferredUploadsComplete()) refreshHitFx();
   if (chart != nullptr && !chart->allNotesSorted.empty() && !impl_->textures.deferredUploadsComplete()
       && input.chartTimeSec + 0.35 >= chart->allNotesSorted.front()->sect) {
     impl_->textures.completeDeferredUploads();
@@ -2461,7 +2509,7 @@ void GameRenderer::render(const RenderFrameInput& input, game::Chart* chart,
   impl_->drawScene(input, chart, judgement, gl::screenFramebuffer());
   if (!impl_->textures.deferredUploadsComplete()) {
     impl_->textures.advanceDeferredUploads(12.0);
-    refreshHitFx();
+    if (impl_->textures.deferredUploadsComplete()) refreshHitFx();
   }
 }
 void GameRenderer::render(double chartTimeSeconds, game::Chart* chart,

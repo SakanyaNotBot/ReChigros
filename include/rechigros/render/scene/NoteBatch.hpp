@@ -3,6 +3,7 @@
 #include "rechigros/render/batch/SpriteBatch.hpp"
 #include "rechigros/render/math/Mat4.hpp"
 #include "rechigros/render/scene/LineFrame.hpp"
+#include "rechigros/render/NotePresentation.hpp"
 
 #include <array>
 #include <limits>
@@ -33,6 +34,7 @@ struct HoldUv {
 // Everything the note passes need that is constant across the passes of one frame.
 struct NotePassParams {
   double chartTimeSec{};
+  std::span<const NotePresentation> presentedNotes;
   double chartGlobalBeat{std::numeric_limits<double>::quiet_NaN()};
   float stageWidth{};
   float stageHeight{};

@@ -31,32 +31,29 @@ if(TARGET SDL3::SDL3main)
   target_link_libraries(rechigros_blocked_combo_probe PRIVATE SDL3::SDL3main)
 endif()
 
-# Interface framework smoke test: proves the ObjectivelyMVC runtime (SDL3 GPU device,
-# render device, window controller, view hierarchy) comes up before any screen is moved
-# onto it. It is C, like the framework, so the bridge does not depend on C++ interop.
-if(TARGET objectivelymvc)
-  add_executable(rechigros_omvc_smoke omvc_smoke.c)
-  set_source_files_properties(omvc_smoke.c PROPERTIES LANGUAGE C)
-  set_target_properties(rechigros_omvc_smoke PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
-  # The three framework archives reference each other (Theme pulls Objectively, the GPU
-  # device pulls Objectively's Object), so all of them are named explicitly and repeated
-  # once: a static archive only resolves symbols that are still unresolved when it is
-  # reached, and the first pass leaves the lower layers' back-references pending.
-  target_link_libraries(rechigros_omvc_smoke PRIVATE
+# Framework probes use the same GNU C front end as the framework on an MSVC host.
+function(rechigros_add_mvc_probe target)
+  if(MSVC)
+    build_gnu_c_library_from_list(${target}_code ${ARGN})
+    add_executable(${target} gnu_tool_entry.cpp)
+    target_link_libraries(${target} PRIVATE ${target}_code)
+  else()
+    add_executable(${target} ${ARGN})
+    set_target_properties(${target} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+  endif()
+  target_link_libraries(${target} PRIVATE
     objectivelymvc objectivelygpu objectively ${RECHIGROS_SDL_TARGET})
+endfunction()
+if(TARGET objectivelymvc)
+  rechigros_add_mvc_probe(rechigros_omvc_smoke "${CMAKE_CURRENT_SOURCE_DIR}/omvc_smoke.c")
+  rechigros_add_mvc_probe(rechigros_omvc_settings_probe
+    "${CMAKE_CURRENT_SOURCE_DIR}/omvc_settings_probe.c" "${PROJECT_SOURCE_DIR}/src/app/MvcSettings.c")
 endif()
 
-# Settings page probe: stands the migrated page up off-screen and reads the framebuffer back,
-# so "the page compiles" can never be mistaken for "the page draws".
-if(TARGET objectivelymvc)
-  add_executable(rechigros_omvc_settings_probe
-    omvc_settings_probe.c "${PROJECT_SOURCE_DIR}/src/app/MvcSettings.c")
-  set_source_files_properties(omvc_settings_probe.c "${PROJECT_SOURCE_DIR}/src/app/MvcSettings.c"
-    PROPERTIES LANGUAGE C)
-  set_target_properties(rechigros_omvc_settings_probe PROPERTIES
-    C_STANDARD 11 C_EXTENSIONS ON)
-  target_link_libraries(rechigros_omvc_settings_probe PRIVATE
-    objectivelymvc objectivelygpu objectively ${RECHIGROS_SDL_TARGET})
+# MVC compositing into the same GL context used by gameplay, including real controls and text.
+if(TARGET rechigros_mvc)
+  add_executable(rechigros_mvc_gl_probe mvc_gl_probe.cpp)
+  target_link_libraries(rechigros_mvc_gl_probe PRIVATE rechigros_mvc)
 endif()
 
 # Recording encoder check: pushes synthetic frames through the video encoder and verifies a

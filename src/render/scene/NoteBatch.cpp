@@ -490,7 +490,7 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       const auto& note = noteAt(noteIndex);
       if (note.isHold || note.type != noteType) continue;
       if (((note.morebets == 1) && params.multiPressHighlight) != highlightVariant) continue;
-      if (isAnyJudgement(note.judgeResult)) continue;
+      if (isAnyJudgement(presentedNote(note, params.presentedNotes).judgement)) continue;
       // Unjudged notes fade out over the good window once their time has passed.
       if (params.chartTimeSec - note.sect > params.missFadeWindow) continue;
       if (note.isFake && note.sect <= params.chartTimeSec) continue;
@@ -791,7 +791,7 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
           if (reveal) revealHidden = true;
         }
         noteAlpha *= params.frameGlobalAlpha;
-        if (note.judgeResult == 3) noteAlpha *= 0.5F;
+        if (presentedNote(note, params.presentedNotes).judgement == 3) noteAlpha *= 0.5F;
 
         if (frame.alphaRaw < 0.0F && noteAlpha > 0.0F && note.sect > params.chartTimeSec) {
           const int mode = static_cast<int>(std::floor(-frame.alphaRaw));
@@ -917,7 +917,7 @@ void buildHoldBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         drawTailFp = std::max(drawTailFp, 0.0F);
       }
       const bool hideKeptHeadDuringTailClamp =
-          note.clicked && headPassedLine && unclampedTailFp < drawHeadFp;
+          presentedNote(note, params.presentedNotes).clicked && headPassedLine && unclampedTailFp < drawHeadFp;
       const bool tailClampedToJudgeLine =
           headPassedLine && unclampedTailFp < 0.0F && drawTailFp == 0.0F;
       const bool reverseHoldLocked =

@@ -277,7 +277,7 @@ Image decodeImage(const std::filesystem::path& path) {
   const auto bytes = platform::readBinaryFile(path);
   if (bytes.empty()) return {};
   const auto hash = sourceHash(bytes);
-  const auto key = path.generic_string();
+  const auto key = platform::pathToUtf8(path);
   auto lock = pathLock(key);
   std::lock_guard<std::mutex> guard(*lock);
   if (Image cached = readCachedImage(path, hash); cached.valid()) return cached;
@@ -287,7 +287,7 @@ Image decodeImage(const std::filesystem::path& path) {
     const double elapsed = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[tex] decoded %s %.1f ms %dx%d",
-        path.filename().string().c_str(), elapsed, image.width, image.height);
+        platform::pathToUtf8(path.filename()).c_str(), elapsed, image.width, image.height);
   }
   writeCachedImage(path, image, hash);
   return image;

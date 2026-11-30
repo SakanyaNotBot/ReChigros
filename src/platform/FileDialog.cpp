@@ -14,7 +14,37 @@ namespace {
 std::mutex g_pickerResultMutex;
 std::vector<PickerResult> g_pickerResults;
 
+int hexDigit(char value) {
+  if (value >= '0' && value <= '9') return value - '0';
+  if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+  if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+  return -1;
+}
+
 } // namespace
+
+std::filesystem::path pathFromDialogResult(std::string_view result) {
+  constexpr std::string_view fileScheme = "file://";
+  if (result.substr(0, fileScheme.size()) != fileScheme) {
+    return std::filesystem::u8path(result);
+  }
+  result.remove_prefix(fileScheme.size());
+  std::string decoded;
+  decoded.reserve(result.size());
+  for (std::size_t index = 0; index < result.size(); ++index) {
+    if (result[index] == '%' && index + 2 < result.size()) {
+      const int high = hexDigit(result[index + 1]);
+      const int low = hexDigit(result[index + 2]);
+      if (high >= 0 && low >= 0) {
+        decoded.push_back(static_cast<char>((high << 4) | low));
+        index += 2;
+        continue;
+      }
+    }
+    decoded.push_back(result[index]);
+  }
+  return std::filesystem::u8path(decoded);
+}
 
 void queuePickerResult(std::string tag, std::filesystem::path path) {
   std::lock_guard<std::mutex> guard(g_pickerResultMutex);
@@ -84,13 +114,6 @@ void pickCallback(void* userdata, const char* const* filelist, int filter) {
   request->done.store(true, std::memory_order_release);
 }
 
-int hexDigit(char value) {
-  if (value >= '0' && value <= '9') return value - '0';
-  if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-  if (value >= 'A' && value <= 'F') return value - 'A' + 10;
-  return -1;
-}
-
 // Filters are extension lists, not glob patterns: the shared validator accepts only letters,
 // digits, underscore, hyphen, dot and the semicolon separator, and rejects "*." and "*.*".
 // Android asks the system MIME map for each extension. The packaged formats have no MIME
@@ -145,29 +168,6 @@ std::filesystem::path pickWithFilter(const SDL_DialogFileFilter* filters, int co
 }
 
 } // namespace
-
-std::filesystem::path pathFromDialogResult(std::string_view result) {
-  constexpr std::string_view fileScheme = "file://";
-  if (result.substr(0, fileScheme.size()) != fileScheme) {
-    return std::filesystem::u8path(result);
-  }
-  result.remove_prefix(fileScheme.size());
-  std::string decoded;
-  decoded.reserve(result.size());
-  for (std::size_t index = 0; index < result.size(); ++index) {
-    if (result[index] == '%' && index + 2 < result.size()) {
-      const int high = hexDigit(result[index + 1]);
-      const int low = hexDigit(result[index + 2]);
-      if (high >= 0 && low >= 0) {
-        decoded.push_back(static_cast<char>((high << 4) | low));
-        index += 2;
-        continue;
-      }
-    }
-    decoded.push_back(result[index]);
-  }
-  return std::filesystem::u8path(decoded);
-}
 
 std::filesystem::path FileDialog::openChartFile() {
   return pickWithFilter(chartFilters,

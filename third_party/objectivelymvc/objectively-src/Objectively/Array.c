@@ -31,7 +31,22 @@
 #include "Hash.h"
 #include "String.h"
 
-#if defined(__APPLE__)
+#if defined(__ANDROID__)
+
+#include <SDL3/SDL_stdinc.h>
+
+/* Android portability: bionic has no qsort_r; SDL keeps comparator context per call. */
+static int SDLCALL _quicksort(void *data, const void *a, const void *b) {
+  const Comparator comparator = *((const Comparator *) data);
+  return comparator(*((const ident *) a), *((const ident *) b));
+}
+
+void quicksort(ident base, size_t count, size_t size, Comparator comparator, ident data) {
+  (void) data;
+  SDL_qsort_r(base, count, size, _quicksort, &comparator);
+}
+
+#elif defined(__APPLE__)
 
 /**
  * @brief BSD qsort_r.

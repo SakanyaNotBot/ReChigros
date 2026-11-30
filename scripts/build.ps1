@@ -350,21 +350,50 @@ function Reset-ForeignGenerator {
     Remove-Item -LiteralPath $Directory -Recurse -Force
 }
 
+function Find-GnuCCompiler {
+    if ($env:RECHIGROS_GNU_C_COMPILER) {
+        if (Test-Path -LiteralPath $env:RECHIGROS_GNU_C_COMPILER) { return $env:RECHIGROS_GNU_C_COMPILER }
+        throw 'RECHIGROS_GNU_C_COMPILER does not name an installed compiler.'
+    }
+    $command = Get-Command clang.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    $ndk = Find-Ndk
+    if ($ndk) {
+        $compiler = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe'
+        if (Test-Path -LiteralPath $compiler) { return $compiler }
+    }
+    throw 'GNU C clang was not found. Set RECHIGROS_GNU_C_COMPILER or install an Android NDK.'
+}
+
 function Get-StandardConfigureArguments {
     param([string]$Directory)
 
     $arguments = @('-S', $Root, '-B', $Directory, '-G', 'Ninja', "-DCMAKE_BUILD_TYPE=$Configuration")
     if ($script:Ninja) { $arguments += "-DCMAKE_MAKE_PROGRAM=$($script:Ninja)" }
-    $sdl = Join-Path $Root 'third_party\SDL3'
-    if (Test-Path -LiteralPath (Join-Path $sdl 'CMakeLists.txt')) {
-        $arguments += "-DRECHIGROS_SDL_SOURCE=$($sdl.Replace('\', '/'))"
+    $sdl = Ensure-Sdl
+    $arguments += "-DRECHIGROS_SDL_SOURCE=$($sdl.Replace('\', '/'))"
+    $arguments += '-DRECHIGROS_WITH_OMVC=ON'
+    if ($IsWindowsHost) {
+        $compiler = Find-GnuCCompiler
+        $arguments += "-DRECHIGROS_GNU_C_COMPILER=$($compiler.Replace('\', '/'))"
     }
     return $arguments
 }
 
 function Ensure-Sdl {
-    $path = Join-Path $Root 'third_party\SDL3'
-    if (Test-Path -LiteralPath (Join-Path $path 'CMakeLists.txt')) { return $path }
+    $thirdParty = Join-Path $Root 'third_party'
+    $path = Join-Path $thirdParty 'SDL3-3.4.20'
+    $versionHeader = Join-Path $path 'include\SDL3\SDL_version.h'
+    if (Test-Path -LiteralPath $versionHeader) {
+        $version = Get-Content -LiteralPath $versionHeader -Raw
+        if ($version -match '#define SDL_MAJOR_VERSION\s+3' -and
+            $version -match '#define SDL_MINOR_VERSION\s+4' -and
+            $version -match '#define SDL_MICRO_VERSION\s+20') { return $path }
+        throw "The SDL source at $path is not version 3.4.20."
+    }
+    if (Test-Path -LiteralPath $path) {
+        throw "The SDL source directory exists without a 3.4.20 version header: $path"
+    }
 
     Write-Step 'Fetching SDL3 source'
     $proxyUrl = $script:ProxyUrl
@@ -374,13 +403,12 @@ function Ensure-Sdl {
         $env:HTTP_PROXY = $proxyUrl
     }
 
-    $thirdParty = Split-Path -Parent $path
-    $archive = Join-Path $thirdParty 'SDL3-3.4.18.tar.gz'
-    $expanded = Join-Path $thirdParty 'SDL3-3.4.18'
+    $archive = Join-Path $thirdParty 'SDL3-3.4.20.tar.gz'
+    $expanded = Join-Path $thirdParty 'SDL3-3.4.20'
     New-Item -ItemType Directory -Force -Path $thirdParty | Out-Null
 
     $download = @{
-        Uri = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz'
+        Uri = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz'
         OutFile = $archive
         UseBasicParsing = $true
     }
@@ -388,17 +416,21 @@ function Ensure-Sdl {
     Invoke-WebRequest @download
 
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-    if ($hash -ne '9C75CF16330322C217DEDD2E0609F1124F1B54B8633E763467B4684D0F4334A3') {
+    if ($hash -ne 'F3BB06F55BED9557227A700AF2EA62E49497EBDF58037732A731A5FB3EF8581F') {
         Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
         throw 'The SDL3 archive checksum does not match the expected value.'
     }
 
     & tar -xzf $archive -C $thirdParty
     if ($LASTEXITCODE -ne 0) { throw 'Failed to extract the SDL3 archive.' }
-    if (-not (Test-Path -LiteralPath (Join-Path $expanded 'CMakeLists.txt'))) { throw 'The SDL3 archive layout is unexpected.' }
+    if (-not (Test-Path -LiteralPath $versionHeader)) { throw 'The SDL3 archive layout is unexpected.' }
+    $version = Get-Content -LiteralPath $versionHeader -Raw
+    if ($version -notmatch '#define SDL_MAJOR_VERSION\s+3' -or
+        $version -notmatch '#define SDL_MINOR_VERSION\s+4' -or
+        $version -notmatch '#define SDL_MICRO_VERSION\s+20') {
+        throw 'The SDL3 archive did not contain version 3.4.20.'
+    }
 
-    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
-    Move-Item -LiteralPath $expanded -Destination $path
     return $path
 }
 

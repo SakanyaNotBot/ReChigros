@@ -9,6 +9,8 @@ set(RECHIGROS_APP_SOURCES
   ResultScreen.cpp
   GameScreen.cpp
   ScreenCommon.cpp
+  Ui.cpp
+  TouchInput.cpp
   UiStyle.cpp
   UiText.cpp
   UiLayout.cpp
@@ -28,11 +30,8 @@ set(RECHIGROS_APP_SOURCES
   ImportDialogs.cpp
   SelfTest.cpp)
 
-# The ObjectivelyMVC-backed settings screen exists only when the framework is built, which
-# the MSVC tree cannot do (the framework is GNU C). The source is plain C, so it is added as
-# C, matching the framework's own compilation unit.
 if(TARGET objectivelymvc)
-  list(APPEND RECHIGROS_APP_SOURCES MvcSettings.c MvcSettingsBridge.cpp)
+  add_subdirectory(mvc)
 endif()
 
 if(ANDROID)
@@ -56,7 +55,7 @@ target_link_libraries(ReChigros PRIVATE
   rechigros_audio
   rechigros_render
   rechigros_platform
-  imgui
+  rechigros_mvc
   nlohmann_json_headers
   stb_headers
   miniz_headers)

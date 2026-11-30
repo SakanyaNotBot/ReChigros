@@ -39,11 +39,13 @@ public:
   bool initialize(const std::filesystem::path& assetRoot);
   void shutdown() noexcept;
   [[nodiscard]] bool ready() const noexcept;
+  [[nodiscard]] bool hasGlyph(std::uint32_t codepoint) const;
 
   // Glyph for one codepoint at a pixel size. Returns nullptr when the cache cannot
   // rasterise (no context, missing font, exhausted atlas).
   const Glyph* glyph(std::uint32_t codepoint, float pixelSize, bool bold);
   float advance(std::uint32_t codepoint, float pixelSize, bool bold);
+  float measure(std::string_view text, float pixelSize, bool bold);
   float kerning(std::uint32_t left, std::uint32_t right, float pixelSize, bool bold) const;
 
   // Distances from the baseline in pixels, derived from the vertical font metrics.
@@ -63,8 +65,5 @@ private:
 
 // Process-wide cache used by the interface helpers.
 UiFontCache& fontCache();
-
-// System font carrying symbol and pictogram glyphs absent from the bundled UI font.
-[[nodiscard]] std::filesystem::path findSymbolFontPath();
 
 } // namespace rechigros::app::ui

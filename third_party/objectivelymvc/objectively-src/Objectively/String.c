@@ -24,7 +24,11 @@
 #include "Config.h"
 
 #include <assert.h>
+#if defined(__ANDROID__)
+#include <SDL3/SDL_stdinc.h>
+#else
 #include <iconv.h>
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -136,6 +140,19 @@ static size_t transcode(Transcode *trans) {
   assert(trans->out);
   assert(trans->size);
 
+#if defined(__ANDROID__)
+  /* SDL supplies conversion on API 24-27, where bionic does not provide iconv. */
+  SDL_iconv_t cd = SDL_iconv_open(NameForStringEncoding(trans->to), NameForStringEncoding(trans->from));
+  assert(cd != (SDL_iconv_t) -1);
+  const char *in = trans->in;
+  char *out = trans->out;
+  size_t inBytesRemaining = trans->length, outBytesRemaining = trans->size;
+  const size_t ret = SDL_iconv(cd, &in, &inBytesRemaining, &out, &outBytesRemaining);
+  assert(ret != SDL_ICONV_ERROR && ret != SDL_ICONV_E2BIG && ret != SDL_ICONV_EILSEQ && ret != SDL_ICONV_EINVAL);
+  const int err = SDL_iconv_close(cd);
+  assert(err == 0);
+  return trans->size - outBytesRemaining;
+#else
   iconv_t cd = iconv_open(NameForStringEncoding(trans->to), NameForStringEncoding(trans->from));
   assert(cd != (iconv_t) -1);
 
@@ -152,6 +169,7 @@ static size_t transcode(Transcode *trans) {
   assert(err == 0);
 
   return trans->size - outBytesRemaining;
+#endif
 }
 
 /**

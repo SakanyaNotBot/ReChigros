@@ -162,6 +162,11 @@ struct Text {
   bool lineWrap;
 
   /**
+   * @brief Application extension for literal user input, without color or icon escapes.
+   */
+  bool plainText;
+
+  /**
    * @brief The cached Text::naturalSize, valid while `isValid` is set and `pixelDensity`
    * matches the Font's pixel density.
    * @private
@@ -207,6 +212,13 @@ struct Text {
    * @protected
    */
   Texture *texture;
+
+  /**
+   * @brief The wrap width that `texture` was rendered at, so that a change to this Text's width
+   * renders it again.
+   * @private
+   */
+  int textureWrapWidth;
 
   /**
    * @brief The case transform applied when drawing: the `text-transform` style attribute, or

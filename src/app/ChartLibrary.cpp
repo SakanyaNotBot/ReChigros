@@ -104,7 +104,7 @@ std::filesystem::path chooseShortestPath(const std::vector<std::filesystem::path
   if (files.empty()) return {};
   std::filesystem::path best = files.front();
   for (const auto& file : files) {
-    if (file.generic_string().size() < best.generic_string().size()) best = file;
+    if (platform::pathToUtf8(file).size() < platform::pathToUtf8(best).size()) best = file;
   }
   return best;
 }
@@ -564,7 +564,7 @@ void ChartLibrary::rebuildIndex() {
     for (const auto& entry : std::filesystem::directory_iterator(packsRoot_, error)) {
       if (error) break;
       if (!entry.is_directory(error)) continue;
-      const std::string id = entry.path().filename().string();
+      const std::string id = platform::pathToUtf8(entry.path().filename());
       if (id.size() > 4 && id.compare(id.size() - 4, 4, ".tmp") == 0) continue;
       auto record = loadRecordInternal(id);
       if (record && record->complete()) records.push_back(std::move(*record));
@@ -636,17 +636,14 @@ std::string ChartLibrary::findIdForPath(const std::filesystem::path& path) {
   if (error) return {};
   const auto root = std::filesystem::weakly_canonical(packsRoot_, error);
   if (error) return {};
-  const auto targetText = target.generic_string();
-  const auto rootText = root.generic_string();
-  if (targetText.rfind(rootText + "/", 0) != 0 && targetText != rootText) return {};
   const auto relative = std::filesystem::relative(target, root, error);
-  if (error || relative.empty()) return {};
-  return relative.begin()->string();
+  if (error || relative.empty() || *relative.begin() == ".." || *relative.begin() == ".") return {};
+  return platform::pathToUtf8(*relative.begin());
 }
 
 std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& id) {
   if (id.empty()) return std::nullopt;
-  const auto root = packsRoot_ / id;
+  const auto root = packsRoot_ / platform::pathFromUtf8(id);
   std::error_code error;
   if (!std::filesystem::is_directory(root, error)) return std::nullopt;
 
@@ -754,7 +751,7 @@ ChartLibrary::ImportResult ChartLibrary::importZip(const std::filesystem::path& 
   const std::string id = hashFile(archive, size);
   std::error_code error;
   std::filesystem::create_directories(packsRoot_, error);
-  const auto destination = packsRoot_ / id;
+  const auto destination = packsRoot_ / platform::pathFromUtf8(id);
   if (std::filesystem::is_directory(destination, error)) {
     if (auto existing = loadRecordInternal(id); existing && existing->complete()) {
       return ImportResult{std::move(*existing), false};
@@ -781,7 +778,7 @@ ChartLibrary::ImportResult ChartLibrary::importDirectory(const std::filesystem::
   const std::string id = hashDirectory(absolute);
   std::error_code error;
   std::filesystem::create_directories(packsRoot_, error);
-  const auto destination = packsRoot_ / id;
+  const auto destination = packsRoot_ / platform::pathFromUtf8(id);
   if (std::filesystem::is_directory(destination, error)) {
     if (auto existing = loadRecordInternal(id); existing && existing->complete()) {
       return ImportResult{std::move(*existing), false};
@@ -835,7 +832,7 @@ ChartLibrary::ImportResult ChartLibrary::installDirectory(const std::filesystem:
   if (info.level.empty() && !label.empty()) info.level = label;
   writeInfoJson(temporary / "info.json", info);
 
-  const auto destination = packsRoot_ / id;
+  const auto destination = packsRoot_ / platform::pathFromUtf8(id);
   platform::removeRecursively(destination);
   std::error_code error;
   std::filesystem::rename(temporary, destination, error);
@@ -863,11 +860,15 @@ bool ChartLibrary::remove(const std::vector<std::string>& ids) {
   for (const auto& id : ids) {
     if (id.empty()) continue;
     const auto directory = packsRoot_ / platform::sanitiseFileName(id);
-    if (platform::removeRecursively(directory)) removed = true;
+    if (!platform::removeRecursively(directory)) continue;
+    removed = true;
     scores_.erase(id);
+    std::erase_if(records_, [&](const ChartRecord& record) { return record.id == id; });
   }
-  if (removed) saveScores();
-  invalidate();
+  if (removed) {
+    ++generation_;
+    saveScores();
+  }
   return removed;
 }
 

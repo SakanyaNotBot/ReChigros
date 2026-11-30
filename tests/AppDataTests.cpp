@@ -4,10 +4,14 @@
 
 #include "rechigros/app/ChartLibrary.hpp"
 #include "rechigros/app/InfoFile.hpp"
+#include "rechigros/app/FrameRateCounter.hpp"
+#include "rechigros/app/TouchInput.hpp"
+#include "rechigros/app/GameplayPresentation.hpp"
 #include "rechigros/app/Replay.hpp"
 #include "rechigros/app/Settings.hpp"
 #include "rechigros/app/SmoothingClock.hpp"
 #include "rechigros/game/PlayResult.hpp"
+#include "rechigros/game/GameConstants.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
 #include <cmath>
@@ -562,7 +566,21 @@ void testChartLibraryPackDetection() {
   const auto delta = packs / "delta";
   makeFile(delta / "info.yml", "name: Delta\nchart: delta.json\n");
   makeFile(delta / "delta.json", chartJson("Delta", "12", "", ""));
+  const std::string unicodeId = "\xCE\xA7\xCE\xAC\xCF\x81\xCF\x89\xCE\xBD";
+  const auto unicode = packs / rechigros::platform::pathFromUtf8(unicodeId);
+  makeFile(unicode / "info.yml", "name: " + unicodeId
+      + "\nchart: chart.json\nmusic: song.ogg\nillustration: cover.png\n");
+  makeFile(unicode / "chart.json", chartJson(unicodeId, "15", "cover.png", "song.ogg"));
+  makeFile(unicode / "song.ogg", "OggS");
+  makeFile(unicode / "cover.png", "PNG");
   ChartLibrary library(packs, work / "scores.txt");
+  const auto unicodeRecord = library.loadRecord(unicodeId);
+  require(unicodeRecord && unicodeRecord->complete() && unicodeRecord->songName == unicodeId,
+      "Unicode pack directory names load without an ANSI conversion");
+  require(library.findIdForPath(unicode / "chart.json") == unicodeId,
+      "a Unicode chart path resolves back to its library ID");
+  require(library.findIdForPath(work / "chart.json").empty(),
+      "a path outside the packs root cannot resolve to a library ID");
   const auto alphaRecord = library.loadRecord("alpha");
   require(alphaRecord.has_value(), "a nested pack loads");
   if (alphaRecord) {
@@ -723,6 +741,7 @@ void testLibraryRecoversAfterInvalidate() {
   }
   require(ready, "deleting a pack starts a rebuild instead of scanning forever");
   require(library.records().empty(), "the rebuilt index drops the deleted pack");
+  require(library.ready(), "a removal updates the ready index without a metadata rescan");
 }
 
 void testLibraryScoreUpdatesAndWarmUpLifetime() {
@@ -1158,6 +1177,179 @@ void testReplayStoreRows() {
 // tests pin the properties that make that safe: the output never strays more than the
 // documented tolerance from the reported position, a steady stream is tracked smoothly, and a
 // seek snaps instead of being averaged across.
+void testGameplayPresentation() {
+  using namespace rechigros;
+  game::Chart chart;
+  game::Note tap, hold;
+  tap.type = game::NOTE_TAP;
+  tap.sortedIndex = 0;
+  hold.sortedIndex = 1;
+  hold.isHold = true;
+  chart.allNotesSorted = {&tap, &hold};
+  game::JudgementEngine judgement(2);
+  app::GameplayPresentation presentation;
+  presentation.reset(chart, judgement);
+  judgement.setVisualTime(1.0);
+  require(judgement.commit(tap, game::JudgementEngine::Judgement::Perfect, 0.0, 1.0),
+      "a scheduled judgement commits before its audio is heard");
+  presentation.enqueue(chart, 1.0, judgement, {{0, 0}}, {}, {});
+  presentation.advance(0.975);
+  require(judgement.combo() == 1 && presentation.judgement().combo() == 0,
+      "presentation latency does not change the authoritative judgement or score");
+  require(presentation.notes()[0].judgement == -1 && presentation.takeEvents().empty(),
+      "a note and its effect stay unjudged before the matching audio position");
+  presentation.advance(1.0);
+  require(presentation.notes()[0].judgement == 0 && presentation.judgement().combo() == 1
+          && presentation.takeEvents().size() == 1,
+      "note disappearance, effect and HUD advance together at the heard position");
+  require(presentation.takeEvents().empty(), "a presented judgement is consumed only once");
+  int visibleMarks = 0;
+  for (const auto& mark : presentation.judgement().indicator().marks()) {
+    if (!mark.active) continue;
+    ++visibleMarks;
+    require(game::HitOffsetIndicator::markAge(1.0, mark) == 0.0F,
+        "the indicator mark starts at the same presented chart time as the note");
+  }
+  require(visibleMarks == 1, "the delayed HUD retains the judgement's offset mark");
+  hold.clicked = true;
+  hold.holdPerfect = true;
+  presentation.enqueue(chart, 1.1, judgement, {}, {{1, 1.1, true}}, {{1, 1.1, true}});
+  presentation.advance(1.09);
+  require(!presentation.notes()[1].clicked && presentation.takeHeads().empty()
+          && presentation.takeBodies().empty(),
+      "hold contact and bursts do not precede audible contact");
+  presentation.advance(1.1);
+  require(presentation.notes()[1].clicked && presentation.notes()[1].holdPerfect
+          && presentation.takeHeads().size() == 1 && presentation.takeBodies().size() == 1,
+      "hold feedback uses the same presentation boundary");
+  presentation.enqueue(chart, 1.2, judgement, {{0, 0}}, {}, {});
+  tap.judgeResult = -1;
+  hold.clicked = false;
+  judgement.reset(2);
+  presentation.reset(chart, judgement);
+  presentation.advance(2.0);
+  require(presentation.notes()[0].judgement == -1 && presentation.pendingFrames() == 0
+          && presentation.takeEvents().empty() && presentation.judgement().combo() == 0,
+      "seeks and restarts discard feedback from the old timeline");
+}
+
+void testImmediateManualFeedback() {
+  using namespace rechigros;
+  for (const double delay : {0.0, 0.05, 0.12, 0.25}) {
+    for (const auto result : {game::JudgementEngine::Judgement::Perfect,
+             game::JudgementEngine::Judgement::Good, game::JudgementEngine::Judgement::Bad,
+             game::JudgementEngine::Judgement::Miss}) {
+      game::Chart chart;
+      game::Note note;
+      note.type = game::NOTE_TAP;
+      note.sortedIndex = 0;
+      note.sect = 1.0;
+      chart.allNotesSorted = {&note};
+      game::JudgementEngine judgement(1);
+      app::GameplayPresentation view;
+      view.reset(chart, judgement);
+      const double heard = 1.0, generated = heard + delay, drawn = heard - 0.003;
+      const double manual = app::GameplayPresentation::judgementPlayhead(generated, heard, false);
+      require(manual == heard, "manual judgement uses the heard beat, independent of queued audio");
+      require(judgement.calculate(game::NOTE_TAP, std::abs(note.sect - manual))
+              == game::JudgementEngine::Judgement::Perfect,
+          "output buffering does not turn an on-beat manual tap into a late hit");
+      judgement.setVisualTime(manual);
+      judgement.commit(note, result, 0.0, manual);
+      view.enqueue(chart, manual, judgement, {{0, static_cast<int>(result)}}, {}, {});
+      const double feedback = app::GameplayPresentation::feedbackTime(manual, drawn, false);
+      view.advance(feedback);
+      require(view.pendingFrames() == 0 && view.notes()[0].judgement == static_cast<int>(result)
+              && view.takeEvents().size() == 1,
+          "manual note and effect are ready in the judgement frame even with 250 ms audio buffering");
+      require(view.judgement().counts()[static_cast<int>(result)] == 1,
+          "manual HUD is ready without waiting for the audio queue");
+      require(view.takeEvents().empty(), "manual feedback is not emitted twice");
+      game::Note hold;
+      hold.type = game::NOTE_HOLD;
+      hold.isHold = true;
+      hold.sortedIndex = 1;
+      chart.allNotesSorted.push_back(&hold);
+      view.reset(chart, judgement);
+      hold.clicked = hold.holdPerfect = true;
+      view.enqueue(chart, manual, judgement, {}, {{1, manual, true}}, {{1, manual, true}});
+      view.advance(feedback);
+      require(view.notes()[1].clicked && view.takeHeads().size() == 1 && view.takeBodies().size() == 1,
+          "manual hold contact and body feedback are ready in the same frame");
+    }
+    require(app::GameplayPresentation::judgementPlayhead(1.0 + delay, 1.0, true) == 1.0 + delay,
+        "scheduled playback retains its mix-ahead scheduling clock");
+    require(app::GameplayPresentation::feedbackTime(1.0 + delay, 1.0, true) == 1.0,
+        "scheduled feedback retains output presentation timing");
+  }
+}
+
+void testTouchPointer() {
+  using namespace rechigros::app;
+  const TouchContact first{3, 0x8000000000000042ULL};
+  const TouchContact otherDevice{4, first.finger};
+  TouchPointer pointer;
+  pointer.begin(first);
+  require(pointer.accepts(first) && !pointer.accepts(otherDevice),
+      "touch identity includes its device and preserves high ID bits");
+  TouchSnapshot snapshot{true, {first}, {}};
+  require(!pointer.lost(snapshot), "a live primary finger is retained");
+  snapshot.live.clear();
+  snapshot.pending.push_back(first);
+  require(!pointer.lost(snapshot) && !pointer.lost(snapshot),
+      "a queued release after the polling sentinel is not cancelled");
+  snapshot.pending.clear();
+  require(!pointer.lost(snapshot) && pointer.lost(snapshot),
+      "a missing release recovers after a complete input batch");
+  pointer.reset();
+  pointer.begin(otherDevice);
+  require(pointer.accepts(otherDevice), "a fresh gesture can claim the recovered pointer");
+  snapshot.valid = false;
+  require(!pointer.lost(snapshot) && !pointer.lost(snapshot),
+      "an unavailable device snapshot does not invent a cancellation");
+  pointer.reset();
+  require(!pointer.active(), "interruption resets touch ownership");
+}
+
+void testFrameRateCounter() {
+  using rechigros::app::FrameRateCounter;
+  for (const double rate : {60.0, 120.0, 240.0}) {
+    FrameRateCounter counter;
+    for (int frame = 0; frame <= 2400; ++frame) {
+      counter.presented(static_cast<double>(frame) / rate);
+    }
+    require(std::abs(counter.fps() - rate) < 0.01,
+        "presentation rate counts real wall time at " + std::to_string(rate));
+  }
+  FrameRateCounter counter;
+  double now = 0.0;
+  counter.presented(now);
+  for (int frame = 0; frame < 1200; ++frame) {
+    now += frame % 3 == 2 ? 0.0125 : 0.00625;
+    counter.presented(now);
+  }
+  require(std::abs(counter.fps() - 120.0F) < 2.0F,
+      "short and long presentations do not inflate a 120 Hz counter");
+  counter.presented(now);
+  counter.presented(std::nan(""));
+  require(std::isfinite(counter.fps()) && std::abs(counter.fps() - 120.0F) < 2.0F,
+      "zero and non-finite intervals do not add presentations");
+  now += 0.2;
+  counter.presented(now);
+  for (int frame = 0; frame < 240; ++frame) counter.presented(now += 1.0 / 120.0);
+  require(std::abs(counter.fps() - 120.0F) < 0.01F,
+      "the measured rate recovers after a long frame");
+  counter.reset();
+  require(counter.fps() == 0.0F, "background/reset drops the previous measurement window");
+  now += 30.0;
+  counter.presented(now);
+  for (int frame = 0; frame < 180; ++frame) counter.presented(now += 1.0 / 120.0);
+  require(std::abs(counter.fps() - 120.0F) < 0.01F,
+      "foreground time does not include the background gap");
+  counter.presented(0.0);
+  require(counter.fps() == 0.0F, "a restarted wall clock resets the measurement");
+}
+
 void testSmoothingClock() {
   using rechigros::app::SmoothingClock;
 
@@ -1322,6 +1514,10 @@ int main() {
   testSettingsDefaultsPersistenceAndClamps();
   testSidecarDiscovery();
   testReplayStoreRows();
+  testGameplayPresentation();
+  testImmediateManualFeedback();
+  testTouchPointer();
+  testFrameRateCounter();
   testSmoothingClock();
   if (g_failures != 0) {
     std::cerr << g_failures << " application data test(s) failed\n";

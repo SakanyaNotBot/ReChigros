@@ -25,8 +25,8 @@ std::uint64_t textureForPath(AppContext& context, const std::filesystem::path& p
 } // namespace
 
 ScreenSize viewportSize() {
-  const ImGuiViewport* viewport = ImGui::GetMainViewport();
-  return ScreenSize{viewport->WorkSize.x, viewport->WorkSize.y};
+  const auto size = ui::metrics().size;
+  return {size.x, size.y};
 }
 
 float layoutScale() {
@@ -36,10 +36,10 @@ float layoutScale() {
   return std::clamp(scale, 0.55F, 2.4F);
 }
 
-ImVec2 designPosition(ImVec2 size, float scale, float x, float y) {
+ui::Point designPosition(ui::Point size, float scale, float x, float y) {
   const float offsetX = size.x * 0.5F - 731.0F * scale * 0.5F;
   const float offsetY = size.y * 0.5F - 415.0F * scale * 0.5F;
-  return ImVec2(offsetX + x * scale, offsetY + y * scale);
+  return ui::Point(offsetX + x * scale, offsetY + y * scale);
 }
 
 std::uint64_t assetTexture(AppContext& context, const std::string& relativePath, int maxSize) {
@@ -68,7 +68,7 @@ const char* gradeAssetName(int gradeIndex) {
   return kGradeAssets[std::clamp(gradeIndex, 0, 7)];
 }
 
-ImU32 gradeColor(int gradeIndex) {
+ui::Color gradeColor(int gradeIndex) {
   switch (std::clamp(gradeIndex, 0, 7)) {
     case 7: return ui::rgba(ui::kGradePerfect);
     case 6: return ui::rgba(ui::kGradeCombo);
@@ -77,17 +77,17 @@ ImU32 gradeColor(int gradeIndex) {
   }
 }
 
-void drawGradeImage(AppContext& context, ImDrawList* drawList, ImVec2 center, float size,
+void drawGradeImage(AppContext& context, ui::Paint* drawList, ui::Point center, float size,
     int gradeIndex, float alpha) {
   if (drawList == nullptr || size <= 0.0F) return;
   const std::string asset = std::string("grades/") + gradeAssetName(gradeIndex) + ".png";
   const std::uint64_t texture = assetTexture(context, asset, 128);
-  const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(std::clamp(alpha, 0.0F, 1.0F) * 255.0F));
+  const ui::Color tint = ui::color(255, 255, 255, static_cast<int>(std::clamp(alpha, 0.0F, 1.0F) * 255.0F));
   if (texture != 0) {
-    drawList->AddImage(static_cast<ImTextureID>(texture),
-        ImVec2(center.x - size * 0.5F, center.y - size * 0.5F),
-        ImVec2(center.x + size * 0.5F, center.y + size * 0.5F), ImVec2(0.0F, 0.0F),
-        ImVec2(1.0F, 1.0F), tint);
+    drawList->image(static_cast<std::uint64_t>(texture),
+        ui::Point(center.x - size * 0.5F, center.y - size * 0.5F),
+        ui::Point(center.x + size * 0.5F, center.y + size * 0.5F), ui::Point(0.0F, 0.0F),
+        ui::Point(1.0F, 1.0F), tint);
     return;
   }
   // Fallback while the artwork is still loading or absent.
@@ -95,17 +95,17 @@ void drawGradeImage(AppContext& context, ImDrawList* drawList, ImVec2 center, fl
       gradeAssetName(gradeIndex));
 }
 
-void drawTextRight(ImDrawList* drawList, ImVec2 rightCenter, float size, ImU32 color,
+void drawTextRight(ui::Paint* drawList, ui::Point rightCenter, float size, ui::Color color,
     const char* text) {
-  const ImVec2 extent = ui::measureText(text, size);
-  ui::drawText(drawList, ImVec2(rightCenter.x - extent.x, rightCenter.y - extent.y * 0.5F), size,
+  const ui::Point extent = ui::measureText(text, size);
+  ui::drawText(drawList, ui::Point(rightCenter.x - extent.x, rightCenter.y - extent.y * 0.5F), size,
       color, text);
 }
 
-void drawTextLeftCentered(ImDrawList* drawList, ImVec2 leftCenter, float size, ImU32 color,
+void drawTextLeftCentered(ui::Paint* drawList, ui::Point leftCenter, float size, ui::Color color,
     const char* text) {
-  const ImVec2 extent = ui::measureText(text, size);
-  ui::drawText(drawList, ImVec2(leftCenter.x, leftCenter.y - extent.y * 0.5F), size, color, text);
+  const ui::Point extent = ui::measureText(text, size);
+  ui::drawText(drawList, ui::Point(leftCenter.x, leftCenter.y - extent.y * 0.5F), size, color, text);
 }
 
 std::string formatPlayTime(double seconds) {
@@ -118,9 +118,9 @@ std::string formatPlayTime(double seconds) {
 
 bool backButton(AppContext& context, const char* id, float scale) {
   (void)context;
-  const ImVec2 position(0.0F, 8.0F * scale);
+  const ui::Point position(0.0F, 8.0F * scale);
   const std::uint64_t texture = assetTexture(context, "res/return.png", 96);
-  return ui::iconButton(id, texture, position, ImVec2(78.0F * scale, 48.0F * scale), "返回", true,
+  return ui::iconButton(id, texture, position, ui::Point(78.0F * scale, 48.0F * scale), "返回", true,
       false, true);
 }
 

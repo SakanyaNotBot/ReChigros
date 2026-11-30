@@ -10,7 +10,7 @@
 #include <filesystem>
 #include <string>
 
-// Screen entry points. Each screen draws itself through ImGui for the current
+// Screen entry points. Each screen draws itself through MVC views for the current
 // frame; navigation is performed by changing AppContext::screen.
 namespace rechigros::app {
 
@@ -33,8 +33,12 @@ void startAdhocReplay(AppContext& context, const std::filesystem::path& chartFil
 
 void drawHomeScreen(AppContext& context);
 void drawLibraryScreen(AppContext& context);
+void leaveLibraryScreen();
+[[nodiscard]] int libraryScrollPosition();
 void drawDetailScreen(AppContext& context);
 void drawSettingsScreen(AppContext& context);
+void leaveSettingsScreen();
+[[nodiscard]] float settingsScrollPosition(int tab);
 // Loads the chart the recording page describes, so the page can start a render without a play
 // session having been started first. Returns false when the chart cannot be loaded.
 bool prepareRenderChart(AppContext& context, std::string& error);

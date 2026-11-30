@@ -1,236 +1,165 @@
-# ObjectivelyMVC and its two support libraries, built from the sources vendored under
-# third_party/objectivelymvc.
-#
-# The upstream projects ship autotools and Visual Studio projects only, so the source list
-# is enumerated here. All three are GNU C: they use zero-length array members, statement
-# expressions and __ATOMIC_* builtins. CMake drives one C compiler per tree, and on a
-# Windows host that compiler is MSVC, which rejects all of the above; so when the host is
-# MSVC the three libraries are compiled by a separate clang invocation into static
-# archives and imported. With any other host toolchain they are ordinary CMake targets.
-
-set(OMVC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/objectivelymvc")
-
-# Upstream generates Config.h from configure.ac. Only the release version and the POSIX
-# header probes are consumed, so it is written here instead of running autotools.
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/omvc-include")
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/omvc-include/Config.h"
-  "#pragma once\n"
-  "#define PACKAGE_VERSION \"2.5.3\"\n"
-  "#define RELEASE_VERSION \"2\"\n"
-  "#define HAVE_PTHREAD_H 1\n"
-  "#define HAVE_UNISTD_H 1\n"
-  "#define HAVE_SYS_TYPES_H 1\n")
-
-set(OMVC_INCLUDES
-  "${CMAKE_CURRENT_BINARY_DIR}/omvc-include"
-  "${OMVC_ROOT}/objectively-src"
-  "${OMVC_ROOT}/objectivelygpu-src"
-  "${OMVC_ROOT}/objectivelymvc-src")
-
-# The include directories the application needs to reach the framework headers.
-set(OMVC_PUBLIC_INCLUDES ${OMVC_INCLUDES} "${OMVC_ROOT}/objectively-src")
-
-# Include roots for the headers the framework includes as <SDL3/...>, <SDL3_ttf/...> and
-# <SDL3_image/...>. They are read from the CMake targets so a different SDL source layout
-# still works.
-set(OMVC_DEP_INCLUDES)
-foreach(dep_target SDL3::Headers SDL3_ttf::SDL3_ttf SDL3_image::SDL3_image)
-  if(TARGET ${dep_target})
-    get_target_property(dep_includes ${dep_target} INTERFACE_INCLUDE_DIRECTORIES)
-    if(dep_includes)
-      foreach(dep_include IN LISTS dep_includes)
-        if(IS_DIRECTORY "${dep_include}")
-          list(APPEND OMVC_DEP_INCLUDES "${dep_include}")
-        else()
-          # Generator expressions and build-relative paths cannot be resolved here; the
-          # fallbacks below cover the layouts this project actually uses.
+# GNU C framework sources are isolated from the application's C++ headers. MSVC hosts
+# compile these translation units with clang's MSVC ABI and archive the resulting COFF objects.
+set(OMVC_ROOT "${PROJECT_SOURCE_DIR}/third_party/objectivelymvc")
+set(OMVC_CONFIG_DIR "${CMAKE_BINARY_DIR}/omvc-include")
+file(MAKE_DIRECTORY "${OMVC_CONFIG_DIR}")
+if(MSVC)
+  set(OMVC_POSIX_HEADERS "#define HAVE_UNISTD_H 0\n#define HAVE_SYS_TIME_H 0\n")
+else()
+  set(OMVC_POSIX_HEADERS "#define HAVE_UNISTD_H 1\n#define HAVE_SYS_TIME_H 1\n")
+endif()
+configure_file("${CMAKE_CURRENT_LIST_DIR}/OmvcConfig.h.in" "${OMVC_CONFIG_DIR}/Config.h" @ONLY)
+set(OMVC_INCLUDES "${OMVC_CONFIG_DIR}"
+  "${OMVC_ROOT}/objectively-src" "${OMVC_ROOT}/objectivelygpu-src" "${OMVC_ROOT}/objectivelymvc-src")
+set(OMVC_PUBLIC_INCLUDES ${OMVC_INCLUDES})
+set(OMVC_DEP_INCLUDES
+  "${RECHIGROS_SDL_SOURCE}/include" "${SDL3_SOURCE_DIR}/include" "${sdl3_SOURCE_DIR}/include"
+  "${CMAKE_BINARY_DIR}/third_party/SDL3/include-revision"
+  "${CMAKE_BINARY_DIR}/third_party/SDL3/include"
+  "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/SDL3_ttf-3.2.2/include"
+  "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.4.8/include")
+foreach(dependency SDL3::Headers SDL3_ttf::SDL3_ttf SDL3_image::SDL3_image)
+  if(TARGET ${dependency})
+    get_target_property(includes ${dependency} INTERFACE_INCLUDE_DIRECTORIES)
+    if(includes)
+      foreach(include IN LISTS includes)
+        if(IS_DIRECTORY "${include}")
+          list(APPEND OMVC_DEP_INCLUDES "${include}")
         endif()
       endforeach()
     endif()
   endif()
 endforeach()
-if(TARGET SDL3::Headers)
-  get_target_property(sdl_include_dirs SDL3::Headers INTERFACE_INCLUDE_DIRECTORIES)
-  if(sdl_include_dirs)
-    foreach(sdl_include IN LISTS sdl_include_dirs)
-      if(IS_DIRECTORY "${sdl_include}" AND NOT sdl_include IN_LIST OMVC_DEP_INCLUDES)
-        list(APPEND OMVC_DEP_INCLUDES "${sdl_include}")
-      endif()
-    endforeach()
-  endif()
-endif()
-# The CMake targets expose their include directories through generator expressions, which
-# cannot be expanded while configuring this list. The layouts this project can produce are
-# known, so they are added directly: a local SDL3 source tree, the fetched build copy, and
-# the two fetched extension trees.
-foreach(candidate
-    "${RECHIGROS_SDL_SOURCE}/include"
-    "${PROJECT_SOURCE_DIR}/third_party/SDL3/include"
-    "${CMAKE_BINARY_DIR}/third_party/SDL3/include-revision"
-    "${CMAKE_BINARY_DIR}/third_party/SDL3/include"
-    "${RECHIGROS_DOWNLOAD_DIR}/sdl3_ttf/SDL3_ttf-3.2.2/include"
-    "${RECHIGROS_DOWNLOAD_DIR}/sdl3_image/SDL3_image-3.2.4/include")
-  if(IS_DIRECTORY "${candidate}" AND NOT candidate IN_LIST OMVC_DEP_INCLUDES)
-    list(APPEND OMVC_DEP_INCLUDES "${candidate}")
-  endif()
-endforeach()
-
 list(REMOVE_DUPLICATES OMVC_DEP_INCLUDES)
 
-set(OMVC_GNU_C_TOOLCHAIN FALSE)
 if(MSVC)
-  if(RECHIGROS_GNU_C_COMPILER AND EXISTS "${RECHIGROS_GNU_C_COMPILER}")
-    set(OMVC_GNU_C_TOOLCHAIN TRUE)
-  else()
-    message(FATAL_ERROR
-      "The interface framework is GNU C, which MSVC cannot compile. "
-      "Set -DRECHIGROS_GNU_C_COMPILER=<path to clang.exe> or build with a GNU toolchain.")
+  if(NOT RECHIGROS_GNU_C_COMPILER)
+    find_program(OMVC_CLANG NAMES clang.exe clang
+      HINTS "$ENV{LLVM_ROOT}/bin" "C:/Program Files/LLVM/bin"
+        "$ENV{ANDROID_SDK_ROOT}/ndk/27.0.12077973/toolchains/llvm/prebuilt/windows-x86_64/bin")
+    if(OMVC_CLANG)
+      set(RECHIGROS_GNU_C_COMPILER "${OMVC_CLANG}" CACHE FILEPATH "GNU C compiler" FORCE)
+    endif()
   endif()
+  if(NOT EXISTS "${RECHIGROS_GNU_C_COMPILER}")
+    message(FATAL_ERROR "ObjectivelyMVC requires clang for GNU C. Set RECHIGROS_GNU_C_COMPILER; the Android NDK clang can target the MSVC ABI.")
+  endif()
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(OMVC_WINDOWS_ARCH x64)
+    set(OMVC_WINDOWS_TRIPLE x86_64-pc-windows-msvc)
+  else()
+    set(OMVC_WINDOWS_ARCH x86)
+    set(OMVC_WINDOWS_TRIPLE i686-pc-windows-msvc)
+  endif()
+  # The official source package carries its Windows shims, GNU regex sources and static
+  # pthread/iconv dependencies. They remain in the verified download cache, not the repository.
+  rechigros_download("objectively-windows/Objectively-2.4.1.tar.gz"
+    "https://codeload.github.com/jdolan/Objectively/tar.gz/refs/tags/v2.4.1"
+    "EAE6C3382A11DE51C883357AC866DB21493AC61FA4A7C6A1840E12EFBF504EEE")
+  set(OMVC_WINDOWS_ROOT "${RECHIGROS_DOWNLOAD_DIR}/objectively-windows/Objectively-2.4.1/Objectively.vs15")
+  if(NOT EXISTS "${OMVC_WINDOWS_ROOT}/Sources/Windowly.c")
+    file(ARCHIVE_EXTRACT INPUT "${RECHIGROS_DOWNLOAD_DIR}/objectively-windows/Objectively-2.4.1.tar.gz"
+      DESTINATION "${RECHIGROS_DOWNLOAD_DIR}/objectively-windows")
+  endif()
+  rechigros_download("windows-dl/dlfcn.c"
+    "https://raw.githubusercontent.com/dlfcn-win32/dlfcn-win32/v1.4.2/src/dlfcn.c"
+    "0B7A7E71D4BEEEF7DF6AD9422DA7B311BB15EDD05AC7016D2D93FA8F90A4944E")
+  rechigros_download("windows-dl/dlfcn.h"
+    "https://raw.githubusercontent.com/dlfcn-win32/dlfcn-win32/v1.4.2/src/dlfcn.h"
+    "11AE64EE5746AF8EB1872C292222F865D0CA25FFF33868AACD6B5629C2C2B766")
+  add_library(rechigros_windows_dl STATIC "${RECHIGROS_DOWNLOAD_DIR}/windows-dl/dlfcn.c")
+  target_include_directories(rechigros_windows_dl PUBLIC "${RECHIGROS_DOWNLOAD_DIR}/windows-dl")
+  target_compile_definitions(rechigros_windows_dl PRIVATE _CRT_SECURE_NO_WARNINGS)
+  list(PREPEND OMVC_INCLUDES "${OMVC_WINDOWS_ROOT}/Sources/gnu")
+  list(APPEND OMVC_INCLUDES "${OMVC_WINDOWS_ROOT}/Sources"
+    "${OMVC_WINDOWS_ROOT}/libs/pthread/include" "${OMVC_WINDOWS_ROOT}/libs/iconv/include"
+    "${RECHIGROS_DOWNLOAD_DIR}/windows-dl")
+  set(OMVC_WINDOWS_DEFINITIONS BUILDING_OBJECTIVELY BUILDING_OBJECTIVELYGPU BUILDING_OBJECTIVELYMVC
+    PTW32_STATIC_LIB HAVE_STRUCT_TIMESPEC _UNICODE UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
 
-# build_gnu_c_library(<target> <include dirs...>)
-#   On the clang path: compiles every source into an object, archives them, and exposes the
-#   archive as an INTERFACE library so the rest of the tree links exactly like a normal
-#   static library.
-function(build_gnu_c_library omvc_target)
-  file(GLOB omvc_sources CONFIGURE_DEPENDS
-    "${OMVC_ROOT}/${ARGN}" )
-  set(omvc_include_args)
-  foreach(include IN LISTS OMVC_INCLUDES)
-    list(APPEND omvc_include_args "-I${include}")
-  endforeach()
-  # The libraries include SDL3, SDL3_ttf and SDL3_image headers by their canonical
-  # <SDL3/...> spelling, so their include roots are passed alongside the framework's own.
-  # RECHIGROS_SDL_SOURCE may be set only after this file is included, so it is re-read here.
-  if(RECHIGROS_SDL_SOURCE AND IS_DIRECTORY "${RECHIGROS_SDL_SOURCE}/include"
-     AND NOT "${RECHIGROS_SDL_SOURCE}/include" IN_LIST OMVC_DEP_INCLUDES)
-    list(APPEND OMVC_DEP_INCLUDES "${RECHIGROS_SDL_SOURCE}/include")
-  endif()
-  foreach(dep_include IN LISTS OMVC_DEP_INCLUDES)
-    list(APPEND omvc_include_args "-I${dep_include}")
-  endforeach()
-  # A GNU-compatible toolchain builds the sources directly. On Windows this is the WSL GCC
-  # or clang path, because MSVC's C front end rejects the GNU extensions these libraries
-  # use and its Windows SDK headers redefine `interface`, which is a field name here.
+function(build_gnu_c_library_from_list omvc_target)
+  set(sources ${ARGN})
   if(NOT MSVC)
-    add_library(${omvc_target} STATIC ${omvc_sources})
-    # The public includes are what consumers see; the dependency roots (SDL3, SDL3_ttf,
-    # SDL3_image) and the framework's own sibling trees are what the library's own sources
-    # need, because they include each other by <Objectively/...> and <SDL3/...> spelling.
-    target_include_directories(${omvc_target}
-      PUBLIC ${OMVC_PUBLIC_INCLUDES}
-      PRIVATE ${OMVC_DEP_INCLUDES})
-    # SDL3 is fetched during configure on this path, so its include directory is only
-    # known through the target's usage requirements. Linking the header target keeps the
-    # framework's own compilation in sync with whichever SDL3 layout the host selected.
+    add_library(${omvc_target} STATIC ${sources})
+    target_include_directories(${omvc_target} PUBLIC ${OMVC_PUBLIC_INCLUDES} PRIVATE ${OMVC_DEP_INCLUDES})
     target_link_libraries(${omvc_target} PRIVATE SDL3::Headers)
     target_compile_options(${omvc_target} PRIVATE -w)
-    # GLIBC hides dladdr's Dl_info unless the feature-test macro is on; the reference builds
-    # set it globally, and this library reads it for class introspection.
-    if(NOT WIN32)
-      target_compile_definitions(${omvc_target} PRIVATE _GNU_SOURCE)
-    endif()
-    set_target_properties(${omvc_target} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+    target_compile_definitions(${omvc_target} PRIVATE _GNU_SOURCE)
+    set_target_properties(${omvc_target} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
     return()
   endif()
-  # MSVC hosts without a clang that can escape the Windows SDK headers cannot build this
-  # framework at all; the error names the switch to set instead of failing much later.
-  if(NOT RECHIGROS_GNU_C_COMPILER)
-    message(FATAL_ERROR
-      "The interface framework is GNU C and cannot be built by MSVC. "
-      "Configure with -DRECHIGROS_GNU_C_COMPILER pointing at a clang/wsl gcc, "
-      "or set RECHIGROS_OMVC=OFF to build without it.")
-  endif()
-  set(omvc_objdir "${CMAKE_CURRENT_BINARY_DIR}/omvc-objects/${omvc_target}")
-  set(omvc_objects)
-  foreach(source IN LISTS omvc_sources)
-    get_filename_component(source_dir "${source}" DIRECTORY)
-    get_filename_component(source_name "${source}" NAME)
-    string(RANDOM LENGTH 8 salt)
-    string(MD5 stamp "${source}")
-    set(object "${omvc_objdir}/${stamp}.obj")
-    add_custom_command(
-      OUTPUT "${object}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${omvc_objdir}"
-      COMMAND "${RECHIGROS_GNU_C_COMPILER}" -c -w -O2 -fno-strict-aliasing -D_GNU_SOURCE
-              -std=gnu11 ${omvc_include_args} "${source}" -o "${object}"
-      DEPENDS "${source}"
-      COMMENT "GNU C ${source_name}"
-      VERBATIM)
-    list(APPEND omvc_objects "${object}")
+
+  set(include_arguments)
+  foreach(include IN LISTS OMVC_INCLUDES OMVC_DEP_INCLUDES)
+    list(APPEND include_arguments "-I${include}")
   endforeach()
-  set(omvc_archive "${omvc_objdir}/lib${omvc_target}.lib")
-  # CMAKE_AR on an MSVC host is lib.exe, which has no "qc" operation; it takes the output
-  # archive followed by the objects and creates the archive itself.
-  add_custom_command(
-    OUTPUT "${omvc_archive}"
-    COMMAND "${CMAKE_AR}" /nologo /OUT:${omvc_archive} ${omvc_objects}
-    COMMAND_EXPAND_LISTS
-    DEPENDS ${omvc_objects}
-    COMMENT "Archive ${omvc_target}"
-    VERBATIM)
-  add_custom_target(${omvc_target}-objects DEPENDS "${omvc_archive}")
+  set(definitions)
+  foreach(definition IN LISTS OMVC_WINDOWS_DEFINITIONS)
+    list(APPEND definitions "-D${definition}")
+  endforeach()
+  file(GLOB_RECURSE headers CONFIGURE_DEPENDS "${OMVC_ROOT}/*.h" "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(codegen -O0 -gcodeview -fms-runtime-lib=dll_dbg)
+  elseif(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+    set(codegen -O2 -gcodeview -DNDEBUG -fms-runtime-lib=dll)
+  elseif(CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
+    set(codegen -Os -DNDEBUG -fms-runtime-lib=dll)
+  else()
+    set(codegen -O2 -DNDEBUG -fms-runtime-lib=dll)
+  endif()
+  set(objects)
+  set(directory "${CMAKE_BINARY_DIR}/omvc-objects/${omvc_target}")
+  foreach(source IN LISTS sources)
+    string(MD5 stamp "${source}")
+    get_filename_component(name "${source}" NAME)
+    set(object "${directory}/${stamp}.obj")
+    add_custom_command(OUTPUT "${object}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+      COMMAND "${RECHIGROS_GNU_C_COMPILER}" --target=${OMVC_WINDOWS_TRIPLE}
+        -c -w ${codegen} -std=gnu11 -fno-strict-aliasing
+        ${definitions} ${include_arguments} "${source}" -o "${object}"
+      DEPENDS "${source}" ${headers}
+      COMMENT "GNU C ${name}" VERBATIM)
+    list(APPEND objects "${object}")
+  endforeach()
+  set(archive "${directory}/${omvc_target}.lib")
+  add_custom_command(OUTPUT "${archive}"
+    COMMAND "${CMAKE_AR}" /nologo /OUT:${archive} ${objects}
+    COMMAND_EXPAND_LISTS DEPENDS ${objects} COMMENT "Archive ${omvc_target}" VERBATIM)
+  add_custom_target(${omvc_target}-objects DEPENDS "${archive}")
   add_library(${omvc_target} INTERFACE)
   add_dependencies(${omvc_target} ${omvc_target}-objects)
+  target_link_libraries(${omvc_target} INTERFACE "${archive}")
   target_include_directories(${omvc_target} INTERFACE ${OMVC_PUBLIC_INCLUDES})
-  target_link_libraries(${omvc_target} INTERFACE "${omvc_archive}")
+  target_compile_definitions(${omvc_target} INTERFACE ${OMVC_WINDOWS_DEFINITIONS})
 endfunction()
 
-# Objectively's HTTP client is not used by the interface framework: nothing under
-# ObjectivelyMVC includes RESTClient or URLSession. They need libcurl, which is not part of
-# this project's dependency set, so they are left out of the build rather than pulling a
-# network stack in for an interface toolkit.
-file(GLOB OBJECTIVELY_ALL CONFIGURE_DEPENDS "${OMVC_ROOT}/objectively-src/Objectively/*.c")
-set(OBJECTIVELY_SOURCES)
-foreach(source IN LISTS OBJECTIVELY_ALL)
-  get_filename_component(source_name "${source}" NAME)
-  if(source_name MATCHES "^(RESTClient|URLSession|URLSessionDataTask|URLSessionDownloadTask|URLSessionTask|URLSessionUploadTask)\\.c$")
-    continue()
-  endif()
-  list(APPEND OBJECTIVELY_SOURCES "${source}")
-endforeach()
-
-# build_gnu_c_library takes a glob, so the filtered list is passed through a variable instead
-# of being re-globbed.
-function(build_gnu_c_library_from_list omvc_target)
-  set(omvc_sources ${ARGN})
-  # Everything below mirrors build_gnu_c_library, but with an explicit source list.
-  set(omvc_include_args)
-  foreach(include IN LISTS OMVC_INCLUDES)
-    list(APPEND omvc_include_args "-I${include}")
-  endforeach()
-  if(RECHIGROS_SDL_SOURCE AND IS_DIRECTORY "${RECHIGROS_SDL_SOURCE}/include"
-     AND NOT "${RECHIGROS_SDL_SOURCE}/include" IN_LIST OMVC_DEP_INCLUDES)
-    list(APPEND OMVC_DEP_INCLUDES "${RECHIGROS_SDL_SOURCE}/include")
-  endif()
-  foreach(dep_include IN LISTS OMVC_DEP_INCLUDES)
-    list(APPEND omvc_include_args "-I${dep_include}")
-  endforeach()
-  add_library(${omvc_target} STATIC ${omvc_sources})
-  target_include_directories(${omvc_target}
-    PUBLIC ${OMVC_PUBLIC_INCLUDES}
-    PRIVATE ${OMVC_DEP_INCLUDES})
-  target_link_libraries(${omvc_target} PRIVATE SDL3::Headers)
-  target_compile_options(${omvc_target} PRIVATE -w)
-  if(NOT WIN32)
-    target_compile_definitions(${omvc_target} PRIVATE _GNU_SOURCE)
-  endif()
-  set_target_properties(${omvc_target} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
-endfunction()
-
-build_gnu_c_library_from_list(objectively ${OBJECTIVELY_SOURCES})
-# The Windows-only Windowly shim lives beside the Visual Studio project, not in Sources.
+file(GLOB objectively_sources CONFIGURE_DEPENDS "${OMVC_ROOT}/objectively-src/Objectively/*.c")
+# The framework does not use Objectively's HTTP client; no additional network library is needed.
+list(FILTER objectively_sources EXCLUDE REGEX "/(RESTClient|URLSession|URLSessionDataTask|URLSessionDownloadTask|URLSessionTask|URLSessionUploadTask)\\.c$")
 if(MSVC)
-  target_include_directories(objectively INTERFACE "${OMVC_ROOT}/objectively-src")
+  list(APPEND objectively_sources "${OMVC_WINDOWS_ROOT}/Sources/Windowly.c"
+    "${OMVC_WINDOWS_ROOT}/Sources/gnu/regex.c")
 endif()
-
-build_gnu_c_library(objectivelygpu objectivelygpu-src/ObjectivelyGPU/*.c)
-build_gnu_c_library(objectivelymvc objectivelymvc-src/ObjectivelyMVC/*.c)
-
+file(GLOB objectivelygpu_sources CONFIGURE_DEPENDS "${OMVC_ROOT}/objectivelygpu-src/ObjectivelyGPU/*.c")
+file(GLOB objectivelymvc_sources CONFIGURE_DEPENDS "${OMVC_ROOT}/objectivelymvc-src/ObjectivelyMVC/*.c")
+build_gnu_c_library_from_list(objectively ${objectively_sources})
+build_gnu_c_library_from_list(objectivelygpu ${objectivelygpu_sources})
+build_gnu_c_library_from_list(objectivelymvc ${objectivelymvc_sources})
 target_link_libraries(objectivelygpu INTERFACE ${RECHIGROS_SDL_TARGET})
 target_link_libraries(objectivelymvc INTERFACE objectivelygpu SDL3_ttf::SDL3_ttf SDL3_image::SDL3_image)
-
-# dladdr (used by class introspection) lives in libdl on ELF platforms.
-if(UNIX AND NOT APPLE AND NOT ANDROID)
-  target_link_libraries(objectively INTERFACE dl)
+if(MSVC)
+  target_link_libraries(objectively INTERFACE
+    "${OMVC_WINDOWS_ROOT}/libs/pthread/lib/${OMVC_WINDOWS_ARCH}/pthread.lib"
+    "${OMVC_WINDOWS_ROOT}/libs/iconv/lib/${OMVC_WINDOWS_ARCH}/iconv.lib"
+    rechigros_windows_dl ws2_32 legacy_stdio_definitions)
+else()
+  if(CMAKE_DL_LIBS)
+    target_link_libraries(objectively INTERFACE ${CMAKE_DL_LIBS})
+  endif()
+  if(NOT ANDROID)
+    find_package(Iconv REQUIRED)
+    target_link_libraries(objectively INTERFACE Iconv::Iconv)
+  endif()
 endif()

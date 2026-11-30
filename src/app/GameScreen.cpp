@@ -17,6 +17,7 @@
 #include "rechigros/render/scene/Transition.hpp"
 
 #include <SDL3/SDL_log.h>
+#include <SDL3/SDL_timer.h>
 
 #include <algorithm>
 #include <array>
@@ -231,9 +232,12 @@ void applyPracticeSeek(AppContext& context, double targetChartTime) {
   // instead of correcting towards it. Its own discontinuity detection only catches large jumps;
   // a small forward seek would otherwise be treated as normal advance and the extrapolated
   // position would briefly run ahead of where the run actually is.
-  game.smoothClock.reset(game.playheadSec, context.nowSec);
+  game.smoothClock.reset(game.playheadSec, context.wallTimeSec);
   game.smoothClockValid = true;
   game.smoothedPlayheadSec = game.playheadSec;
+  game.presentationPlayheadSec = game.playheadSec;
+  game.presentation.reset(*game.chart, game.session.judgement());
+  game.judgementEvents.clear();
   if (game.pause != GameRuntime::Pause::None) {
     game.pausePlayheadSec = game.playheadSec;
     game.pausePlayheadValid = true;
@@ -385,7 +389,7 @@ void finishGame(AppContext& context) {
   context.screen = Screen::Result;
 }
 
-void drawDebugOverlay(AppContext& context, ImDrawList* drawList) {
+void drawDebugOverlay(AppContext& context, ui::Paint* drawList) {
   const auto& game = context.game;
   const auto& judgement = game.session.judgement();
   const float scale = layoutScale();
@@ -393,7 +397,7 @@ void drawDebugOverlay(AppContext& context, ImDrawList* drawList) {
   int line = 0;
   const auto draw = [&](const char* format, auto... arguments) {
     std::snprintf(buffer, sizeof(buffer), format, arguments...);
-    ui::drawText(drawList, ImVec2(14.0F * scale, (14.0F + static_cast<float>(line) * 22.0F) * scale),
+    ui::drawText(drawList, ui::Point(14.0F * scale, (14.0F + static_cast<float>(line) * 22.0F) * scale),
         15.0F * scale, ui::rgba(0xFFFFFFFFU), buffer);
     ++line;
   };
@@ -450,17 +454,17 @@ float practicePanelScale(const GameStagePixels& stage) {
   return std::clamp(std::min(byHeight, byWidth), 0.5F, 1.0F);
 }
 
-void drawRoundedRect(ImDrawList* drawList, float x, float y, float width, float height,
-    float radius, ImU32 color) {
+void drawRoundedRect(ui::Paint* drawList, float x, float y, float width, float height,
+    float radius, ui::Color color) {
   if (width <= 0.0F || height <= 0.0F) return;
-  drawList->AddRectFilled(ImVec2(x, y), ImVec2(x + width, y + height), color, radius);
+  drawList->fillRect(ui::Point(x, y), ui::Point(x + width, y + height), color, radius);
 }
 
-void drawCard(ImDrawList* drawList, float x, float y, float width, float height, float dp) {
+void drawCard(ui::Paint* drawList, float x, float y, float width, float height, float dp) {
   const float radius = dp * 16.0F;
-  drawRoundedRect(drawList, x, y, width, height, radius, IM_COL32(255, 255, 255, 23));
+  drawRoundedRect(drawList, x, y, width, height, radius, ui::color(255, 255, 255, 23));
   drawRoundedRect(drawList, x + dp, y + dp, width - dp * 2.0F, height - dp * 2.0F,
-      std::max(dp * 2.0F, radius - dp), IM_COL32(11, 13, 17, 224));
+      std::max(dp * 2.0F, radius - dp), ui::color(11, 13, 17, 224));
 }
 
 // One rasterised line measured on the pixel grid. Glyph offsets are relative to the
@@ -532,11 +536,11 @@ TextRun measureTextRun(std::string_view text, float pixelSize, bool bold) {
 }
 
 // Draws a measured run with its ink top-left at (inkX, inkY), scaled by `scale`.
-void drawTextRun(ImDrawList* drawList, const TextRun& run, float inkX, float inkY, float scale,
-    ImU32 color) {
+void drawTextRun(ui::Paint* drawList, const TextRun& run, float inkX, float inkY, float scale,
+    ui::Color color) {
   if (!run.valid || scale <= 0.0F) return;
   auto& cache = ui::fontCache();
-  const auto texture = static_cast<ImTextureID>(cache.textureId());
+  const auto texture = static_cast<std::uint64_t>(cache.textureId());
   float penX = 0.0F;
   std::uint32_t previous = 0;
   for (const auto& item : run.glyphs) {
@@ -546,9 +550,9 @@ void drawTextRun(ImDrawList* drawList, const TextRun& run, float inkX, float ink
     if (glyph->width > 0.0F && glyph->height > 0.0F) {
       const float x = inkX + (penX + glyph->offsetX - run.inkLeft) * scale;
       const float y = inkY + (glyph->offsetY - run.inkTop) * scale;
-      drawList->AddImage(texture, ImVec2(x, y),
-          ImVec2(x + glyph->width * scale, y + glyph->height * scale), ImVec2(glyph->u0, glyph->v0),
-          ImVec2(glyph->u1, glyph->v1), color);
+      drawList->image(texture, ui::Point(x, y),
+          ui::Point(x + glyph->width * scale, y + glyph->height * scale), ui::Point(glyph->u0, glyph->v0),
+          ui::Point(glyph->u1, glyph->v1), color);
     }
     penX += glyph->advance;
     previous = item.codepoint;
@@ -557,8 +561,8 @@ void drawTextRun(ImDrawList* drawList, const TextRun& run, float inkX, float ink
 
 // Reference panel text: rasterised at a stage-relative base size with 25% padding, then
 // scaled so the whole texture is exactly `heightPx` tall.
-void drawPanelText(ImDrawList* drawList, std::string_view text, const GameStagePixels& stage,
-    float heightPx, int align, float x, float centerY, ImU32 color) {
+void drawPanelText(ui::Paint* drawList, std::string_view text, const GameStagePixels& stage,
+    float heightPx, int align, float x, float centerY, ui::Color color) {
   if (heightPx <= 0.0F || text.empty()) return;
   const float baseSize = std::max(16.0F, std::round(stage.width * (50.0F / 1350.0F)));
   const float pad = std::max(4.0F, std::round(baseSize * 0.25F));
@@ -579,7 +583,7 @@ void drawPanelText(ImDrawList* drawList, std::string_view text, const GameStageP
 }
 
 // Countdown digit: drawn at its natural pixel size, centred on the given point.
-void drawCountdownDigit(ImDrawList* drawList, std::string_view text, float textPx, float centerX,
+void drawCountdownDigit(ui::Paint* drawList, std::string_view text, float textPx, float centerX,
     float centerY, float alpha) {
   if (alpha <= 0.001F || text.empty()) return;
   const TextRun run = measureTextRun(text, textPx, true);
@@ -594,10 +598,10 @@ void drawCountdownDigit(ImDrawList* drawList, std::string_view text, float textP
   const float shadowRadius = std::max(1.0F, textPx * 0.12F);
   const float shadowY = std::max(1.0F, textPx * 0.06F);
   drawTextRun(drawList, run, inkX, inkY + shadowY + shadowRadius * 0.5F, 1.0F,
-      IM_COL32(0, 0, 0, static_cast<int>(baseAlpha * 0.26F)));
+      ui::color(0, 0, 0, static_cast<int>(baseAlpha * 0.26F)));
   drawTextRun(drawList, run, inkX, inkY + shadowY, 1.0F,
-      IM_COL32(0, 0, 0, static_cast<int>(baseAlpha * 0.4F)));
-  drawTextRun(drawList, run, inkX, inkY, 1.0F, IM_COL32(255, 255, 255, baseAlpha));
+      ui::color(0, 0, 0, static_cast<int>(baseAlpha * 0.4F)));
+  drawTextRun(drawList, run, inkX, inkY, 1.0F, ui::color(255, 255, 255, baseAlpha));
 }
 
 // The pause icon artwork stores the shape in its alpha channel with a dark RGB payload, so
@@ -637,13 +641,13 @@ std::uint64_t whiteIconTexture(const char* relativePath) {
 // Pause button icon plate: the reference draws its icon artwork stretched to the button
 // rect with the pixels forced to white. A missing texture falls back to a plain geometric
 // glyph.
-void drawPauseIcon(AppContext& context, ImDrawList* drawList, const char* asset,
+void drawPauseIcon(AppContext& context, ui::Paint* drawList, const char* asset,
     float x, float y, float width, float height, float alpha, int fallbackKind) {
-  const ImU32 tint = IM_COL32(255, 255, 255,
+  const ui::Color tint = ui::color(255, 255, 255,
       static_cast<int>(std::clamp(alpha, 0.0F, 1.0F) * 255.0F));
   if (const std::uint64_t texture = whiteIconTexture(asset); texture != 0) {
-    drawList->AddImage(static_cast<ImTextureID>(texture), ImVec2(x, y), ImVec2(x + width, y + height),
-        ImVec2(0.0F, 0.0F), ImVec2(1.0F, 1.0F), tint);
+    drawList->image(static_cast<std::uint64_t>(texture), ui::Point(x, y), ui::Point(x + width, y + height),
+        ui::Point(0.0F, 0.0F), ui::Point(1.0F, 1.0F), tint);
     return;
   }
   (void)context;
@@ -657,21 +661,21 @@ void drawPauseIcon(AppContext& context, ImDrawList* drawList, const char* asset,
   const float thickness = std::max(2.0F, width * 0.075F);
   switch (fallbackKind) {
     case 0: {
-      drawList->AddLine(ImVec2(right, top), ImVec2(left, centerY), tint, thickness);
-      drawList->AddLine(ImVec2(left, centerY), ImVec2(right, bottom), tint, thickness);
+      ui::drawLine(drawList, ui::Point(right, top), ui::Point(left, centerY), tint, thickness);
+      ui::drawLine(drawList, ui::Point(left, centerY), ui::Point(right, bottom), tint, thickness);
       break;
     }
     case 1: {
-      drawList->PathArcTo(ImVec2(centerX, centerY), (right - left) * 0.42F,
+      drawList->arc(ui::Point(centerX, centerY), (right - left) * 0.42F,
           std::numbers::pi_v<float> * 0.15F, std::numbers::pi_v<float> * 1.75F, 24);
-      drawList->PathStroke(tint, 0, thickness);
-      drawList->AddTriangleFilled(ImVec2(right, centerY - (right - left) * 0.18F),
-          ImVec2(right + (right - left) * 0.10F, centerY),
-          ImVec2(right, centerY + (right - left) * 0.18F), tint);
+      ui::drawPathStroke(drawList, tint, thickness);
+      drawList->triangle(ui::Point(right, centerY - (right - left) * 0.18F),
+          ui::Point(right + (right - left) * 0.10F, centerY),
+          ui::Point(right, centerY + (right - left) * 0.18F), tint);
       break;
     }
     default: {
-      drawList->AddTriangleFilled(ImVec2(left, top), ImVec2(left, bottom), ImVec2(right, centerY),
+      drawList->triangle(ui::Point(left, top), ui::Point(left, bottom), ui::Point(right, centerY),
           tint);
       break;
     }
@@ -681,9 +685,9 @@ void drawPauseIcon(AppContext& context, ImDrawList* drawList, const char* asset,
 // Pause button geometry, mirroring the reference's stage-fraction layout.
 struct PauseButtonRects {
   float size{};
-  ImVec2 exit{};
-  ImVec2 restart{};
-  ImVec2 continueButton{};
+  ui::Point exit{};
+  ui::Point restart{};
+  ui::Point continueButton{};
 };
 
 PauseButtonRects computePauseButtonRects(const GameStagePixels& stage) {
@@ -694,9 +698,9 @@ PauseButtonRects computePauseButtonRects(const GameStagePixels& stage) {
   gap = std::min(gap, maxGap * 0.95F);
   const float top = stage.top + stage.height * 0.5F - rects.size * 0.5F;
   const float centerX = stage.left + stage.width * 0.5F;
-  rects.exit = ImVec2(centerX - gap - rects.size, top);
-  rects.restart = ImVec2(centerX - rects.size * 0.5F, top);
-  rects.continueButton = ImVec2(centerX + gap, top);
+  rects.exit = ui::Point(centerX - gap - rects.size, top);
+  rects.restart = ui::Point(centerX - rects.size * 0.5F, top);
+  rects.continueButton = ui::Point(centerX + gap, top);
   return rects;
 }
 
@@ -989,9 +993,8 @@ void setPracticeSpeed(AppContext& context, float speed) {
   // A speed change alters the rate the drawing clock predicts at. Restarting it from the
   // current playhead keeps the old rate out of the correction window, so the picture does not
   // lurch while the average re-converges.
-  game.smoothClock.reset(game.playheadSec, context.nowSec);
+  game.smoothClock.reset(game.smoothedPlayheadSec, context.wallTimeSec);
   game.smoothClockValid = true;
-  game.smoothedPlayheadSec = game.playheadSec;
 }
 
 void updatePracticeFineScrub(AppContext& context) {
@@ -1042,23 +1045,23 @@ void applyPracticeJudgeWindowFromTouch(
 }
 
 // Draws one practice button plate.
-void drawPracticeButton(ImDrawList* drawList, const GameStagePixels& stage,
+void drawPracticeButton(ui::Paint* drawList, const GameStagePixels& stage,
     const PracticeLayout& layout, float x, float y, float width, float height,
     std::string_view label, bool accent) {
   const float dp = layout.dp;
   const float radius = dp * 11.0F;
   if (accent) {
-    drawRoundedRect(drawList, x, y, width, height, radius, IM_COL32(255, 199, 71, 230));
+    drawRoundedRect(drawList, x, y, width, height, radius, ui::color(255, 199, 71, 230));
     drawRoundedRect(drawList, x + dp, y + dp, width - dp * 2.0F, height - dp * 2.0F,
-        std::max(dp * 2.0F, radius - dp), IM_COL32(255, 199, 71, 36));
+        std::max(dp * 2.0F, radius - dp), ui::color(255, 199, 71, 36));
     drawPanelText(drawList, label, stage, dp * 18.0F, 1, x + width * 0.5F, y + height * 0.5F,
-        IM_COL32(255, 219, 242, 255));
+        ui::color(255, 219, 242, 255));
   } else {
-    drawRoundedRect(drawList, x, y, width, height, radius, IM_COL32(255, 255, 255, 41));
+    drawRoundedRect(drawList, x, y, width, height, radius, ui::color(255, 255, 255, 41));
     drawRoundedRect(drawList, x + dp, y + dp, width - dp * 2.0F, height - dp * 2.0F,
-        std::max(dp * 2.0F, radius - dp), IM_COL32(255, 255, 255, 11));
+        std::max(dp * 2.0F, radius - dp), ui::color(255, 255, 255, 11));
     drawPanelText(drawList, label, stage, dp * 18.0F, 1, x + width * 0.5F, y + height * 0.5F,
-        IM_COL32(224, 224, 224, 235));
+        ui::color(224, 224, 224, 235));
   }
 }
 
@@ -1067,14 +1070,13 @@ void drawPracticeButton(ImDrawList* drawList, const GameStagePixels& stage,
 // that opened the menu or that belongs to another page.
 bool updatePracticeInteractions(AppContext& context, const PracticeLayout& layout,
     bool pressAllowed) {
-  auto& io = ImGui::GetIO();
-  const ImVec2 mouse = io.MousePos;
+  const ui::Point mouse = ui::input().pointer;
   bool consumed = false;
 
   // Buttons are placed on a grid and hit-tested directly, matching the reference's
-  // touch-down activation instead of ImGui's press/release cycle.
+  // touch-down activation instead of a release-triggered action.
   const auto pressButton = [&](float x, float y, float width, float height) {
-    return pressAllowed && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && mouse.x >= x
+    return pressAllowed && ui::input().pressed && mouse.x >= x
         && mouse.x <= x + width && mouse.y >= y && mouse.y <= y + height;
   };
   const float gap = layout.dp * 10.0F;
@@ -1108,7 +1110,7 @@ bool updatePracticeInteractions(AppContext& context, const PracticeLayout& layou
   }
 
   // The three sliders activate on press and keep following the pointer while held.
-  if (pressAllowed && gPractice.dragMode == 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+  if (pressAllowed && gPractice.dragMode == 0 && ui::input().pressed) {
     if (mouse.x >= layout.speedTrackLeft && mouse.x <= layout.speedRight &&
         mouse.y >= layout.speedTop && mouse.y <= layout.speedBottom) {
       gPractice.dragMode = 1;
@@ -1147,7 +1149,7 @@ bool updatePracticeInteractions(AppContext& context, const PracticeLayout& layou
 
   if (gPractice.dragMode != 0) {
     consumed = true;
-    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    if (ui::input().down) {
       switch (gPractice.dragMode) {
         case 1: applyPracticeSpeedFromTouch(context, layout, mouse.x); break;
         case 2: {
@@ -1172,7 +1174,7 @@ bool updatePracticeInteractions(AppContext& context, const PracticeLayout& layou
         default: break;
       }
     }
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    if (!ui::input().down) {
       gPractice.dragMode = 0;
       gPractice.scrubFine = false;
       gPractice.scrubFineBlocked = false;
@@ -1188,7 +1190,7 @@ bool updatePracticeInteractions(AppContext& context, const PracticeLayout& layou
 }
 
 // Draws the practice timeline panel (reference drawPracticeMenu).
-void drawPracticePanel(AppContext& context, ImDrawList* drawList, const GameStagePixels& stage,
+void drawPracticePanel(AppContext& context, ui::Paint* drawList, const GameStagePixels& stage,
     const PracticeLayout& layout) {
   const float dp = layout.dp;
   drawCard(drawList, layout.panelLeft, layout.panelTop, layout.panelWidth, layout.panelHeight, dp);
@@ -1200,9 +1202,9 @@ void drawPracticePanel(AppContext& context, ImDrawList* drawList, const GameStag
   const std::string elapsedText = scrubbing ? practiceFormatTimePrecise(playhead)
                                             : practiceFormatTime(playhead);
   drawPanelText(drawList, elapsedText, stage, dp * 15.0F, 0, layout.panelLeft + layout.pad,
-      timesCenterY, IM_COL32(235, 235, 235, 235));
+      timesCenterY, ui::color(235, 235, 235, 235));
   drawPanelText(drawList, "/  " + practiceFormatTime(duration), stage, dp * 15.0F, 2,
-      layout.panelLeft + layout.panelWidth - layout.pad, timesCenterY, IM_COL32(235, 235, 235, 115));
+      layout.panelLeft + layout.panelWidth - layout.pad, timesCenterY, ui::color(235, 235, 235, 115));
 
   // Timeline track, fill, loop markers and playhead knob.
   const float trackLeft = layout.timelineLeft;
@@ -1210,12 +1212,12 @@ void drawPracticePanel(AppContext& context, ImDrawList* drawList, const GameStag
   const float trackCenterY = (layout.timelineTop + layout.timelineBottom) * 0.5F;
   const float trackHeight = layout.trackHeight;
   drawRoundedRect(drawList, trackLeft, trackCenterY - trackHeight * 0.5F, trackRight - trackLeft,
-      trackHeight, trackHeight * 0.5F, IM_COL32(255, 255, 255, 36));
+      trackHeight, trackHeight * 0.5F, ui::color(255, 255, 255, 36));
   const float fraction = static_cast<float>(std::clamp(playhead / duration, 0.0, 1.0));
   const float playX = trackLeft + (trackRight - trackLeft) * fraction;
   if (playX > trackLeft + dp) {
-    const ImU32 fillColor = gPractice.scrubFine ? IM_COL32(255, 199, 71, 242)
-                                                : IM_COL32(255, 255, 255, 217);
+    const ui::Color fillColor = gPractice.scrubFine ? ui::color(255, 199, 71, 242)
+                                                : ui::color(255, 255, 255, 217);
     drawRoundedRect(drawList, trackLeft, trackCenterY - trackHeight * 0.5F, playX - trackLeft,
         trackHeight, trackHeight * 0.5F, fillColor);
   }
@@ -1230,21 +1232,21 @@ void drawPracticePanel(AppContext& context, ImDrawList* drawList, const GameStag
         static_cast<float>(std::clamp(gPractice.repeatToSec / duration, 0.0, 1.0));
     if (toX - fromX > dp) {
       drawRoundedRect(drawList, fromX, trackCenterY - trackHeight * 0.5F, toX - fromX, trackHeight,
-          trackHeight * 0.5F, IM_COL32(255, 204, 77, 140));
+          trackHeight * 0.5F, ui::color(255, 204, 77, 140));
     }
     drawRoundedRect(drawList, fromX - dp * 1.5F, trackCenterY - (trackHeight + dp * 10.0F) * 0.5F,
-        dp * 3.0F, trackHeight + dp * 10.0F, dp * 1.5F, IM_COL32(255, 204, 77, 255));
+        dp * 3.0F, trackHeight + dp * 10.0F, dp * 1.5F, ui::color(255, 204, 77, 255));
     drawRoundedRect(drawList, toX - dp * 1.5F, trackCenterY - (trackHeight + dp * 10.0F) * 0.5F,
-        dp * 3.0F, trackHeight + dp * 10.0F, dp * 1.5F, IM_COL32(255, 204, 77, 255));
+        dp * 3.0F, trackHeight + dp * 10.0F, dp * 1.5F, ui::color(255, 204, 77, 255));
   }
   const float knobRadius = (gPractice.dragMode == 2 ? dp * 9.0F : dp * 7.5F);
   if (gPractice.scrubFine) {
-    drawList->AddCircleFilled(ImVec2(playX, trackCenterY), knobRadius + dp * 3.0F,
-        IM_COL32(255, 199, 71, 242));
+    drawList->circle(ui::Point(playX, trackCenterY), knobRadius + dp * 3.0F,
+        ui::color(255, 199, 71, 242));
   }
-  drawList->AddCircleFilled(ImVec2(playX, trackCenterY), knobRadius + dp * 1.5F,
-      IM_COL32(15, 18, 23, 217));
-  drawList->AddCircleFilled(ImVec2(playX, trackCenterY), knobRadius, IM_COL32(255, 255, 255, 255));
+  drawList->circle(ui::Point(playX, trackCenterY), knobRadius + dp * 1.5F,
+      ui::color(15, 18, 23, 217));
+  drawList->circle(ui::Point(playX, trackCenterY), knobRadius, ui::color(255, 255, 255, 255));
   if (hasRange) {
     const float letterGap = dp * 22.0F;
     float leftLetterX = fromX;
@@ -1260,9 +1262,9 @@ void drawPracticePanel(AppContext& context, ImDrawList* drawList, const GameStag
     rightLetterX = std::clamp(rightLetterX, minX, maxX);
     const float letterY = layout.timelineTop - dp * 10.0F;
     drawPanelText(drawList, "A", stage, dp * 14.0F, 1, leftLetterX, letterY,
-        IM_COL32(229, 229, 229, 229));
+        ui::color(229, 229, 229, 229));
     drawPanelText(drawList, "B", stage, dp * 14.0F, 1, rightLetterX, letterY,
-        IM_COL32(229, 229, 229, 229));
+        ui::color(229, 229, 229, 229));
   }
 
   // Five action buttons.
@@ -1290,24 +1292,24 @@ void drawPracticePanel(AppContext& context, ImDrawList* drawList, const GameStag
   std::snprintf(speedLabel, sizeof(speedLabel), "×%.2f",
       static_cast<double>(context.game.musicSpeed));
   drawPanelText(drawList, speedLabel, stage, dp * 18.0F, 2, layout.speedTrackLeft - dp * 12.0F,
-      speedCenterY, IM_COL32(235, 235, 235, 184));
+      speedCenterY, ui::color(235, 235, 235, 184));
   const float speedWidth = layout.speedRight - layout.speedTrackLeft;
   const float speedFraction = std::clamp(
       (context.game.musicSpeed - kPracticeSpeedMin) / (kPracticeSpeedMax - kPracticeSpeedMin), 0.0F,
       1.0F);
   const float thumbX = layout.speedTrackLeft + speedWidth * speedFraction;
   drawRoundedRect(drawList, layout.speedTrackLeft, speedCenterY - dp * 3.0F, speedWidth, dp * 6.0F,
-      dp * 3.0F, IM_COL32(255, 255, 255, 33));
+      dp * 3.0F, ui::color(255, 255, 255, 33));
   if (thumbX > layout.speedTrackLeft + dp) {
     drawRoundedRect(drawList, layout.speedTrackLeft, speedCenterY - dp * 3.0F,
-        thumbX - layout.speedTrackLeft, dp * 6.0F, dp * 3.0F, IM_COL32(255, 255, 255, 204));
+        thumbX - layout.speedTrackLeft, dp * 6.0F, dp * 3.0F, ui::color(255, 255, 255, 204));
   }
-  drawList->AddCircleFilled(ImVec2(thumbX, speedCenterY), dp * 8.5F, IM_COL32(13, 14, 18, 217));
-  drawList->AddCircleFilled(ImVec2(thumbX, speedCenterY), dp * 7.0F, IM_COL32(255, 255, 255, 255));
+  drawList->circle(ui::Point(thumbX, speedCenterY), dp * 8.5F, ui::color(13, 14, 18, 217));
+  drawList->circle(ui::Point(thumbX, speedCenterY), dp * 7.0F, ui::color(255, 255, 255, 255));
 }
 
 // Draws the judgement-window panel (reference drawJudgeMenu).
-void drawJudgePanel(AppContext& context, ImDrawList* drawList, const GameStagePixels& stage,
+void drawJudgePanel(AppContext& context, ui::Paint* drawList, const GameStagePixels& stage,
     const PracticeLayout& layout) {
   if (!context.game.practice || context.game.challenge) return;
   const float dp = layout.dp;
@@ -1336,64 +1338,64 @@ void drawJudgePanel(AppContext& context, ImDrawList* drawList, const GameStagePi
   const float redRight = zoneRight + redEach;
   const float cap = barHeight * 0.5F;
   drawRoundedRect(drawList, barLeft, barCenterY - barHeight * 0.5F,
-      redLeft + cap - barLeft, barHeight, cap, IM_COL32(224, 227, 235, 140));
+      redLeft + cap - barLeft, barHeight, cap, ui::color(224, 227, 235, 140));
   drawRoundedRect(drawList, redRight - cap, barCenterY - barHeight * 0.5F,
-      barRight - (redRight - cap), barHeight, cap, IM_COL32(224, 227, 235, 140));
+      barRight - (redRight - cap), barHeight, cap, ui::color(224, 227, 235, 140));
   if (zoneLeft - redLeft > 0.5F) {
-    drawList->AddRectFilled(ImVec2(redLeft, layout.judgeBarTop),
-        ImVec2(zoneLeft, layout.judgeBarBottom), IM_COL32(255, 92, 97, 242));
+    drawList->fillRect(ui::Point(redLeft, layout.judgeBarTop),
+        ui::Point(zoneLeft, layout.judgeBarBottom), ui::color(255, 92, 97, 242));
   }
   if (redRight - zoneRight > 0.5F) {
-    drawList->AddRectFilled(ImVec2(zoneRight, layout.judgeBarTop),
-        ImVec2(redRight, layout.judgeBarBottom), IM_COL32(255, 92, 97, 242));
+    drawList->fillRect(ui::Point(zoneRight, layout.judgeBarTop),
+        ui::Point(redRight, layout.judgeBarBottom), ui::color(255, 92, 97, 242));
   }
   if (goldLeft - zoneLeft > 0.5F) {
-    drawList->AddRectFilled(ImVec2(zoneLeft, layout.judgeBarTop),
-        ImVec2(goldLeft, layout.judgeBarBottom), IM_COL32(107, 173, 255, 242));
+    drawList->fillRect(ui::Point(zoneLeft, layout.judgeBarTop),
+        ui::Point(goldLeft, layout.judgeBarBottom), ui::color(107, 173, 255, 242));
   }
   if (zoneRight - goldRight > 0.5F) {
-    drawList->AddRectFilled(ImVec2(goldRight, layout.judgeBarTop),
-        ImVec2(zoneRight, layout.judgeBarBottom), IM_COL32(107, 173, 255, 242));
+    drawList->fillRect(ui::Point(goldRight, layout.judgeBarTop),
+        ui::Point(zoneRight, layout.judgeBarBottom), ui::color(107, 173, 255, 242));
   }
-  drawList->AddRectFilled(ImVec2(goldLeft, layout.judgeBarTop),
-      ImVec2(goldRight, layout.judgeBarBottom), IM_COL32(255, 199, 71, 242));
-  drawList->AddRectFilled(ImVec2(centerX - dp, layout.judgeBarTop - dp * 3.0F),
-      ImVec2(centerX + dp, layout.judgeBarBottom + dp * 3.0F), IM_COL32(255, 255, 255, 217));
+  drawList->fillRect(ui::Point(goldLeft, layout.judgeBarTop),
+      ui::Point(goldRight, layout.judgeBarBottom), ui::color(255, 199, 71, 242));
+  drawList->fillRect(ui::Point(centerX - dp, layout.judgeBarTop - dp * 3.0F),
+      ui::Point(centerX + dp, layout.judgeBarBottom + dp * 3.0F), ui::color(255, 255, 255, 217));
 
   // One slider row per adjustable window.
   const auto sliderRow = [&](float top, float bottom, const char* label, double valueMs,
-                             double minMs, double maxMs, ImU32 color, float valueX) {
+                             double minMs, double maxMs, ui::Color color, float valueX) {
     const float centerY = (top + bottom) * 0.5F;
     drawPanelText(drawList, label, stage, dp * 14.0F, 0, layout.judgePerfectLeft - dp * 78.0F,
-        centerY, IM_COL32(255, 255, 255, 209));
+        centerY, ui::color(255, 255, 255, 209));
     char value[32];
     std::snprintf(value, sizeof(value), "±%dms", static_cast<int>(std::lround(valueMs)));
-    drawPanelText(drawList, value, stage, dp * 14.0F, 2, valueX, centerY, IM_COL32(255, 255, 255, 184));
+    drawPanelText(drawList, value, stage, dp * 14.0F, 2, valueX, centerY, ui::color(255, 255, 255, 184));
     const float fraction =
         static_cast<float>(std::clamp((valueMs - minMs) / (maxMs - minMs), 0.0, 1.0));
     const float thumb = layout.judgePerfectLeft +
         (layout.judgePerfectRight - layout.judgePerfectLeft) * fraction;
     drawRoundedRect(drawList, layout.judgePerfectLeft, centerY - dp * 3.0F,
         layout.judgePerfectRight - layout.judgePerfectLeft, dp * 6.0F, dp * 3.0F,
-        IM_COL32(255, 255, 255, 33));
+        ui::color(255, 255, 255, 33));
     if (thumb > layout.judgePerfectLeft + dp) {
       drawRoundedRect(drawList, layout.judgePerfectLeft, centerY - dp * 3.0F,
           thumb - layout.judgePerfectLeft, dp * 6.0F, dp * 3.0F, color);
     }
-    drawList->AddCircleFilled(ImVec2(thumb, centerY), dp * 8.5F, IM_COL32(13, 14, 18, 217));
-    drawList->AddCircleFilled(ImVec2(thumb, centerY), dp * 7.0F, color);
+    drawList->circle(ui::Point(thumb, centerY), dp * 8.5F, ui::color(13, 14, 18, 217));
+    drawList->circle(ui::Point(thumb, centerY), dp * 7.0F, color);
   };
   const float valueX = layout.judgePerfectRight + dp * 62.0F;
   sliderRow(layout.judgePerfectTop, layout.judgePerfectBottom, "PERFECT", windows.perfectMs(),
-      kPracticePerfectMinMs, kPracticePerfectMaxMs, IM_COL32(255, 199, 71, 255), valueX);
+      kPracticePerfectMinMs, kPracticePerfectMaxMs, ui::color(255, 199, 71, 255), valueX);
   sliderRow(layout.judgeGoodTop, layout.judgeGoodBottom, "GOOD", windows.goodMs(),
-      kPracticeGoodMinMs, kPracticeGoodMaxMs, IM_COL32(107, 173, 255, 255), valueX);
+      kPracticeGoodMinMs, kPracticeGoodMaxMs, ui::color(107, 173, 255, 255), valueX);
 }
 
 // Resume countdown: three digits slide in from the right, one per second.
 float computeContinueBarX(float elapsed);
 
-void drawCountdownDigits(AppContext& context, ImDrawList* drawList, const GameStagePixels& stage) {
+void drawCountdownDigits(AppContext& context, ui::Paint* drawList, const GameStagePixels& stage) {
   const double elapsed = context.game.pauseElapsedSec;
   constexpr double durationSec = 3.0;
   if (elapsed >= durationSec) return;
@@ -1451,11 +1453,9 @@ void drawPauseOverlay(AppContext& context) {
   const PauseButtonRects buttons = computePauseButtonRects(stage);
   const bool menu = game.pause == GameRuntime::Pause::Menu;
 
-  ui::beginFullscreenWindow("##game_pause_overlay");
-  ImDrawList* drawList = ImGui::GetWindowDrawList();
+  ui::Paint* drawList = ui::paint();
   const auto buttonLayout = [&](const char* id) {
-    ImGui::SetCursorScreenPos(ImVec2(0.0F, 0.0F));
-    ImGui::InvisibleButton(id, ImVec2(viewport.width, viewport.height));
+    (void)ui::control(id, {{0, 0}, {viewport.width, viewport.height}});
   };
   buttonLayout("##pause_fullscreen");
 
@@ -1481,9 +1481,9 @@ void drawPauseOverlay(AppContext& context) {
         buttons.continueButton.y, buttons.size, buttons.size, buttonAlpha, 2);
 
     // Pause actions activate on the press, like the reference's touch handling.
-    const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left) && pressOnMenu;
-    const auto inside = [&](const ImVec2& origin) {
+    const ui::Point mouse = ui::input().pointer;
+    const bool clicked = ui::input().pressed && pressOnMenu;
+    const auto inside = [&](const ui::Point& origin) {
       return mouse.x >= origin.x && mouse.x <= origin.x + buttons.size && mouse.y >= origin.y &&
           mouse.y <= origin.y + buttons.size;
     };
@@ -1505,7 +1505,6 @@ void drawPauseOverlay(AppContext& context) {
     drawCountdownDigits(context, drawList, stage);
   }
 
-  ui::endFullscreenWindow();
 }
 
 // Advances the hover slots and fills the renderer's touch list. A slot is claimed when a zone
@@ -1632,7 +1631,7 @@ std::string chartCacheKey(const std::filesystem::path& path, bool storyMode) {
   if (error) return {};
   const auto modified = std::filesystem::last_write_time(path, error);
   if (error) return {};
-  return path.generic_string() + "|" + std::to_string(size) + "|"
+  return platform::pathToUtf8(path) + "|" + std::to_string(size) + "|"
       + std::to_string(static_cast<long long>(modified.time_since_epoch().count())) + "|"
       + (storyMode ? "1" : "0");
 }
@@ -1672,6 +1671,7 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
     // The play field uses the chart's own illustration as its (blurred) backdrop.
     context.renderer->setBackgroundImage(context.play.bgFile);
     context.renderer->resetJudgementEffects(chart.get());
+    while (!context.renderer->prepareGameplay(chart.get(), context.settings.disableChartShader)) {}
   }
   const auto loadingStartedAt = context.game.loadingStartedAt;
   const auto loadingPanelPresentedAt = context.game.loadingPanelPresentedAt;
@@ -1791,6 +1791,7 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   // A restart keeps the fingers that never left the glass; they join the new session now, so
   // an ongoing hold is already held when the opening buffer finishes.
   reseatHeldTouches(context);
+  game.presentation.reset(*game.chart, game.session.judgement());
   return true;
 }
 
@@ -1799,6 +1800,7 @@ bool gameEnter(AppContext& context) {
   // before the first gameplay frame is drawn.
   const auto startMark = std::chrono::steady_clock::now();
   gameLeave(context);
+  if (context.renderer != nullptr) context.renderer->retryFailedTextures();
   std::unique_ptr<game::Chart> chart;
   try {
     // The story-mode setting decides whether a chart carries a level-effect chain at all: with
@@ -1814,6 +1816,10 @@ bool gameEnter(AppContext& context) {
     context.loadError = "未知错误";
     return false;
   }
+  if (context.audio != nullptr) {
+    context.audio->requestPlaybackOutputPreparation();
+    context.audio->preparePlaybackOutput();
+  }
   const bool entered = beginRun(context, std::move(chart));
   const auto elapsed = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - startMark).count();
@@ -1825,6 +1831,22 @@ bool gameEnter(AppContext& context) {
 // future must be able to report a reason rather than a bare null.
 std::shared_ptr<std::string> gLoadingFailure;
 
+static void retireChartLoad(AppContext& context) {
+  if (context.game.chartLoad.valid()) {
+    context.retiredChartLoads.push_back(std::move(context.game.chartLoad));
+  }
+}
+
+static void failChartLoad(AppContext& context, std::string reason) {
+  retireChartLoad(context);
+  gLoadingFailure.reset();
+  context.game = GameRuntime{};
+  context.loadError = std::move(reason);
+  SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[load] %s", context.loadError.c_str());
+  notify(context, context.loadError);
+  navigateTo(context, Screen::Library);
+}
+
 void gameEnterWithLoading(AppContext& context) {
   // Restarting from the pause menu goes through gameLeave, but the finger that pressed the
   // plate (and any other finger still on the glass) has to survive into the new run.
@@ -1832,6 +1854,7 @@ void gameEnterWithLoading(AppContext& context) {
   context.heldPointers.clear();
   gameLeave(context);
   context.heldPointers = std::move(held);
+  if (context.renderer != nullptr) context.renderer->retryFailedTextures();
   auto& game = context.game;
   game = GameRuntime{};
   game.loading = true;
@@ -1840,6 +1863,7 @@ void gameEnterWithLoading(AppContext& context) {
   game.loadingFrames = 0;
   game.loadingPlay = context.play;
   game.loadingError.clear();
+  context.loadError.clear();
   context.textures.prefetchBlurredBackdrop(context.play.bgFile);
   // The file and the name are copied into the worker: the context's play setup may be replaced
   // by another navigation while the parse is still running.
@@ -1853,16 +1877,20 @@ void gameEnterWithLoading(AppContext& context) {
     cachedChart = std::move(gCachedChart);
     gCachedChartKey.clear();
   }
-  const bool reuseMusic = context.audio != nullptr && context.audio->hasMusicFile(musicFile);
-  // The device rate has to be read before the worker starts: the worker resamples the track to
-  // it, and opening the device is the engine's business, not the worker's.
-  std::uint32_t sampleRate = 0;
-  if (context.audio != nullptr) sampleRate = context.audio->outputSampleRate();
+  auto* audioEngine = context.audio;
+  if (audioEngine != nullptr) audioEngine->requestPlaybackOutputPreparation();
   auto failure = std::make_shared<std::string>();
-  game.chartLoad = std::async(std::launch::async,
-      [chartFile, songName, musicFile, sampleRate, storyMode, failure, reuseMusic,
+  gLoadingFailure = failure;
+  try {
+    game.chartLoad = std::async(std::launch::async,
+      [chartFile, songName, musicFile, audioEngine, storyMode, failure,
        cachedChart = std::move(cachedChart)]() mutable -> GameRuntime::LoadedRun {
         GameRuntime::LoadedRun loaded;
+        // Negotiate the game output before decoding PCM for its actual rate. Device work
+        // stays on this worker while the loading panel continues to draw.
+        if (audioEngine != nullptr) audioEngine->preparePlaybackOutput();
+        const auto sampleRate = audioEngine != nullptr ? audioEngine->outputSampleRate() : 0U;
+        const bool reuseMusic = audioEngine != nullptr && audioEngine->hasMusicFile(musicFile);
         if (cachedChart != nullptr) {
           loaded.chart = std::move(cachedChart);
           if (!reuseMusic && !musicFile.empty() && sampleRate > 0) {
@@ -1904,19 +1932,26 @@ void gameEnterWithLoading(AppContext& context) {
         }
         return loaded;
       });
-  // The worker keeps the reason; the frame that consumes the future reads it here.
-  gLoadingFailure = failure;
+  } catch (const std::exception& error) {
+    failChartLoad(context, std::string("无法启动谱面加载任务：") + error.what());
+  }
 }
 
-void pollChartLoad(AppContext& context) {
+static void pollChartLoadStep(AppContext& context) {
   auto& game = context.game;
   if (!game.loading) return;
-  if (!game.chartLoad.valid() && !game.pendingRun.has_value()) return;
+  if (!game.chartLoad.valid() && !game.pendingRun.has_value()) {
+    failChartLoad(context, "谱面加载任务已失效");
+    return;
+  }
   // The panel gets one presented frame before any of the renderer's cost is paid, so the
   // screen that the press came from never freezes; the artwork decode then runs beside it.
   if (game.loadingFrames < 2) return;
   if (context.advanceRenderer) {
-    if (!context.advanceRenderer()) return;
+    if (!context.advanceRenderer()) {
+      if (!context.loadError.empty()) failChartLoad(context, context.loadError);
+      return;
+    }
   } else if (context.ensureRenderer) {
     context.ensureRenderer();
   }
@@ -1929,6 +1964,9 @@ void pollChartLoad(AppContext& context) {
     if (!context.audio->soundEffectsPrefetchDone()) return;
   }
   if (context.renderer != nullptr) {
+    context.renderer->resize(context.drawableWidth, context.drawableHeight);
+    context.renderer->prepareAntialias(
+        context.settings.antialias && !context.settings.lowResolutionMode);
     context.renderer->prefetchGameplayTextures(skinDirectory);
     context.renderer->prefetchBackgroundImage(context.play.bgFile);
     // Keep the loading panel animated until both the chart and the (possibly very large) skin
@@ -1938,6 +1976,7 @@ void pollChartLoad(AppContext& context) {
     // enters the run. Both calls are cached, so beginRun's own calls are lookups.
     context.renderer->setSkinDirectory(skinDirectory);
     context.renderer->setBackgroundImage(context.play.bgFile);
+    if (!context.renderer->prepareGameplay(nullptr, context.settings.disableChartShader)) return;
   }
   if (!game.pendingRun.has_value()) {
     if (!game.chartLoad.valid()) return;
@@ -1945,14 +1984,8 @@ void pollChartLoad(AppContext& context) {
     game.pendingRun = game.chartLoad.get();
   }
   if (!game.pendingRun->chart) {
-    context.loadError = gLoadingFailure != nullptr && !gLoadingFailure->empty()
-        ? *gLoadingFailure
-        : std::string("谱面加载失败");
-    gLoadingFailure.reset();
-    game.loadingError = context.loadError;
-    game = GameRuntime{};
-    notify(context, context.loadError);
-    navigateTo(context, Screen::Library);
+    failChartLoad(context, gLoadingFailure != nullptr && !gLoadingFailure->empty()
+        ? *gLoadingFailure : std::string("谱面加载失败"));
     return;
   }
   gLoadingFailure.reset();
@@ -1965,6 +1998,34 @@ void pollChartLoad(AppContext& context) {
   }
   context.textures.prefetchBlurredBackdrop(context.play.bgFile);
   if (!context.textures.blurredBackdropReady(context.play.bgFile)) return;
+  if (context.renderer != nullptr
+      && !context.renderer->prepareGameplay(game.pendingRun->chart.get(), context.settings.disableChartShader)) return;
+  if (!game.loadingPrepared) {
+    if (context.renderer != nullptr) {
+      render::RenderFrameInput input;
+      input.songName = context.play.songName;
+      input.levelName = context.play.difficulty;
+      input.aspectRatio = context.settings.aspectRatio;
+      input.chartReveal = context.settings.chartReveal;
+      input.dpi = context.displayDpi;
+      input.hud.combo = 3;
+      input.hud.comboLabel = context.play.replayMode ? "REPLAY"
+          : (context.play.practice ? "PRACTICE" : (context.play.autoplay ? "AUTOPLAY" : "COMBO"));
+      input.hud.showAccuracy = context.settings.realtimeAccuracy;
+      input.hud.showFps = context.settings.showFps;
+      context.renderer->prepareGameplayFrame(input);
+    }
+    if (context.audio != nullptr) {
+      context.audio->loadSoundEffects(platform::assetRoot(), skinDirectory);
+      context.audio->installHitSounds(std::move(game.pendingRun->hitSounds));
+      if (game.pendingRun->musicDecoded && context.audio->installDecodedMusic(
+              std::move(game.pendingRun->music), context.play.musicFile)) {
+        game.pendingRun->musicDecoded = false;
+      }
+    }
+    game.loadingPrepared = true;
+    return;
+  }
   GameRuntime::LoadedRun loaded = std::move(*game.pendingRun);
   game.pendingRun.reset();
   // The future is spent; keep the runtime from treating it as still running.
@@ -1983,8 +2044,20 @@ void pollChartLoad(AppContext& context) {
   }
 }
 
+void pollChartLoad(AppContext& context) {
+  try {
+    pollChartLoadStep(context);
+  } catch (const std::exception& error) {
+    failChartLoad(context, std::string("谱面加载失败：") + error.what());
+  } catch (...) {
+    failChartLoad(context, "谱面加载失败：未知错误");
+  }
+}
+
 void gameLeave(AppContext& context) {
+  retireChartLoad(context);
   auto& game = context.game;
+  game.loading = false;
   game.session.cancelTouches();
   // Leaving the play field ends every press with it: a pointer that is still down belongs to
   // the screen that takes over, not to a session that no longer exists.
@@ -2003,6 +2076,8 @@ void gameLeave(AppContext& context) {
     game.chart.reset();
   }
   game.loaded = false;
+  game.presentation = GameplayPresentation{};
+  gCaptureFrameInput.reset();
   game.pause = GameRuntime::Pause::None;
   game.recording = false;
   game.replayPlayback = false;
@@ -2013,18 +2088,18 @@ void gameLeave(AppContext& context) {
 void updateSmoothedClock(AppContext& context) {
   auto& game = context.game;
   if (!game.musicLoaded) {
-    // No stream to follow: the frame clock already produced the playhead.
     game.smoothedPlayheadSec = game.playheadSec;
     game.smoothClockValid = false;
     return;
   }
-  if (!game.smoothClockValid) {
+  const double reported = game.presentationPlayheadSec;
+  if (!game.smoothClockValid || reported <= 0.0) {
     game.smoothClockValid = true;
-    game.smoothClock.reset(game.playheadSec, context.nowSec);
-    game.smoothedPlayheadSec = game.playheadSec;
+    game.smoothClock.reset(reported, context.wallTimeSec);
+    game.smoothedPlayheadSec = reported;
     return;
   }
-  game.smoothedPlayheadSec = game.smoothClock.advance(game.playheadSec, context.nowSec,
+  game.smoothedPlayheadSec = game.smoothClock.advance(reported, context.wallTimeSec,
       static_cast<double>(game.musicSpeed));
 }
 
@@ -2036,7 +2111,7 @@ void releaseRunFromZero(AppContext& context) {
   game.playheadSec = 0.0;
   game.chartTimeSec = -game.chartOffsetSec - game.userOffsetSec;
   game.visualTimeSec = 0.0;
-  game.smoothClock.reset(0.0, context.nowSec);
+  game.smoothClock.reset(0.0, context.wallTimeSec);
   game.smoothClockValid = true;
   game.smoothedPlayheadSec = 0.0;
   if (context.audio != nullptr && game.musicLoaded) {
@@ -2099,9 +2174,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
             context.audio->seek(game.playheadSec);
             // The prediction ran against a frozen position for the whole pause, so the drawing
             // clock restarts from the resumed playhead instead of correcting across the gap.
-            game.smoothClock.reset(game.playheadSec, context.nowSec);
-            game.smoothClockValid = true;
-            game.smoothedPlayheadSec = game.playheadSec;
+            game.smoothClockValid = false;
           }
           game.pausePlayheadValid = false;
           // A finger placed while the menu or the countdown was up never entered the session;
@@ -2140,15 +2213,23 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
     // The chart advances with the music. A stream that has stopped or stalled would freeze
     // the chart at one position, so the frame clock takes over whenever the music is not
     // actually running, which keeps the chart moving at the right pace.
-    if (context.audio->isPlaying()) {
-      game.playheadSec = context.audio->cursorSeconds();
+    if (context.audio->isPlaying() || game.inOutro) {
+      const auto position = context.audio->playbackPosition();
+      game.playheadSec = position.generatedSec;
+      game.presentationPlayheadSec = position.audibleSec;
+      game.audioOutputDelaySec = position.outputDelaySec;
+      game.audioDeviceClock = position.deviceClock;
     } else {
       game.playheadSec += delta;
+      game.presentationPlayheadSec = game.playheadSec;
     }
   } else {
     game.playheadSec += delta;
+    game.presentationPlayheadSec = game.playheadSec;
   }
-  game.chartTimeSec = game.playheadSec - game.chartOffsetSec - game.userOffsetSec;
+  const double judgementPlayhead = GameplayPresentation::judgementPlayhead(game.playheadSec,
+      game.presentationPlayheadSec, game.autoplay || game.replayPlayback);
+  game.chartTimeSec = judgementPlayhead - game.chartOffsetSec - game.userOffsetSec;
   updateSmoothedClock(context);
   game.visualTimeSec += delta;
 
@@ -2161,7 +2242,9 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
         (void)context.textures.blurredBackdropFor(context.play.bgFile);
       }
     }
-    game.outroElapsedSec += delta;
+    if (game.musicDurationSec <= 0.0 || game.presentationPlayheadSec >= game.musicDurationSec) {
+      game.outroElapsedSec += delta;
+    }
     if (game.outroElapsedSec >= kOutroDurationSec) finishGame(context);
     return;
   }
@@ -2193,10 +2276,22 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
   // so replay playback observes the same timing a live player did.
   dispatchRecordedTouches(context);
   game.session.update(game.chartTimeSec, delta);
-  game.judgementEvents = game.session.takeJudgementEvents();
   for (const auto& event : game.session.takeDetailedSoundEvents()) {
     if (context.audio != nullptr) context.audio->triggerSoundEffect(event.type, event.hitSound);
   }
+  game.judgementEvents = game.session.takeJudgementEvents();
+  static unsigned judgementLogs = 0;
+  if (!game.autoplay && !game.replayPlayback && !game.judgementEvents.empty()
+      && SDL_GetLogPriority(SDL_LOG_CATEGORY_INPUT) <= SDL_LOG_PRIORITY_DEBUG && judgementLogs++ < 1024) {
+    SDL_LogDebug(SDL_LOG_CATEGORY_INPUT,
+        "[input] judgement ready ticks=%llu chart=%.6f generated=%.6f audible=%.6f events=%zu",
+        static_cast<unsigned long long>(SDL_GetTicksNS()), game.chartTimeSec,
+        game.playheadSec, game.presentationPlayheadSec, game.judgementEvents.size());
+  }
+  // The source indicator keeps its easing history while copies wait for presentation.
+  game.session.judgement().indicator().update(game.chartTimeSec);
+  game.presentation.enqueue(*game.chart, game.chartTimeSec, game.session.judgement(),
+      game.judgementEvents, game.session.takeHoldHeadBursts(), game.session.takeHoldBodyBursts());
   // The audio duck and the level-mod latch were already driven by the session during the update
   // above; the challenge counter still depends on this frame's judgement.
   syncLevelEffectChallenge(context);
@@ -2207,7 +2302,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
   // time terminates it rather than leaving it running forever.
   bool ended = false;
   if (game.musicDurationSec > 0.0) {
-    ended = game.playheadSec >= game.musicDurationSec;
+    ended = judgementPlayhead >= game.musicDurationSec;
   } else {
     ended = game.chartTimeSec >= game.chart->chartEndTimeSec;
   }
@@ -2230,7 +2325,9 @@ void gameRender(AppContext& context) {
       ? game.smoothedPlayheadSec - game.chartOffsetSec - game.userOffsetSec
       : game.chartTimeSec;
   input.playheadSec = game.musicLoaded ? game.smoothedPlayheadSec : game.playheadSec;
-  input.visualTimeSec = game.visualTimeSec;
+  input.visualTimeSec = std::max(0.0, game.visualTimeSec
+      - std::max(0.0, game.playheadSec - game.smoothedPlayheadSec)
+          / std::max(0.05, static_cast<double>(game.musicSpeed)));
   input.userOffsetSec = game.userOffsetSec;
   input.dpi = context.displayDpi;
   input.scrollSpeed = game.scrollSpeed;
@@ -2272,10 +2369,21 @@ void gameRender(AppContext& context) {
       ? render::scene::introLineScale(static_cast<float>(
             std::clamp(game.introElapsedSec / kIntroLineDurationSec, 0.0, 1.0)))
       : 1.0F;
-  input.transition.inOutro = game.inOutro;
+  input.transition.inOutro = game.inOutro && game.outroElapsedSec > 0.0;
   input.transition.outroElapsedSec = static_cast<float>(game.outroElapsedSec);
 
-  const auto& judgement = game.session.judgement();
+  const double feedbackTime = GameplayPresentation::feedbackTime(game.chartTimeSec,
+      input.chartTimeSec, game.autoplay || game.replayPlayback);
+  game.presentation.advance(feedbackTime);
+  static unsigned feedbackLogs = 0;
+  if (!game.autoplay && !game.replayPlayback && !game.judgementEvents.empty()
+      && SDL_GetLogPriority(SDL_LOG_CATEGORY_INPUT) <= SDL_LOG_PRIORITY_DEBUG && feedbackLogs++ < 1024) {
+    SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "[input] feedback ready ticks=%llu pending=%zu",
+        static_cast<unsigned long long>(SDL_GetTicksNS()), game.presentation.pendingFrames());
+  }
+  const bool hasPresentation = game.presentation.notes().size() == game.chart->allNotesSorted.size();
+  const auto& judgement = hasPresentation ? game.presentation.judgement() : game.session.judgement();
+  if (hasPresentation) input.presentedNotes = game.presentation.notes();
   input.hud.visible = game.hudVisible;
   input.hud.combo = judgement.combo();
   input.hud.score = judgement.score();
@@ -2286,7 +2394,7 @@ void gameRender(AppContext& context) {
   input.hud.good = judgement.counts()[1];
   input.hud.bad = judgement.counts()[2];
   input.hud.miss = judgement.counts()[3];
-  input.hud.playheadSec = game.playheadSec;
+  input.hud.playheadSec = input.playheadSec;
   input.hud.totalDurationSec = game.musicDurationSec > 0.05 ? game.musicDurationSec
                                                             : game.chart->chartEndTimeSec;
   input.hud.showAccuracy = context.settings.realtimeAccuracy;
@@ -2299,7 +2407,8 @@ void gameRender(AppContext& context) {
   input.hud.hitOffsetSuppressed = game.autoplay && !game.replayPlayback;
   input.hud.showFps = context.settings.showFps;
   input.hud.fps = context.fps;
-  input.hud.visualTimeSec = game.visualTimeSec;
+  input.hud.visualTimeSec = input.visualTimeSec;
+  input.hud.judgementTimeSec = feedbackTime;
   if (gPauseRingStartSec >= 0.0 && context.nowSec - gPauseRingStartSec >= 1.0) {
     gPauseRingStartSec = -1.0;
   }
@@ -2327,13 +2436,13 @@ void gameRender(AppContext& context) {
   input.practice.enabled = game.practice;
   input.practice.speed = game.musicSpeed;
   input.practice.autoPlay = game.autoplay;
-  input.judgementEvents = game.judgementEvents;
+  input.judgementEvents = hasPresentation ? game.presentation.takeEvents() : game.judgementEvents;
   input.judgementEventsAuthoritative = true;
   input.songName = context.play.songName;
   input.levelName = context.play.difficulty;
   // Hold-body bursts are produced by the gameplay update; the hit-effect pass draws them.
-  input.holdBodyBursts = game.session.takeHoldBodyBursts();
-  input.holdHeadBursts = game.session.takeHoldHeadBursts();
+  input.holdBodyBursts = game.presentation.takeBodies();
+  input.holdHeadBursts = game.presentation.takeHeads();
   // Swallowed fingers: zone pulses are drawn where they are, and the composite lights the same
   // points. The session reports both in window coordinates; the renderer works in drawable
   // pixels, so scale them at the boundary.
@@ -2370,7 +2479,7 @@ bool captureGameplayFrame(AppContext& context, int width, int height,
   const bool begun = context.renderer->beginCapture(*gCaptureFrameInput,
       context.game.chart.get(), width, height);
   const bool captured = begun && context.renderer->captureFrame(*gCaptureFrameInput,
-      context.game.chart.get(), &context.game.session.judgement(), pixels);
+      context.game.chart.get(), &context.game.presentation.judgement(), pixels);
   context.renderer->endCapture();
   render::gl::bindScreenFramebuffer();
   glViewport(0, 0, width, height);
@@ -2381,28 +2490,28 @@ bool captureGameplayFrame(AppContext& context, int width, int height,
 // translucent card with an indeterminate spinner over a dark gradient and keeps it up until the
 // first gameplay frame is ready, so starting a run never shows an empty screen.
 void drawLoadingPanel(const AppContext& context) {
-  ImDrawList* drawList = ImGui::GetBackgroundDrawList();
-  const ImVec2 size(static_cast<float>(context.windowWidth),
+  ui::Paint* drawList = ui::paint(ui::Layer::Background);
+  const ui::Point size(static_cast<float>(context.windowWidth),
       static_cast<float>(context.windowHeight));
   // Three-stop vertical gradient, the same tones the reference's loading root uses.
-  const ImU32 top = IM_COL32(0x10, 0x13, 0x1A, 0xFF);
-  const ImU32 middle = IM_COL32(0x15, 0x1A, 0x23, 0xFF);
-  const ImU32 bottom = IM_COL32(0x0D, 0x10, 0x16, 0xFF);
+  const ui::Color top = ui::color(0x10, 0x13, 0x1A, 0xFF);
+  const ui::Color middle = ui::color(0x15, 0x1A, 0x23, 0xFF);
+  const ui::Color bottom = ui::color(0x0D, 0x10, 0x16, 0xFF);
   const float half = size.y * 0.5F;
-  drawList->AddRectFilledMultiColor(ImVec2(0.0F, 0.0F), ImVec2(size.x, half), top, top, middle,
+  drawList->fillGradient(ui::Point(0.0F, 0.0F), ui::Point(size.x, half), top, top, middle,
       middle);
-  drawList->AddRectFilledMultiColor(ImVec2(0.0F, half), ImVec2(size.x, size.y), middle, middle,
+  drawList->fillGradient(ui::Point(0.0F, half), ui::Point(size.x, size.y), middle, middle,
       bottom, bottom);
 
   const float density = std::max(1.0F, context.displayDpi / 96.0F);
   const float panelWidth = 280.0F * density;
   const float panelHeight = 132.0F * density;
-  const ImVec2 centre(size.x * 0.5F, size.y * 0.5F);
-  const ImVec2 minimum(centre.x - panelWidth * 0.5F, centre.y - panelHeight * 0.5F);
-  const ImVec2 maximum(minimum.x + panelWidth, minimum.y + panelHeight);
+  const ui::Point centre(size.x * 0.5F, size.y * 0.5F);
+  const ui::Point minimum(centre.x - panelWidth * 0.5F, centre.y - panelHeight * 0.5F);
+  const ui::Point maximum(minimum.x + panelWidth, minimum.y + panelHeight);
   const float rounding = 8.0F * density;
-  drawList->AddRectFilled(minimum, maximum, IM_COL32(0x1B, 0x22, 0x2D, 0xE6), rounding);
-  drawList->AddRect(minimum, maximum, IM_COL32(0x2F, 0x3B, 0x4A, 0xFF), rounding, 0,
+  drawList->fillRect(minimum, maximum, ui::color(0x1B, 0x22, 0x2D, 0xE6), rounding);
+  ui::drawRect(drawList, minimum, maximum, ui::color(0x2F, 0x3B, 0x4A, 0xFF), rounding,
       std::max(1.0F, density));
 
   // Indeterminate spinner: an arc that sweeps while the load runs. Its angle follows the wall
@@ -2410,32 +2519,30 @@ void drawLoadingPanel(const AppContext& context) {
   // standing still.
   const float spinnerRadius = 16.0F * density;
   const float spinnerThickness = std::max(1.5F, 3.0F * density);
-  const ImVec2 spinnerCentre(centre.x, minimum.y + 44.0F * density);
+  const ui::Point spinnerCentre(centre.x, minimum.y + 44.0F * density);
   const float phase = static_cast<float>(
       std::fmod(context.nowSec * 2.4, 2.0 * std::numbers::pi));
-  const ImU32 track = IM_COL32(0x2F, 0x3B, 0x4A, 0xFF);
-  const ImU32 sweep = IM_COL32(0x56, 0xD6, 0xC9, 0xFF);
-  drawList->PathClear();
-  drawList->PathArcTo(spinnerCentre, spinnerRadius, 0.0F, 2.0F * std::numbers::pi, 48);
-  drawList->PathStroke(track, 0, spinnerThickness);
-  drawList->PathClear();
-  drawList->PathArcTo(spinnerCentre, spinnerRadius, phase, phase + 1.7F, 32);
-  drawList->PathStroke(sweep, 0, spinnerThickness);
+  const ui::Color track = ui::color(0x2F, 0x3B, 0x4A, 0xFF);
+  const ui::Color sweep = ui::color(0x56, 0xD6, 0xC9, 0xFF);
+  drawList->clearPath();
+  drawList->arc(spinnerCentre, spinnerRadius, 0.0F, 2.0F * std::numbers::pi, 48);
+  ui::drawPathStroke(drawList, track, spinnerThickness);
+  drawList->clearPath();
+  drawList->arc(spinnerCentre, spinnerRadius, phase, phase + 1.7F, 32);
+  ui::drawPathStroke(drawList, sweep, spinnerThickness);
 
   // Two lines, matching the reference's loading caption.
   const char* caption = "加载中...";
   const char* detail = "(正在解析谱面与解码音频)";
   const float captionSize = 15.0F * density;
   const float detailSize = 12.0F * density;
-  const ImVec2 captionExtent = ImGui::GetFont()->CalcTextSizeA(captionSize, FLT_MAX, 0.0F, caption);
-  const ImVec2 detailExtent = ImGui::GetFont()->CalcTextSizeA(detailSize, FLT_MAX, 0.0F, detail);
+  const ui::Point captionExtent = ui::measureText(std::string_view(caption), captionSize);
+  const ui::Point detailExtent = ui::measureText(std::string_view(detail), detailSize);
   const float textTop = spinnerCentre.y + spinnerRadius + 12.0F * density;
-  drawList->AddText(ImGui::GetFont(), captionSize,
-      ImVec2(centre.x - captionExtent.x * 0.5F, textTop), IM_COL32(0xF3, 0xF7, 0xFB, 0xFF),
-      caption);
-  drawList->AddText(ImGui::GetFont(), detailSize,
-      ImVec2(centre.x - detailExtent.x * 0.5F, textTop + captionExtent.y + 4.0F * density),
-      IM_COL32(0xA9, 0xB4, 0xC2, 0xFF), detail);
+  drawList->text({centre.x - captionExtent.x * 0.5F, textTop}, captionSize,
+      ui::color(0xF3, 0xF7, 0xFB, 0xFF), caption);
+  drawList->text({centre.x - detailExtent.x * 0.5F, textTop + captionExtent.y + 4.0F * density},
+      detailSize, ui::color(0xA9, 0xB4, 0xC2, 0xFF), detail);
 }
 
 void drawGameOverlay(AppContext& context) {
@@ -2448,7 +2555,7 @@ void drawGameOverlay(AppContext& context) {
     return;
   }
   if (!game.loaded) return;
-  ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+  ui::Paint* drawList = ui::paint(ui::Layer::Background);
 
   // The reference gameplay screen has no centre judgement label and no raw offset text:
   // the judgement offset indicator drawn by the renderer HUD is the only feedback.
@@ -2468,9 +2575,11 @@ void gameTogglePause(AppContext& context) {
   // music has started, and such a pause must resume from its captured playhead.
   const bool beforeGameplay = game.inIntro;
   if (game.pause == GameRuntime::Pause::None) {
+    if (ui::hasTouch()) ui::cancelInput();
     game.pause = GameRuntime::Pause::Menu;
     game.pauseElapsedSec = 0.0;
-    game.pausePlayheadSec = beforeGameplay ? 0.0 : game.playheadSec;
+    game.pausePlayheadSec = beforeGameplay ? 0.0 : GameplayPresentation::judgementPlayhead(
+        game.playheadSec, game.presentationPlayheadSec, game.autoplay || game.replayPlayback);
     game.pausePlayheadValid = true;
     game.pauseResumesFromZero = beforeGameplay;
     gPauseMenuOpenSec = context.nowSec;
@@ -2499,16 +2608,24 @@ bool gamePointerDown(AppContext& context, std::int64_t pointerId, float x, float
   // or the loading panel is still on the glass when play resumes.
   trackHeldPointer(context, pointerId, x, y);
   auto& game = context.game;
+  static unsigned inputLogs = 0;
+  if (SDL_GetLogPriority(SDL_LOG_CATEGORY_INPUT) <= SDL_LOG_PRIORITY_DEBUG && inputLogs++ < 1024) {
+    SDL_LogDebug(SDL_LOG_CATEGORY_INPUT,
+        "[input] game down id=%lld x=%.2f y=%.2f window=%dx%d drawable=%dx%d loaded=%d pause=%d pauseHit=%d",
+        static_cast<long long>(pointerId), x, y, context.windowWidth, context.windowHeight,
+        context.drawableWidth, context.drawableHeight, game.loaded, static_cast<int>(game.pause),
+        isPauseButtonHit(context, x, y));
+  }
   if (!game.loaded || game.finished || game.inOutro) return false;
 
   // The pause plates are drawn immediately but their hit test has to happen on the real
-  // touch path: on Android a finger never reaches ImGui's mouse state, so the overlay's own
+  // touch path: on Android a finger never reaches the desktop mouse state, so the overlay's own
   // `IsMouseClicked` check can never fire and the plates would be dead. These are the same
   // rectangles the overlay draws, from the same function.
   if (game.pause == GameRuntime::Pause::Menu) {
     const GameStagePixels stage = gameStagePixels(context);
     const PauseButtonRects buttons = computePauseButtonRects(stage);
-    const auto inside = [&](const ImVec2& origin) {
+    const auto inside = [&](const ui::Point& origin) {
       return x >= origin.x && x <= origin.x + buttons.size && y >= origin.y &&
           y <= origin.y + buttons.size;
     };
@@ -2533,7 +2650,8 @@ bool gamePointerDown(AppContext& context, std::int64_t pointerId, float x, float
   // on the play field, and the same press is still forwarded to the judgement below).
   if (isPauseButtonHit(context, x, y)) {
     gPauseRingStartSec = context.nowSec;
-    const double nowMs = static_cast<double>(nowMilliseconds());
+    const double nowMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     const float maxDistance = 40.0F * gameDp(gameStagePixels(context));
     const float deltaX = x - gLastPauseTapX;
     const float deltaY = y - gLastPauseTapY;
@@ -2582,7 +2700,7 @@ void gamePointerMove(AppContext& context, std::int64_t pointerId, float x, float
 void gamePointerUp(AppContext& context, std::int64_t pointerId) {
   releaseHeldPointer(context, pointerId);
   auto& game = context.game;
-  if (!game.loaded) return;
+  if (!game.loaded || game.replayPlayback || game.autoplay) return;
   // A release must always end the press. Pausing or reaching the outro used to skip this
   // path, which left the finger in the session; a later zone then revived the stale hover
   // even though the finger was already up. Record the up for a manual run so a replay keeps
@@ -2595,11 +2713,16 @@ void gamePointerUp(AppContext& context, std::int64_t pointerId) {
 }
 
 void gameCancelTouches(AppContext& context) {
-  context.game.session.cancelTouches();
+  context.heldPointers.clear();
+  gLastPauseTapMs = 0.0;
+  gPauseRingStartSec = -1.0;
+  if (!context.game.replayPlayback) context.game.session.cancelTouches();
 }
 
 void gameFocusLost(AppContext& context) {
   auto& game = context.game;
+  gLastPauseTapMs = 0.0;
+  gPauseRingStartSec = -1.0;
   // The platform cancels every pointer when focus leaves; keeping them would resurrect a finger
   // that is no longer on the glass after the run resumes.
   context.heldPointers.clear();
@@ -2616,6 +2739,12 @@ void gameToggleAutoplay(AppContext& context) {
   if (!game.loaded) return;
   game.autoplay = !game.autoplay;
   game.session.setAutoplay(game.autoplay);
+  game.session.judgement().indicator().reset();
+  if (game.chart) game.presentation.reset(*game.chart, game.session.judgement());
+  game.judgementEvents.clear();
+  game.chartTimeSec = GameplayPresentation::judgementPlayhead(game.playheadSec,
+      game.presentationPlayheadSec, game.autoplay || game.replayPlayback)
+      - game.chartOffsetSec - game.userOffsetSec;
 }
 
 void gameRestart(AppContext& context) {
