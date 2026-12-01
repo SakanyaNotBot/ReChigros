@@ -208,6 +208,14 @@ void startAudio(AppContext& context, bool beginPlayback) {
   if (beginPlayback) context.audio->play();
 }
 
+void reseatHeldKeys(AppContext& context) {
+  auto& game = context.game;
+  if (!game.loaded || game.replayPlayback || game.autoplay) return;
+  for (int key = 0; key < GameplaySession::KEY_COUNT; ++key) {
+    if (context.heldKeys.test(static_cast<std::size_t>(key))) game.session.keyDown(key, false);
+  }
+}
+
 void applyPracticeSeek(AppContext& context, double targetChartTime) {
   auto& game = context.game;
   if (!game.chart) return;
@@ -216,6 +224,7 @@ void applyPracticeSeek(AppContext& context, double targetChartTime) {
   // Rebuild the judgement state and skip every note before the seek point.
   game.session.setChart(game.chart.get(), game.challenge);
   game.session.setAutoplay(game.autoplay);
+  reseatHeldKeys(context);
   if (context.renderer != nullptr) context.renderer->resetJudgementEffects(game.chart.get());
   syncGameplayViewport(context);
   for (auto* note : game.chart->allNotesSorted) {
@@ -320,9 +329,10 @@ void releaseHeldPointer(AppContext& context, std::int64_t id) {
 // session from scratch and a finger placed while the pause menu was up never entered it, so
 // without this the finger has no touch to hold with: a hold breaks at the restart and a drag
 // under the finger cannot be caught on resume.
-void reseatHeldTouches(AppContext& context) {
+void reseatHeldInputs(AppContext& context) {
   auto& game = context.game;
   if (!game.loaded || game.replayPlayback || game.autoplay) return;
+  reseatHeldKeys(context);
   for (const auto& pointer : context.heldPointers) {
     if (game.session.hasTouch(pointer.id)) continue;
     const float x = mirrorTouchX(context, pointer.x);
@@ -382,7 +392,7 @@ void finishGame(AppContext& context) {
     }
   }
   context.savedReplayId.clear();
-  game.session.cancelTouches();
+  game.session.cancelInputs();
   // Release the chart and stop the mixer; the result screen only needs the
   // copied result and the recorded replay, both stored on the context.
   gameLeave(context);
@@ -1790,7 +1800,7 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   game.smoothedPlayheadSec = 0.0;
   // A restart keeps the fingers that never left the glass; they join the new session now, so
   // an ongoing hold is already held when the opening buffer finishes.
-  reseatHeldTouches(context);
+  reseatHeldInputs(context);
   game.presentation.reset(*game.chart, game.session.judgement());
   return true;
 }
@@ -1851,9 +1861,11 @@ void gameEnterWithLoading(AppContext& context) {
   // Restarting from the pause menu goes through gameLeave, but the finger that pressed the
   // plate (and any other finger still on the glass) has to survive into the new run.
   auto held = std::move(context.heldPointers);
+  const auto keys = context.heldKeys;
   context.heldPointers.clear();
   gameLeave(context);
   context.heldPointers = std::move(held);
+  context.heldKeys = keys;
   if (context.renderer != nullptr) context.renderer->retryFailedTextures();
   auto& game = context.game;
   game = GameRuntime{};
@@ -2058,10 +2070,11 @@ void gameLeave(AppContext& context) {
   retireChartLoad(context);
   auto& game = context.game;
   game.loading = false;
-  game.session.cancelTouches();
+  game.session.cancelInputs();
   // Leaving the play field ends every press with it: a pointer that is still down belongs to
   // the screen that takes over, not to a session that no longer exists.
   context.heldPointers.clear();
+  context.heldKeys.reset();
   resetRunFeedbackState(context);
   if (context.audio != nullptr) {
     context.audio->stop();
@@ -2162,7 +2175,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
             game.pauseResumesFromZero = false;
             game.pausePlayheadValid = false;
             releaseRunFromZero(context);
-            reseatHeldTouches(context);
+            reseatHeldInputs(context);
             return;
           }
           // Resuming rewinds to the playhead captured when the pause began. The audio stream
@@ -2179,7 +2192,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
           game.pausePlayheadValid = false;
           // A finger placed while the menu or the countdown was up never entered the session;
           // seat it now so it can hold a body or catch a drag from the first resumed frame.
-          reseatHeldTouches(context);
+          reseatHeldInputs(context);
           if (context.audio != nullptr && game.musicLoaded) context.audio->play();
         }
       }
@@ -2309,7 +2322,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
   if (ended) {
     game.inOutro = true;
     game.outroElapsedSec = 0.0;
-    game.session.cancelTouches();
+    game.session.cancelInputs();
     if (context.audio != nullptr) context.audio->pause();
   }
 }
@@ -2587,7 +2600,7 @@ void gameTogglePause(AppContext& context) {
     // every hold and drop every drag, so only the press edge is cleared: a settled finger
     // keeps its place, its hold and its zone latch, and it is not a fresh click when play
     // resumes.
-    game.session.settleTouches();
+    game.session.settleInputs();
     if (context.audio != nullptr && game.musicLoaded) {
       if (beforeGameplay) {
         context.audio->restartPaused();
@@ -2601,6 +2614,27 @@ void gameTogglePause(AppContext& context) {
     game.countdownElapsedSec = 0.0;
     game.pauseElapsedSec = 0.0;
   }
+}
+
+bool gameKeyboardEvent(AppContext& context, const SDL_Event& event) {
+  if (context.screen != Screen::Game
+      || (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP)) return false;
+  if (event.key.scancode < SDL_SCANCODE_A || event.key.scancode > SDL_SCANCODE_Z) return false;
+  const int key = event.key.scancode - SDL_SCANCODE_A;
+  const auto index = static_cast<std::size_t>(key);
+  auto& game = context.game;
+  if (event.type == SDL_EVENT_KEY_UP) {
+    context.heldKeys.reset(index);
+    game.session.keyUp(key);
+    return true;
+  }
+  if (ui::wantsText()) return false;
+  if (event.key.repeat || context.heldKeys.test(index)) return true;
+  context.heldKeys.set(index);
+  if (!game.loaded || game.finished || game.inOutro || game.pause != GameRuntime::Pause::None
+      || game.replayPlayback || game.autoplay) return true;
+  game.session.keyDown(key, !game.inIntro);
+  return true;
 }
 
 bool gamePointerDown(AppContext& context, std::int64_t pointerId, float x, float y) {
@@ -2714,9 +2748,10 @@ void gamePointerUp(AppContext& context, std::int64_t pointerId) {
 
 void gameCancelTouches(AppContext& context) {
   context.heldPointers.clear();
+  context.heldKeys.reset();
   gLastPauseTapMs = 0.0;
   gPauseRingStartSec = -1.0;
-  if (!context.game.replayPlayback) context.game.session.cancelTouches();
+  if (!context.game.replayPlayback) context.game.session.cancelInputs();
 }
 
 void gameFocusLost(AppContext& context) {
@@ -2726,12 +2761,13 @@ void gameFocusLost(AppContext& context) {
   // The platform cancels every pointer when focus leaves; keeping them would resurrect a finger
   // that is no longer on the glass after the run resumes.
   context.heldPointers.clear();
+  context.heldKeys.reset();
   if (game.loaded && game.pause == GameRuntime::Pause::None && !game.finished) {
     gameTogglePause(context);
   }
   // Unlike an in-app pause, this one is accompanied by a cancelled gesture: no UP will ever
   // arrive for these fingers, so the session has to drop them outright.
-  game.session.cancelTouches();
+  game.session.cancelInputs();
 }
 
 void gameToggleAutoplay(AppContext& context) {
@@ -2739,6 +2775,7 @@ void gameToggleAutoplay(AppContext& context) {
   if (!game.loaded) return;
   game.autoplay = !game.autoplay;
   game.session.setAutoplay(game.autoplay);
+  reseatHeldKeys(context);
   game.session.judgement().indicator().reset();
   if (game.chart) game.presentation.reset(*game.chart, game.session.judgement());
   game.judgementEvents.clear();

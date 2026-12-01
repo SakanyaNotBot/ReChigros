@@ -8,6 +8,7 @@
 #include "rechigros/game/ReplayLog.hpp"
 
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -39,6 +40,13 @@ public:
   void touchUp(std::int64_t id) noexcept;
   void cancelTouches() noexcept;
   void settleTouches() noexcept;
+  static constexpr int KEY_COUNT = 26;
+  // Letter keys use indices 0..25. A restored press supplies only continuous contact.
+  void keyDown(int key, bool started = true) noexcept;
+  void keyUp(int key) noexcept;
+  [[nodiscard]] bool keyboardHeld() const noexcept { return heldKeys_.any(); }
+  void cancelInputs() noexcept;
+  void settleInputs() noexcept;
   void update(double chartTimeSec, float frameDeltaSec);
 
   [[nodiscard]] Chart* chart() const noexcept { return chart_; }
@@ -180,6 +188,9 @@ private:
   // Ordered by pointer id: the reference processes fingers in a stable order, so two
   // simultaneous presses must not depend on hash iteration when they compete for a note.
   std::map<std::int64_t, std::unique_ptr<Touch>> touches_;
+  std::bitset<KEY_COUNT> heldKeys_;
+  // Press edges survive a release before the next update; held contact does not.
+  std::size_t pendingKeyPresses_{};
   BlockTouchObserver blockTouchObserver_;
   // Last published swallowed state. Starts false so an observer attached before the first
   // frame is not told about an edge that has not happened.

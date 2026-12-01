@@ -344,12 +344,465 @@ void testTrajectoryCache() {
     }
   }
 }
+
+void testKeyboardJudgement() {
+  using namespace rechigros::game;
+  constexpr float delta = 1.0F / 60.0F;
+  const GameplaySession::Viewport viewport{1600, 900, 16.0F / 9.0F, 1, 380};
+  const auto makeChart = [](std::vector<Note> notes) {
+    Chart chart;
+    chart.formatVersion = 3;
+    auto line = std::make_unique<JudgeLine>();
+    line->bpm = 120;
+    SpeedEvent speed;
+    speed.endTime = 1e9;
+    speed.value = speed.endValue = 1;
+    line->speedEvents.push_back(speed);
+    line->notesAbove = std::move(notes);
+    chart.judgeLineList.push_back(std::move(line));
+    chart.prepareRuntime();
+    return chart;
+  };
+  const auto heads = [](const Chart& chart) {
+    return std::count_if(chart.allNotesSorted.begin(), chart.allNotesSorted.end(), [](const Note* note) {
+      return note->holdActive || note->judgeResult >= 0;
+    });
+  };
+
+  for (int key = 0; key < GameplaySession::KEY_COUNT; ++key) {
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=64, .positionX=20}});
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.setChart(&chart);
+    session.keyDown(-1);
+    session.keyDown(GameplaySession::KEY_COUNT);
+    session.update(0.95, delta);
+    require(!session.keyboardHeld() && heads(chart) == 0, "out-of-range keys cannot judge");
+    session.keyDown(key);
+    session.update(0.95, delta);
+    require(chart.allNotesSorted[0]->judgeResult == 0, "every letter can hit a tap without coordinates");
+    require(session.liveTouches().empty() && session.blockedTouches().empty(),
+        "keyboard contact does not create a finger or a blocked-touch effect");
+    require(session.takeSoundEvents() == std::vector<int>{NOTE_TAP}, "a keyboard tap emits the normal hit sound");
+    session.keyUp(key);
+    require(!session.keyboardHeld(), "each letter releases its own held state");
+  }
+
+  for (const int first : {NOTE_TAP, NOTE_HOLD}) {
+    for (const int second : {NOTE_TAP, NOTE_HOLD}) {
+      auto chart = makeChart({Note{.type=first, .time=64, .holdTime=128, .positionX=-10},
+          Note{.type=second, .time=64, .holdTime=128, .positionX=10}});
+      GameplaySession session;
+      session.setChart(&chart);
+      session.keyDown(0);
+      session.keyDown(0);
+      session.update(0.95, delta);
+      require(heads(chart) == 1, "one press claims only one tap or hold head in a chord");
+      session.keyDown(0);
+      session.update(0.96, delta);
+      require(heads(chart) == 1, "a repeated key-down cannot claim another head");
+      session.keyDown(25);
+      session.update(0.97, delta);
+      require(heads(chart) == 2, "a second letter claims the other head independently");
+    }
+  }
+  {
+    std::vector<Note> notes(GameplaySession::KEY_COUNT);
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+      notes[i].type = i % 2 == 0 ? NOTE_TAP : NOTE_HOLD;
+      notes[i].time = 64;
+      notes[i].holdTime = 128;
+      notes[i].positionX = static_cast<double>(i) * 2.0;
+    }
+    auto chart = makeChart(std::move(notes));
+    GameplaySession session;
+    session.setChart(&chart);
+    for (int key = 0; key < GameplaySession::KEY_COUNT; ++key) session.keyDown(key);
+    session.update(0.95, delta);
+    require(heads(chart) == GameplaySession::KEY_COUNT, "all 26 simultaneous presses have separate head claims");
+  }
+  {
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=64}, Note{.type=NOTE_TAP, .time=64},
+        Note{.type=NOTE_TAP, .time=64}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.keyUp(0);
+    session.update(0.95, delta);
+    require(heads(chart) == 1 && !session.keyboardHeld(), "a short tap survives a release in the same frame");
+    session.keyDown(0);
+    session.keyUp(0);
+    session.keyDown(0);
+    session.keyUp(0);
+    session.update(0.96, delta);
+    require(heads(chart) == 3 && !session.keyboardHeld(), "separate short strikes in one frame keep separate claims");
+  }
+  for (const int type : {NOTE_TAP, NOTE_HOLD}) {
+    auto chart = makeChart({Note{.type=type, .time=64, .holdTime=128}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.update(0.5, delta);
+    session.update(0.95, delta);
+    require(heads(chart) == 0, "a held letter does not automatically hit a later tap or hold head");
+    session.keyUp(0);
+    session.keyDown(0);
+    session.update(0.96, delta);
+    require(heads(chart) == 1, "releasing and pressing the same letter produces a new strike");
+  }
+
+  for (const bool challenge : {false, true}) {
+    const auto windows = JudgementEngine(0, challenge).windows();
+    for (const int type : {NOTE_TAP, NOTE_HOLD}) {
+      for (const double late : {windows.perfect * 0.5, windows.good - 0.0001}) {
+        auto chart = makeChart({Note{.type=type, .time=(1.0 - late) * 64.0, .holdTime=128, .positionX=-10},
+            Note{.type=NOTE_TAP, .time=(1.0 + (windows.good + windows.bad) * 0.5) * 64.0, .positionX=10}});
+        GameplaySession session;
+        session.setChart(&chart, challenge);
+        session.keyDown(0);
+        session.update(1.0, delta);
+        const auto& lateNote = *chart.allNotesSorted[0];
+        const int expected = late < windows.perfect ? 0 : 1;
+        require(type == NOTE_HOLD ? lateNote.holdActive && lateNote.holdPerfect == (expected == 0)
+                                 : lateNote.judgeResult == expected,
+            "a still-hittable late head wins over a distant early bad tap");
+        require(chart.allNotesSorted[1]->judgeResult < 0 && !chart.allNotesSorted[1]->isJudged,
+            "a distant early bad tap does not steal a late keyboard hit");
+      }
+    }
+    for (const int type : {NOTE_TAP, NOTE_HOLD}) {
+      auto chart = makeChart({Note{.type=type, .time=(1.0 - windows.good - 0.0001) * 64.0, .holdTime=128},
+          Note{.type=NOTE_TAP, .time=(1.0 + (windows.good + windows.bad) * 0.5) * 64.0}});
+      GameplaySession session;
+      session.setChart(&chart, challenge);
+      session.keyDown(0);
+      session.update(1.0, delta);
+      require(chart.allNotesSorted[0]->judgeResult == 3,
+          "a keyboard press cannot rescue a head past the existing late miss limit");
+      require(chart.allNotesSorted[1]->judgeResult < 0 && !chart.allNotesSorted[1]->isJudged,
+          "a just-expired closer head does not redirect a keyboard strike into a distant early bad");
+    }
+    for (const int first : {NOTE_TAP, NOTE_HOLD}) {
+      for (const int second : {NOTE_TAP, NOTE_HOLD}) {
+        auto chart = makeChart({Note{.type=first, .time=(1.0 - windows.good * 0.9) * 64.0, .holdTime=128},
+            Note{.type=second, .time=(1.0 + windows.perfect * 0.25) * 64.0, .holdTime=128}});
+        GameplaySession session;
+        session.setChart(&chart, challenge);
+        session.keyDown(0);
+        session.update(1.0, delta);
+        require(chart.allNotesSorted[0]->judgeResult < 0 && !chart.allNotesSorted[0]->holdActive,
+            "a farther late head does not steal a closer keyboard candidate");
+        const auto& nearest = *chart.allNotesSorted[1];
+        require(second == NOTE_HOLD ? nearest.holdActive && nearest.holdPerfect : nearest.judgeResult == 0,
+            "keyboard candidates use timing proximity when every spatial distance is equal");
+      }
+    }
+  }
+
+  {
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=60, .positionX=-10},
+        Note{.type=NOTE_TAP, .time=68, .positionX=10}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.update(1.0, delta);
+    require(chart.allNotesSorted[0]->judgeResult == 0 && chart.allNotesSorted[1]->judgeResult < 0,
+        "equal keyboard timing distances keep stable chronological priority");
+    session.keyDown(1);
+    session.update(1.0, delta);
+    require(session.judgement().counts()[0] == 2,
+        "another letter independently claims the remaining equally close head");
+  }
+  {
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=0.84 * 64.0},
+        Note{.type=NOTE_TAP, .time=1.02 * 64.0, .positionX=10}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.keyDown(1);
+    session.update(1.0, delta);
+    require(chart.allNotesSorted[0]->judgeResult == 1 && chart.allNotesSorted[1]->judgeResult == 0,
+        "simultaneous letter strikes claim both the closest head and the remaining late head");
+  }
+  for (const bool challenge : {false, true}) {
+    const auto windows = JudgementEngine(0, challenge).windows();
+    for (const int first : {NOTE_TAP, NOTE_HOLD}) {
+      for (const int second : {NOTE_TAP, NOTE_HOLD}) {
+        auto chart = makeChart({Note{.type=first, .time=(1.0 - windows.good - 0.0001) * 64.0, .holdTime=128},
+            Note{.type=second, .time=(1.0 + windows.perfect * 0.25) * 64.0, .holdTime=128}});
+        GameplaySession session;
+        session.setChart(&chart, challenge);
+        session.keyDown(0);
+        session.update(1.0, delta);
+        require(chart.allNotesSorted[0]->judgeResult == 3,
+            "an expired head keeps its normal miss even when a valid new head is closer");
+        const auto& valid = *chart.allNotesSorted[1];
+        require(second == NOTE_HOLD ? valid.holdActive && valid.holdPerfect : valid.judgeResult == 0,
+            "an expired head never swallows a valid closer keyboard hit");
+      }
+    }
+    {
+      auto chart = makeChart({Note{.type=NOTE_TAP, .time=(1.0 - windows.bad - 0.0001) * 64.0},
+          Note{.type=NOTE_TAP, .time=(1.0 + (windows.good + windows.bad) * 0.5) * 64.0}});
+      GameplaySession session;
+      session.setChart(&chart, challenge);
+      session.keyDown(0);
+      session.update(1.0, delta);
+      require(chart.allNotesSorted[0]->judgeResult == 3 && chart.allNotesSorted[1]->judgeResult == 2,
+          "a far expired head does not suppress the existing early bad judgement");
+    }
+    {
+      auto chart = makeChart({Note{.type=NOTE_TAP, .time=(1.0 - windows.good - 0.0001) * 64.0},
+          Note{.type=NOTE_TAP, .time=(1.0 + (windows.good + windows.bad) * 0.5) * 64.0}});
+      GameplaySession session;
+      session.setChart(&chart, challenge);
+      session.update(1.0, delta);
+      session.keyDown(0);
+      session.update(1.001, delta);
+      require(chart.allNotesSorted[1]->judgeResult == 2,
+          "an already settled miss does not block the next keyboard candidate");
+    }
+  }
+  {
+    auto touchChart = makeChart({Note{.type=NOTE_TAP, .time=0.84 * 64.0},
+        Note{.type=NOTE_TAP, .time=1.02 * 64.0}});
+    auto keyboardChart = makeChart({Note{.type=NOTE_TAP, .time=0.84 * 64.0},
+        Note{.type=NOTE_TAP, .time=1.02 * 64.0}});
+    GameplaySession touch, keyboard;
+    touch.setViewport(viewport);
+    touch.setChart(&touchChart);
+    keyboard.setChart(&keyboardChart);
+    touch.touchDown(1, 800, 450);
+    keyboard.keyDown(0);
+    touch.update(1.0, delta);
+    keyboard.update(1.0, delta);
+    require(touchChart.allNotesSorted[0]->judgeResult == 1 && touchChart.allNotesSorted[1]->judgeResult < 0,
+        "touch candidate priority stays spatial instead of adopting keyboard timing proximity");
+    require(keyboardChart.allNotesSorted[0]->judgeResult < 0 && keyboardChart.allNotesSorted[1]->judgeResult == 0,
+        "timing proximity applies only to coordinate-free keyboard strikes");
+  }
+
+  for (const bool challenge : {false, true}) {
+    for (const int type : {NOTE_TAP, NOTE_HOLD}) {
+      for (const double time : {0.75, 0.79, 0.85, 0.95, 1.0, 1.05, 1.10, 1.17, 1.19, 1.23}) {
+        auto keyboardChart = makeChart({Note{.type=type, .time=64, .holdTime=128}});
+        auto touchChart = makeChart({Note{.type=type, .time=64, .holdTime=128}});
+        GameplaySession keyboard, touch;
+        keyboard.setViewport(viewport);
+        touch.setViewport(viewport);
+        keyboard.setChart(&keyboardChart, challenge);
+        touch.setChart(&touchChart, challenge);
+        keyboard.keyDown(0);
+        touch.touchDown(1, 800, 450);
+        keyboard.update(time, delta);
+        touch.update(time, delta);
+        const auto& keyNote = *keyboardChart.allNotesSorted[0];
+        const auto& touchNote = *touchChart.allNotesSorted[0];
+        require(keyNote.judgeResult == touchNote.judgeResult && keyNote.holdActive == touchNote.holdActive
+                && keyNote.holdPerfect == touchNote.holdPerfect,
+            "keyboard and central touches share timing windows and hold-head classification");
+      }
+    }
+  }
+  {
+    PracticeJudgeWindows windows;
+    windows.setPerfectMs(20);
+    windows.setGoodMs(40);
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=64}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.judgement().setPracticeEnabled(true);
+    session.judgement().setPracticeWindows(&windows);
+    session.keyDown(0);
+    session.update(0.95, delta);
+    require(chart.allNotesSorted[0]->judgeResult == 2, "keyboard strikes retain practice window overrides");
+    for (const bool validNext : {false, true}) {
+      auto competing = makeChart({Note{.type=NOTE_HOLD, .time=(1.0 - windows.goodSec() - 0.0001) * 64.0, .holdTime=128},
+          Note{.type=NOTE_TAP, .time=(1.0 + (validNext ? windows.perfectSec() * 0.5 : 0.15)) * 64.0}});
+      GameplaySession practice;
+      practice.setChart(&competing);
+      practice.judgement().setPracticeEnabled(true);
+      practice.judgement().setPracticeWindows(&windows);
+      practice.keyDown(0);
+      practice.update(1.0, delta);
+      require(competing.allNotesSorted[0]->judgeResult == 3,
+          "keyboard candidate comparison does not extend a practice hold's late miss window");
+      require(competing.allNotesSorted[1]->judgeResult == (validNext ? 0 : -1),
+          "practice windows distinguish a valid closer head from a distant early bad candidate");
+    }
+  }
+
+  for (const int type : {NOTE_DRAG, NOTE_FLICK}) {
+    for (const bool releaseAfterPrime : {false, true}) {
+      auto chart = makeChart({Note{.type=type, .time=64, .positionX=-10},
+          Note{.type=type, .time=64, .positionX=10}, Note{.type=type, .time=96, .positionX=20}});
+      GameplaySession session;
+      session.setChart(&chart);
+      session.keyDown(0);
+      session.update(0.5, delta);
+      session.update(0.8, delta);
+      require(!chart.allNotesSorted[0]->preJudge && !chart.allNotesSorted[1]->preJudge,
+          "held keyboard contact waits for the drag or flick priming window");
+      session.update(0.95, delta);
+      require(chart.allNotesSorted[0]->preJudge && chart.allNotesSorted[1]->preJudge && heads(chart) == 0,
+          "one held letter primes every eligible drag or flick without settling early");
+      if (releaseAfterPrime) session.keyUp(0);
+      session.update(1.0, delta);
+      require(session.judgement().counts()[0] == 2, "primed drag and flick judgements survive a release");
+      session.update(1.45, delta);
+      require(chart.allNotesSorted[2]->preJudge == !releaseAfterPrime,
+          "only continuous keyboard contact primes the next drag or flick");
+      session.update(1.5, delta);
+      if (releaseAfterPrime) session.update(1.7, delta);
+      require(chart.allNotesSorted[2]->judgeResult == (releaseAfterPrime ? 3 : 0),
+          "held contact catches successive drag and flick notes without a new strike");
+    }
+    const double window = type == NOTE_DRAG ? 0.1 : 0.14;
+    auto chart = makeChart({Note{.type=type, .time=64}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0, false);
+    session.update(1.0 - window - 0.0001, delta);
+    require(!chart.allNotesSorted[0]->preJudge, "continuous keyboard contact cannot prime outside the window");
+    session.update(1.0 - window + 0.0001, delta);
+    require(chart.allNotesSorted[0]->preJudge, "continuous keyboard contact primes inside the existing window");
+  }
+  {
+    auto chart = makeChart({Note{.type=NOTE_DRAG, .time=64}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.update(0.81, delta);
+    require(chart.allNotesSorted[0]->preJudge && !chart.allNotesSorted[0]->dragPrimed,
+        "a new keyboard press retains the existing early drag claim path");
+    session.keyUp(0);
+    session.update(1.0, delta);
+    require(chart.allNotesSorted[0]->judgeResult == 0, "an early claimed drag settles through the normal branch");
+  }
+
+  {
+    auto chart = makeChart({Note{.type=NOTE_HOLD, .time=64, .holdTime=128, .positionX=-10},
+        Note{.type=NOTE_HOLD, .time=64, .holdTime=128, .positionX=10}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.keyDown(1);
+    session.update(0.95, delta);
+    require(heads(chart) == 2, "two letters activate two separate hold heads");
+    session.keyUp(0);
+    session.update(1.1, delta);
+    session.keyDown(25);
+    session.keyUp(1);
+    session.update(1.2, delta);
+    require(chart.allNotesSorted[0]->holdActive && chart.allNotesSorted[1]->holdActive,
+        "one different letter sustains multiple active holds after the starting keys release");
+    session.keyUp(25);
+    for (int frame = 0; frame < 3; ++frame) session.update(1.22 + frame * 0.02, delta);
+    require(chart.allNotesSorted[0]->holdActive && chart.allNotesSorted[1]->holdActive,
+        "keyboard hold releases retain the normal safe-frame budget");
+    session.update(1.28, delta);
+    require(session.judgement().counts()[3] == 2, "all active holds break after every key releases beyond the safe frames");
+  }
+  for (const double hit : {0.88, 0.95}) {
+    auto chart = makeChart({Note{.type=NOTE_HOLD, .time=64, .holdTime=128}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.update(hit, delta);
+    session.update(2.77, delta);
+    require(chart.allNotesSorted[0]->holdActive, "a keyboard hold waits for the existing tail settlement window");
+    session.update(2.79, delta);
+    require(chart.allNotesSorted[0]->judgeResult == (hit == 0.88 ? 1 : 0),
+        "keyboard hold tails retain the head grade and early settlement rule");
+    session.keyUp(0);
+    session.update(3.0, delta);
+    require(session.takeSoundEvents() == std::vector<int>{NOTE_TAP}, "hold tail settlement does not repeat its head sound");
+  }
+  {
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=64}, Note{.type=NOTE_TAP, .time=64, .positionX=10}});
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.setChart(&chart);
+    session.touchDown(-1, 800, 450);
+    session.keyDown(0);
+    session.update(0.95, delta);
+    require(session.judgement().counts()[0] == 2 && session.liveTouches().size() == 1,
+        "mouse or touch and keyboard presses keep separate identities and head claims");
+  }
+  {
+    auto chart = makeChart({Note{.type=NOTE_HOLD, .time=64, .holdTime=128}});
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.setChart(&chart);
+    session.touchDown(1, 800, 450);
+    session.update(0.95, delta);
+    session.keyDown(0, false);
+    session.touchUp(1);
+    session.update(1.1, delta);
+    session.touchDown(2, 800, 450, false);
+    session.keyUp(0);
+    session.update(1.2, delta);
+    require(chart.allNotesSorted[0]->holdActive && session.takeSoundEvents().size() == 1,
+        "continuous hold contact can hand off between a touch and a letter without another head strike");
+  }
+  {
+    auto chart = makeChart({Note{.type=NOTE_TAP, .time=64}});
+    GameplaySession session;
+    session.setChart(&chart);
+    session.keyDown(0);
+    session.settleInputs();
+    session.update(0.95, delta);
+    require(session.keyboardHeld() && heads(chart) == 0, "settling input retains held keys but discards press edges");
+    session.cancelInputs();
+    session.update(0.96, delta);
+    require(!session.keyboardHeld() && heads(chart) == 0, "cancelled keys cannot judge after focus loss");
+    session.keyDown(0);
+    session.setChart(&chart);
+    session.update(0.97, delta);
+    require(!session.keyboardHeld() && heads(chart) == 0, "a new chart drops both keyboard contact and queued strikes");
+    session.setAutoplay(true);
+    session.keyDown(0);
+    session.update(0.95, delta);
+    require(heads(chart) == 0, "keyboard input cannot hit a note early during autoplay");
+    session.setAutoplay(false);
+    session.update(0.96, delta);
+    require(heads(chart) == 0, "autoplay does not retain keyboard strikes for manual judging");
+  }
+  {
+    const std::vector<Note> notes{Note{.type=NOTE_TAP, .time=64, .positionX=10},
+        Note{.type=NOTE_HOLD, .time=96, .holdTime=128, .positionX=-10},
+        Note{.type=NOTE_DRAG, .time=128, .positionX=20}, Note{.type=NOTE_FLICK, .time=160, .positionX=-20}};
+    auto chart = makeChart(notes);
+    GameplaySession recorder;
+    recorder.setChart(&chart);
+    recorder.setReplayRecording(true);
+    recorder.keyDown(0);
+    recorder.update(0.95, delta);
+    recorder.keyDown(1);
+    recorder.keyUp(0);
+    for (const double time : {1.45, 1.95, 2.0, 2.4, 2.5, 3.29}) recorder.update(time, delta);
+    require(recorder.judgement().counts()[0] == 4 && recorder.recordedReplay().size() == 5,
+        "keyboard play records normal tap, hold press/release, drag and flick entries");
+    auto playbackChart = makeChart(notes);
+    GameplaySession player;
+    player.setChart(&playbackChart);
+    player.setReplayPlayback(recorder.recordedReplay());
+    player.keyDown(25);
+    player.update(0.9, delta);
+    require(heads(playbackChart) == 0, "live keyboard input cannot alter replay judgements");
+    for (const double time : {0.95, 1.45, 1.95, 2.0, 2.4, 2.5, 3.29}) player.update(time, delta);
+    require(player.judgement().counts() == recorder.judgement().counts()
+            && player.judgement().score() == recorder.judgement().score(),
+        "judgement-entry playback reproduces the keyboard run without keyboard input");
+  }
+}
 }
 
 int main(){
   using namespace rechigros::game;
   testEventCursors();
   testTrajectoryCache();
+  testKeyboardJudgement();
   const auto singleNoteChart=[](int type,double holdSeconds=0.0){Chart chart;chart.formatVersion=3;auto line=std::make_unique<JudgeLine>();line->bpm=120;SpeedEvent speed;speed.endTime=1e9;speed.value=speed.endValue=1;line->speedEvents.push_back(speed);Note note;note.type=type;note.time=64;note.holdTime=holdSeconds/(PGR_BEAT/120.0);note.positionX=0;line->notesAbove.push_back(note);chart.judgeLineList.push_back(std::move(line));chart.prepareRuntime();return chart;};
   require(close(HitOffsetIndicator::angleForDiff(-0.220,0.220),-60.0),"early offset angle");
   require(close(HitOffsetIndicator::angleForDiff(0.040,0.140),60.0*0.040/0.140),"challenge offset angle");

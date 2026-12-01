@@ -87,6 +87,7 @@ bool captureGameplayFrame(AppContext& context, int width, int height,
     std::vector<std::uint8_t>& pixels);
 void gameLeave(AppContext& context);
 void gameTogglePause(AppContext& context);
+bool gameKeyboardEvent(AppContext& context, const SDL_Event& event);
 bool gamePointerDown(AppContext& context, std::int64_t pointerId, float x, float y);
 void gamePointerMove(AppContext& context, std::int64_t pointerId, float x, float y);
 void gamePointerUp(AppContext& context, std::int64_t pointerId);

@@ -39,7 +39,7 @@ void GameplaySession::setChart(Chart* chart, bool challengeMode) {
   lastUpdateTimeSec_ = 0.0;
   soundEvents_.clear();
   judgementEvents_.clear();
-  cancelTouches();
+  cancelInputs();
   if (chart_) chart_->resetRuntime();
   blocks_ = chart_ ? chart_->blockAreaList : std::vector<OfficialBlock>{};
   for (auto& block : blocks_) block.resetRuntime();
@@ -73,6 +73,7 @@ void GameplaySession::setViewport(Viewport viewport) noexcept {
 }
 
 void GameplaySession::setAutoplay(bool value) noexcept {
+  if (autoplay_ != value) pendingKeyPresses_ = 0;
   autoplay_ = value;
   judgeCursor_ = 0;
   autoNoteIndex_ = 0;
@@ -139,6 +140,30 @@ void GameplaySession::settleTouches() noexcept {
     touch->started = false;
     touch->flick.settleAtCurrentPosition();
   }
+}
+
+void GameplaySession::keyDown(int key, bool started) noexcept {
+  if (key < 0 || key >= KEY_COUNT) return;
+  const auto index = static_cast<std::size_t>(key);
+  if (heldKeys_.test(index)) return;
+  heldKeys_.set(index);
+  if (started) ++pendingKeyPresses_;
+}
+
+void GameplaySession::keyUp(int key) noexcept {
+  if (key < 0 || key >= KEY_COUNT) return;
+  heldKeys_.reset(static_cast<std::size_t>(key));
+}
+
+void GameplaySession::cancelInputs() noexcept {
+  cancelTouches();
+  heldKeys_.reset();
+  pendingKeyPresses_ = 0;
+}
+
+void GameplaySession::settleInputs() noexcept {
+  settleTouches();
+  pendingKeyPresses_ = 0;
 }
 
 NoteGeometry GameplaySession::geometryFor(const Note& note, const JudgeLine::State& state,
@@ -499,6 +524,7 @@ void GameplaySession::update(double time, float frameDelta) {
     judgeTapHold(time, view);
     if (replayRecording_) recordMissingHoldPresses();
   }
+  pendingKeyPresses_ = 0;
 
   // Hold body feedback and tail settlement run on every judgement source, so a replay
   // shows the same hold feedback a live run did.
@@ -521,6 +547,7 @@ void GameplaySession::clearRecordedReplay() noexcept {
 }
 
 void GameplaySession::setReplayPlayback(std::vector<ReplayJudgement> entries) {
+  pendingKeyPresses_ = 0;
   replayEntries_ = std::move(entries);
   std::stable_sort(replayEntries_.begin(), replayEntries_.end(),
       [](const ReplayJudgement& first, const ReplayJudgement& second) {
@@ -532,6 +559,7 @@ void GameplaySession::setReplayPlayback(std::vector<ReplayJudgement> entries) {
 }
 
 void GameplaySession::clearReplayPlayback() noexcept {
+  pendingKeyPresses_ = 0;
   replayEntries_.clear();
   replayPlayback_ = false;
   replayCursor_ = 0;
@@ -633,14 +661,7 @@ void GameplaySession::judgeNewTouches(double time, const Stage& view) {
   const auto horizon = time + HORIZON_SEC;
   (void)view;
 
-  for (auto& [id, touch] : touches_) {
-    // A finger that went down inside a block zone never judges anything: the reference takes
-    // it out of the judge list for the whole press. Without this the zone behaves like an
-    // ordinary part of the play field, which is exactly the wrong behaviour the zones exist
-    // to prevent.
-    if (blockedTouchIds_.find(id) != blockedTouchIds_.end()) continue;
-    if (!touch->started) continue;
-
+  const auto judgePress = [&](const Touch* touch) {
     Note* best{};
     double bestDelta{};
     auto bestAbsolute = std::numeric_limits<double>::max();
@@ -655,34 +676,59 @@ void GameplaySession::judgeNewTouches(double time, const Stage& view) {
         continue;
       }
       const auto delta = note.sect - time;
-      // The scan window is asymmetric: GOOD window early, BAD window late.
-      if (delta <= -range.good) continue;
+      const bool tapOrHold = note.type == NOTE_TAP || note.type == NOTE_HOLD;
+      // A keyboard strike can still be closer to a just-expired head than an early BAD.
+      // Keep that head in the comparison; the claim below retains its own late limit.
+      const auto lateWindow = !touch && tapOrHold ? range.bad : range.good;
+      if (delta <= -lateWindow) continue;
       if (delta >= range.bad) continue;
 
-      const auto position = touchPosition(note, touch->x, touch->y, time);
+      const auto position = touch ? touchPosition(note, touch->x, touch->y, time) : 0.0F;
       if (position >= RADIUS_SPATIAL_LIMIT) continue;
       // Practice window overrides shrink or widen the spatial falloff for taps and holds,
       // exactly like the classification that follows.
-      const bool tapOrHold = note.type == NOTE_TAP || note.type == NOTE_HOLD;
       const double perfectWindow =
           tapOrHold ? judgement_.tapPerfectWindow() : range.perfect;
       if (delta > JudgementEngine::spatialJudgeWindow(perfectWindow, range.bad, position)) {
         continue;
       }
       const auto absolute = std::abs(delta);
-      auto distance = judgeDistanceFromPosition(note, touch->x, touch->y, time, position);
+      auto distance = touch
+          ? judgeDistanceFromPosition(note, touch->x, touch->y, time, position) : 0.0F;
       if (!std::isfinite(distance)) distance = position;
-      if (JudgementEngine::checkNoteCandidateReplaces(best != nullptr, best ? best->type : 0,
-          bestDelta, bestAbsolute, note.type, delta, absolute, bestDistance, distance)) {
+      // Coordinate-free heads compete by timing; equal offsets retain chart order.
+      const bool keyboardHeads = !touch && tapOrHold && best
+          && (best->type == NOTE_TAP || best->type == NOTE_HOLD);
+      const bool replaces = keyboardHeads ? absolute < bestAbsolute
+          : JudgementEngine::checkNoteCandidateReplaces(best != nullptr, best ? best->type : 0,
+              bestDelta, bestAbsolute, note.type, delta, absolute, bestDistance, distance);
+      if (replaces) {
         best = &note;
         bestDelta = delta;
         bestAbsolute = absolute;
         bestDistance = distance;
       }
     }
+    if (!touch && best && (best->type == NOTE_TAP || best->type == NOTE_HOLD)) {
+      if (bestDelta <= -judgement_.tapGoodWindow()) return;
+      if (best->type == NOTE_HOLD && bestAbsolute >= judgement_.tapGoodWindow()) return;
+    }
     if (best && best->type != NOTE_FLICK) best->isJudged = true;
+  };
+
+  for (auto& [id, touch] : touches_) {
+    // A finger that went down inside a block zone never judges anything: the reference takes
+    // it out of the judge list for the whole press. Without this the zone behaves like an
+    // ordinary part of the play field, which is exactly the wrong behaviour the zones exist
+    // to prevent.
+    if (blockedTouchIds_.find(id) != blockedTouchIds_.end()) continue;
+    if (!touch->started) continue;
+    judgePress(touch.get());
     touch->started = false;
   }
+  // Keyboard presses use the same claim order without a spatial component.
+  const auto keyPresses = std::exchange(pendingKeyPresses_, 0);
+  for (std::size_t press = 0; press < keyPresses; ++press) judgePress(nullptr);
 }
 
 void GameplaySession::judgeDrags(double time, const Stage& view) {
@@ -701,13 +747,19 @@ void GameplaySession::judgeDrags(double time, const Stage& view) {
 
     note.preJudge = JudgementEngine::dragLocalJudged(note.preJudge || note.dragPrimed, note.isJudged);
     if (!note.preJudge && std::abs(delta) <= DRAG_MISS_THRESHOLD) {
-      for (const auto& [id, touch] : touches_) {
-        if (blockedTouchIds_.find(id) != blockedTouchIds_.end()) continue;
-        if (touchPosition(note, touch->x, touch->y, time) < RADIUS_DRAG_PRIME) {
-          note.preJudge = true;
-          note.dragPrimed = true;
-          break;
+      bool held = heldKeys_.any();
+      if (!held) {
+        for (const auto& [id, touch] : touches_) {
+          if (blockedTouchIds_.find(id) != blockedTouchIds_.end()) continue;
+          if (touchPosition(note, touch->x, touch->y, time) < RADIUS_DRAG_PRIME) {
+            held = true;
+            break;
+          }
         }
+      }
+      if (held) {
+        note.preJudge = true;
+        note.dragPrimed = true;
       }
     }
     if (note.preJudge && delta < 0.005) {
@@ -747,6 +799,7 @@ void GameplaySession::judgeFlicks(double time, const Stage& view) {
     }
     if (delta >= flickMissLimit || delta <= -flickMissLimit) continue;
 
+    if (heldKeys_.any()) note.preJudge = true;
     if (!note.preJudge) {
       for (auto& [id, touch] : touches_) {
         if (blockedTouchIds_.find(id) != blockedTouchIds_.end()) continue;
@@ -821,6 +874,11 @@ void GameplaySession::judgeTapHold(double time, const Stage& view) {
     const double goodWindow = judgement_.tapGoodWindow();
 
     if (note.type == NOTE_HOLD && note.holdActive) {
+      if (heldKeys_.any()) {
+        note.holdBroken = false;
+        note.safeFrame = HOLD_SAFE_FRAME_INIT;
+        continue;
+      }
       // The body is held while any continuous touch is close enough; a small frame budget
       // absorbs momentary finger jitter before the hold actually breaks.
       note.holdBroken = true;

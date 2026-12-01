@@ -13,6 +13,7 @@
 #include "rechigros/game/PracticeJudgeWindows.hpp"
 #include "rechigros/game/PlayResult.hpp"
 
+#include <bitset>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -257,6 +258,7 @@ struct AppContext {
   // input path and consulted when a session is rebuilt (resume, restart) so a finger that
   // never left the screen keeps judging.
   std::vector<HeldPointer> heldPointers;
+  std::bitset<game::GameplaySession::KEY_COUNT> heldKeys;
 
   // Level-effect challenge state of the current run: the bad+miss and miss totals the effect
   // was last told about, and whether a finger was holding a red zone on the previous frame.

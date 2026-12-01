@@ -1506,6 +1506,7 @@ void Application::processEvents(bool& running) {
         || event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION
         || event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED;
     if (suspended_ && input) continue;
+    if (gameKeyboardEvent(*app_, event)) continue;
     const bool consumed = ui::processEvent(event);
     const bool capturedInput = consumed && (event.type == SDL_EVENT_KEY_DOWN
         || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_MOTION);

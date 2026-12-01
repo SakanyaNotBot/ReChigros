@@ -353,6 +353,162 @@ int drawScreenHeadless(AppContext& context, void (*draw)(AppContext&)) {
   return static_cast<int>(ui::vertexCount());
 }
 
+void testKeyboardInput(const std::filesystem::path& work) {
+  const auto path = work / "keyboard.json";
+  const bool staged = writeText(path, R"JSON({"formatVersion":3,"judgeLineList":[{"bpm":120,"notesAbove":[
+    {"type":1,"time":64,"positionX":20},
+    {"type":3,"time":128,"holdTime":256,"positionX":-20},
+    {"type":3,"time":128,"holdTime":256,"positionX":20},
+    {"type":1,"time":160,"positionX":20},
+    {"type":2,"time":192,"positionX":-20},
+    {"type":4,"time":224,"positionX":20}
+  ],"notesBelow":[]}]})JSON");
+  AppContext context(work / "keyboard-input");
+  context.screen = Screen::Game;
+  context.play.chartFile = path;
+  context.play.autoplay = false;
+  if (!staged || !gameEnter(context)) {
+    report(false, "keyboard input fixture starts");
+    return;
+  }
+  context.game.inIntro = false;
+  constexpr float delta = 1.0F / 60.0F;
+  const auto key = [&](SDL_Scancode scancode, bool down, bool repeat = false) {
+    SDL_Event event{};
+    event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.scancode = scancode;
+    event.key.key = SDLK_0;
+    event.key.mod = SDL_KMOD_SHIFT;
+    event.key.repeat = repeat;
+    return gameKeyboardEvent(context, event);
+  };
+  const auto at = [&](double time) {
+    context.game.inIntro = false;
+    context.game.playheadSec = time - delta;
+    context.nowSec += delta;
+    gameUpdate(context, delta);
+  };
+  const auto resume = [&] {
+    gameTogglePause(context);
+    context.game.countdown = 1;
+    context.game.countdownElapsedSec = 0.99;
+    gameUpdate(context, delta);
+  };
+  context.screen = Screen::Home;
+  const bool outsideGame = !key(SDL_SCANCODE_A, true) && context.heldKeys.none();
+  context.screen = Screen::Game;
+  bool otherKeys = true;
+  for (const auto scancode : {SDL_SCANCODE_0, SDL_SCANCODE_SPACE, SDL_SCANCODE_ESCAPE,
+           SDL_SCANCODE_F3, SDL_SCANCODE_F5, SDL_SCANCODE_F11}) {
+    otherKeys = !key(scancode, true) && otherKeys;
+  }
+  report(outsideGame && otherKeys && context.heldKeys.none(), "only gameplay letters enter keyboard judgement");
+  bool letters = true;
+  for (int index = 0; index < game::GameplaySession::KEY_COUNT; ++index) {
+    context.game.session.setChart(context.game.chart.get());
+    const auto scancode = static_cast<SDL_Scancode>(SDL_SCANCODE_A + index);
+    letters = key(scancode, true) && letters;
+    at(0.95);
+    letters = context.game.session.judgement().counts()[0] == 1 && letters;
+    key(scancode, false);
+    letters = context.heldKeys.none() && !context.game.session.keyboardHeld() && letters;
+  }
+  report(letters, "all 26 physical letter keys judge independently of keycode and Shift");
+
+  context.game.session.setChart(context.game.chart.get());
+  key(SDL_SCANCODE_A, true);
+  at(1.95);
+  key(SDL_SCANCODE_A, true, true);
+  key(SDL_SCANCODE_A, true);
+  at(1.96);
+  const auto activeHolds = [&] {
+    return std::count_if(context.game.chart->allNotesSorted.begin(), context.game.chart->allNotesSorted.end(),
+        [](const game::Note* note) { return note->holdActive; });
+  };
+  const bool noRepeat = activeHolds() == 1;
+  key(SDL_SCANCODE_Z, true);
+  key(SDL_SCANCODE_A, false);
+  at(1.97);
+  report(noRepeat && activeHolds() == 2, "key repeat cannot start a second hold but a different letter can");
+  at(2.4);
+  gameTogglePause(context);
+  key(SDL_SCANCODE_A, true);
+  key(SDL_SCANCODE_A, false);
+  key(SDL_SCANCODE_B, true);
+  key(SDL_SCANCODE_Z, false);
+  const bool pausedRelease = !context.game.session.keyboardHeld() && context.heldKeys.count() == 1;
+  resume();
+  at(2.45);
+  report(pausedRelease && context.game.pause == GameRuntime::Pause::None && activeHolds() == 2
+          && context.game.session.keyboardHeld() && context.game.chart->allNotesSorted[3]->judgeResult < 0,
+      "paused strikes are discarded and a different held letter resumes both holds without a tap");
+  key(SDL_SCANCODE_C, true);
+  at(2.46);
+  key(SDL_SCANCODE_C, false);
+  report(context.game.chart->allNotesSorted[3]->judgeResult == 0, "a fresh strike still hits after keyboard resume");
+  const int missesBeforeFocus = context.game.session.judgement().counts()[3];
+  gameFocusLost(context);
+  key(SDL_SCANCODE_B, true, true);
+  const bool focusCleared = context.heldKeys.none() && !context.game.session.keyboardHeld();
+  resume();
+  for (const double time : {2.48, 2.50, 2.52, 2.54}) at(time);
+  report(focusCleared && context.game.session.judgement().counts()[3] == missesBeforeFocus + 2,
+      "focus loss clears held letters and OS repeat cannot revive them");
+
+  key(SDL_SCANCODE_Z, true);
+  gameRestart(context);
+  key(SDL_SCANCODE_A, true);
+  key(SDL_SCANCODE_A, false);
+  for (int frame = 0; frame < 2000 && context.game.loading; ++frame) {
+    gameUpdate(context, delta);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool restarted = context.game.loaded && !context.game.loading && context.heldKeys.count() == 1
+      && context.game.session.keyboardHeld();
+  if (!restarted) {
+    report(false, "keyboard restart finishes with held contact", context.loadError);
+    gameLeave(context);
+    return;
+  }
+  at(0.95);
+  report(context.game.session.judgement().counts()[0] == 0,
+      "restart restores held contact without carrying an old strike into the new chart");
+  context.game.practice = true;
+  context.game.seekRequestSec = 0.95;
+  at(1.0);
+  report(context.game.session.keyboardHeld() && context.game.chart->allNotesSorted[0]->judgeResult < 0,
+      "practice seeking restores a held letter without a new tap");
+  at(2.95);
+  report(context.game.chart->allNotesSorted[4]->preJudge, "a held letter still primes drag after practice seeking");
+  key(SDL_SCANCODE_Z, false);
+  context.game.practice = false;
+  context.game.session.setChart(context.game.chart.get());
+  gameToggleAutoplay(context);
+  key(SDL_SCANCODE_A, true);
+  at(0.95);
+  const bool autoIgnored = !context.game.session.keyboardHeld()
+      && context.game.chart->allNotesSorted[0]->judgeResult < 0;
+  key(SDL_SCANCODE_A, false);
+  gameToggleAutoplay(context);
+  at(0.96);
+  report(autoIgnored && context.game.chart->allNotesSorted[0]->judgeResult < 0,
+      "autoplay drops live keyboard strikes instead of deferring them to manual play");
+  context.game.replayPlayback = true;
+  context.game.playback.version = 2;
+  context.game.session.setReplayPlayback({game::ReplayJudgement{
+      game::ReplayJudgement::Type::Tap, 0, 0, 1.0}});
+  key(SDL_SCANCODE_B, true);
+  at(0.95);
+  const bool replayIgnored = !context.game.session.keyboardHeld()
+      && context.game.chart->allNotesSorted[0]->judgeResult < 0;
+  at(1.0);
+  key(SDL_SCANCODE_B, false);
+  report(replayIgnored && context.game.chart->allNotesSorted[0]->judgeResult == 0,
+      "replay timing is independent of live keyboard strikes");
+  gameLeave(context);
+  report(context.heldKeys.none() && !context.game.session.keyboardHeld(), "leaving gameplay clears every keyboard state");
+}
+
 } // namespace
 
 int runSelfTest() {
@@ -658,6 +814,8 @@ int runSelfTest() {
     gameLeave(context);
   }
 
+  testKeyboardInput(work);
+
   // Headless gameplay: autoplay and a miss-only manual run.
   if (chartLoaded) {
     bool gameplayOk = false;
@@ -732,6 +890,29 @@ int runSelfTest() {
     ui::setMetrics(metrics);
 
     AppContext context(work / "ui");
+    {
+      ui::beginFrame(metrics);
+      ui::selectPage(10003);
+      char value[16]{};
+      ui::textField("keyboard-focus", {{100, 100}, {300, 150}}, value, sizeof(value), 20, false, true);
+      ui::render();
+      context.screen = Screen::Game;
+      SDL_Event event{};
+      event.type = SDL_EVENT_KEY_DOWN;
+      event.key.scancode = SDL_SCANCODE_A;
+      event.key.key = SDLK_A;
+      const bool typing = ui::wantsText() && !gameKeyboardEvent(context, event) && context.heldKeys.none();
+      context.heldKeys.set(0);
+      context.game.session.keyDown(0, false);
+      event.type = SDL_EVENT_KEY_UP;
+      const bool released = gameKeyboardEvent(context, event) && context.heldKeys.none()
+          && !context.game.session.keyboardHeld();
+      report(typing && released, "text focus owns letter strikes but never blocks a held-key release");
+      context.screen = Screen::Home;
+      ui::beginFrame(metrics);
+      ui::selectPage(static_cast<int>(context.screen));
+      ui::render();
+    }
     const std::pair<const char*, void (*)(AppContext&)> screens[] = {
         {"home screen draws", drawHomeScreen},
         {"library screen draws", drawLibraryScreen},
