@@ -452,6 +452,72 @@ void testKeyboardJudgement() {
   }
 
   for (const bool challenge : {false, true}) {
+    for (const int nextType : {NOTE_TAP, NOTE_HOLD}) {
+      auto chart = makeChart({Note{.type=NOTE_HOLD, .time=64, .holdTime=256},
+          Note{.type=NOTE_TAP, .time=68, .positionX=-10},
+          Note{.type=nextType, .time=72, .holdTime=256, .positionX=10}});
+      GameplaySession session;
+      session.setChart(&chart, challenge);
+      session.keyDown(0);
+      session.update(0.98, delta);
+      require(chart.allNotesSorted[0]->holdActive && !chart.allNotesSorted[1]->isJudged,
+          "the initial hold head activates without claiming its following tap");
+      session.keyDown(1);
+      session.update(1.10, delta);
+      require(chart.allNotesSorted[0]->holdActive && chart.allNotesSorted[1]->judgeResult == 0,
+          "a tap beside an active hold is not stolen by a closer future head");
+      require(chart.allNotesSorted[2]->judgeResult < 0 && !chart.allNotesSorted[2]->holdActive,
+          "the future head waits for its own keyboard strike");
+      session.keyDown(2);
+      session.update(1.13, delta);
+      const auto& next = *chart.allNotesSorted[2];
+      require(nextType == NOTE_HOLD ? next.holdActive && next.holdPerfect : next.judgeResult == 0,
+          "the next keyboard strike hits the following head while the original hold stays active");
+      session.update(5.0, delta);
+      session.update(5.2, delta);
+      require(session.judgement().counts()[0] == 3 && session.judgement().counts()[3] == 0,
+          "a hold with nearby tap and hold heads finishes without a dropped note");
+    }
+  }
+
+  for (const bool challenge : {false, true}) {
+    std::vector<Note> notes{Note{.type=NOTE_HOLD, .time=64, .holdTime=256}};
+    for (int index = 1; index <= 24; ++index) {
+      notes.push_back(Note{.type=index % 4 == 0 ? NOTE_HOLD : NOTE_TAP,
+          .time=64.0 + index * 4.0, .holdTime=256, .positionX=index % 2 == 0 ? -10.0 : 10.0});
+    }
+    auto chart = makeChart(std::move(notes));
+    GameplaySession session;
+    session.setChart(&chart, challenge);
+    session.setReplayRecording(true);
+    session.keyDown(0);
+    session.update(0.98, delta);
+    for (std::size_t index = 1; index < chart.allNotesSorted.size(); ++index) {
+      const auto* note = chart.allNotesSorted[index];
+      session.keyDown(1);
+      session.keyUp(1);
+      session.update(note->sect + 0.04, delta);
+      require(note->type == NOTE_HOLD ? note->holdActive : note->judgeResult == 0,
+          "dense taps and hold heads stay in order while one letter sustains the active holds");
+      require(session.recordedReplay().size() == index + 1
+              && session.recordedReplay().back().noteIndex == static_cast<int>(index),
+          "each dense keyboard strike records the intended next head instead of a closer future head");
+    }
+    session.update(chart.chartEndTimeSec + 0.1, delta);
+    require(session.judgement().counts()[0] == static_cast<int>(chart.allNotesSorted.size())
+            && session.judgement().counts()[3] == 0,
+        "a held keyboard contact and repeated tap strikes finish a dense mixed sequence without misses");
+    const auto entries = session.recordedReplay();
+    const auto result = session.judgement().counts();
+    GameplaySession player;
+    player.setChart(&chart, challenge);
+    player.setReplayPlayback(entries);
+    for (const auto& entry : entries) player.update(entry.timeSec, delta);
+    require(player.judgement().counts() == result,
+        "the dense hold and tap keyboard sequence replays with the same judgements");
+  }
+
+  for (const bool challenge : {false, true}) {
     const auto windows = JudgementEngine(0, challenge).windows();
     for (const int type : {NOTE_TAP, NOTE_HOLD}) {
       for (const double late : {windows.perfect * 0.5, windows.good - 0.0001}) {
@@ -490,11 +556,11 @@ void testKeyboardJudgement() {
         session.setChart(&chart, challenge);
         session.keyDown(0);
         session.update(1.0, delta);
-        require(chart.allNotesSorted[0]->judgeResult < 0 && !chart.allNotesSorted[0]->holdActive,
-            "a farther late head does not steal a closer keyboard candidate");
-        const auto& nearest = *chart.allNotesSorted[1];
-        require(second == NOTE_HOLD ? nearest.holdActive && nearest.holdPerfect : nearest.judgeResult == 0,
-            "keyboard candidates use timing proximity when every spatial distance is equal");
+        const auto& older = *chart.allNotesSorted[0];
+        require(first == NOTE_HOLD ? older.holdActive && !older.holdPerfect : older.judgeResult == 1,
+            "an older valid head keeps priority over a closer future keyboard candidate");
+        require(chart.allNotesSorted[1]->judgeResult < 0 && !chart.allNotesSorted[1]->holdActive,
+            "a future head cannot leave an earlier hittable head behind");
       }
     }
   }
@@ -577,9 +643,9 @@ void testKeyboardJudgement() {
     touch.update(1.0, delta);
     keyboard.update(1.0, delta);
     require(touchChart.allNotesSorted[0]->judgeResult == 1 && touchChart.allNotesSorted[1]->judgeResult < 0,
-        "touch candidate priority stays spatial instead of adopting keyboard timing proximity");
-    require(keyboardChart.allNotesSorted[0]->judgeResult < 0 && keyboardChart.allNotesSorted[1]->judgeResult == 0,
-        "timing proximity applies only to coordinate-free keyboard strikes");
+        "touch candidate priority keeps its original spatial and chronological rules");
+    require(keyboardChart.allNotesSorted[0]->judgeResult == 1 && keyboardChart.allNotesSorted[1]->judgeResult < 0,
+        "keyboard candidates also keep an older valid head ahead of a closer future head");
   }
 
   for (const bool challenge : {false, true}) {

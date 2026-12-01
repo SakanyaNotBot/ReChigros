@@ -666,6 +666,8 @@ void GameplaySession::judgeNewTouches(double time, const Stage& view) {
     double bestDelta{};
     auto bestAbsolute = std::numeric_limits<double>::max();
     auto bestDistance = std::numeric_limits<float>::max();
+    auto expiredHeadDistance = std::numeric_limits<double>::max();
+    const auto goodWindow = judgement_.tapGoodWindow();
 
     for (std::size_t i = judgeCursor_; i < notes.size(); ++i) {
       auto& note = *notes[i];
@@ -677,10 +679,13 @@ void GameplaySession::judgeNewTouches(double time, const Stage& view) {
       }
       const auto delta = note.sect - time;
       const bool tapOrHold = note.type == NOTE_TAP || note.type == NOTE_HOLD;
-      // A keyboard strike can still be closer to a just-expired head than an early BAD.
-      // Keep that head in the comparison; the claim below retains its own late limit.
-      const auto lateWindow = !touch && tapOrHold ? range.bad : range.good;
-      if (delta <= -lateWindow) continue;
+      // A just-expired keyboard head can guard an early BAD, but cannot claim a strike
+      // that belongs to a head still inside its hit window.
+      if (!touch && tapOrHold && delta <= -goodWindow) {
+        if (delta > -range.bad) expiredHeadDistance = std::min(expiredHeadDistance, -delta);
+        continue;
+      }
+      if (delta <= -range.good) continue;
       if (delta >= range.bad) continue;
 
       const auto position = touch ? touchPosition(note, touch->x, touch->y, time) : 0.0F;
@@ -696,22 +701,18 @@ void GameplaySession::judgeNewTouches(double time, const Stage& view) {
       auto distance = touch
           ? judgeDistanceFromPosition(note, touch->x, touch->y, time, position) : 0.0F;
       if (!std::isfinite(distance)) distance = position;
-      // Coordinate-free heads compete by timing; equal offsets retain chart order.
-      const bool keyboardHeads = !touch && tapOrHold && best
-          && (best->type == NOTE_TAP || best->type == NOTE_HOLD);
-      const bool replaces = keyboardHeads ? absolute < bestAbsolute
-          : JudgementEngine::checkNoteCandidateReplaces(best != nullptr, best ? best->type : 0,
-              bestDelta, bestAbsolute, note.type, delta, absolute, bestDistance, distance);
-      if (replaces) {
+      if (JudgementEngine::checkNoteCandidateReplaces(best != nullptr, best ? best->type : 0,
+          bestDelta, bestAbsolute, note.type, delta, absolute, bestDistance, distance)) {
         best = &note;
         bestDelta = delta;
         bestAbsolute = absolute;
         bestDistance = distance;
       }
     }
-    if (!touch && best && (best->type == NOTE_TAP || best->type == NOTE_HOLD)) {
-      if (bestDelta <= -judgement_.tapGoodWindow()) return;
-      if (best->type == NOTE_HOLD && bestAbsolute >= judgement_.tapGoodWindow()) return;
+    if (!touch && best) {
+      if (best->type == NOTE_TAP && bestDelta >= goodWindow
+          && expiredHeadDistance <= bestAbsolute) return;
+      if (best->type == NOTE_HOLD && bestAbsolute >= goodWindow) return;
     }
     if (best && best->type != NOTE_FLICK) best->isJudged = true;
   };
