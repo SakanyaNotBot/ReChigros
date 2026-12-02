@@ -215,6 +215,10 @@ void BlockCompositePass::release() noexcept {
   hoverReady_ = false;
   width_ = 0;
   height_ = 0;
+  uploadedDilateWidth_ = 0;
+  uploadedDilateHeight_ = 0;
+  materialsUploaded_ = false;
+  dilateTexelUploaded_ = false;
   stageLeft_ = stageTop_ = stageRight_ = stageBottom_ = 0.0F;
 }
 
@@ -493,12 +497,14 @@ bool BlockCompositePass::ensureHoverProgram(const std::filesystem::path& assetRo
   return hoverTexture_.valid();
 }
 
-void BlockCompositePass::uploadMaterials() const {
-  auto& program = const_cast<gl::ShaderProgram&>(composite_.program());
+void BlockCompositePass::uploadMaterials() {
+  if (materialsUploaded_) return;
+  auto& program = composite_.program();
   program.use();
   glUniform4fv(program.uniform("matParams[0]"), 8, &kMatParams[0][0]);
   glUniform4fv(program.uniform("matColors[0]"), 7, &kMatColors[0][0]);
   glUniform4fv(program.uniform("matExtra[0]"), 5, &kMatExtra[0][0]);
+  materialsUploaded_ = true;
 }
 
 void BlockCompositePass::runPrepasses(float chartTimeSec) {
@@ -515,8 +521,16 @@ void BlockCompositePass::runPrepasses(float chartTimeSec) {
   program.set2f("displaceDirection", DISPLACE_DIRECTION, DISPLACE_DIRECTION);
   program.set4f("composeParams", kMatExtra[0][0], kMatExtra[0][1], kMatExtra[0][2],
       kMatExtra[0][3]);
-  program.set2f("dilateTexel", 1.0F / static_cast<float>(std::max(1, effect_.width())),
-      1.0F / static_cast<float>(std::max(1, effect_.height())));
+  const int dilateWidth = std::max(1, effect_.width());
+  const int dilateHeight = std::max(1, effect_.height());
+  if (!dilateTexelUploaded_ || uploadedDilateWidth_ != dilateWidth
+      || uploadedDilateHeight_ != dilateHeight) {
+    program.set2f("dilateTexel", 1.0F / static_cast<float>(dilateWidth),
+        1.0F / static_cast<float>(dilateHeight));
+    uploadedDilateWidth_ = dilateWidth;
+    uploadedDilateHeight_ = dilateHeight;
+    dilateTexelUploaded_ = true;
+  }
 
   glDisable(GL_BLEND);
   glDisable(GL_DEPTH_TEST);

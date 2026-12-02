@@ -135,7 +135,7 @@ public:
   [[nodiscard]] gl::Framebuffer& effectTarget() noexcept { return effect_; }
 
 private:
-  void uploadMaterials() const;
+  void uploadMaterials();
   void ensureMaskRasteriser() noexcept;
   // Loads the hover sprite and builds its program once per asset root. Returns false when
   // the sprite is missing, which leaves the zone quads as the only mask content.
@@ -169,6 +169,10 @@ private:
   int width_{};
   int height_{};
   BlockRevealTransform revealTransform_;
+  int uploadedDilateWidth_{};
+  int uploadedDilateHeight_{};
+  bool materialsUploaded_{};
+  bool dilateTexelUploaded_{};
   float stageLeft_{};
   float stageTop_{};
   float stageRight_{};

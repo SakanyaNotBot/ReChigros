@@ -50,6 +50,19 @@ void GameplaySession::setChart(Chart* chart, bool challengeMode) {
     for (const auto& area : chart_->rpeNoiseAreas) rpeNoiseRuntimes_.emplace_back(area);
     rpeNoiseSamples_.resize(rpeNoiseRuntimes_.size());
   }
+  blockWindowOrder_.resize(blocks_.size());
+  for (std::size_t index = 0; index < blockWindowOrder_.size(); ++index) {
+    blockWindowOrder_[index] = index;
+  }
+  std::stable_sort(blockWindowOrder_.begin(), blockWindowOrder_.end(), [this](std::size_t first,
+      std::size_t second) {
+    return blocks_[first].appearTime < blocks_[second].appearTime;
+  });
+  blockWindowActive_.clear();
+  blockWindowActive_.reserve(blocks_.size());
+  blockWindowCursor_ = 0;
+  blockWindowTimeSec_ = -1.0e300;
+  blockWindowReady_ = true;
   blockedTouchIds_.clear();
   blockedTouches_.clear();
   blockedTouchPulseSec_ = -1.0;
@@ -357,14 +370,29 @@ std::vector<GameplaySession::BlockedTouch> GameplaySession::liveTouches() const 
   for (const auto& [id, touch] : touches_) {
     if (touch != nullptr) result.push_back({id, touch->x, touch->y});
   }
-  std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
   return result;
+}
+
+std::size_t GameplaySession::copyLiveTouches(std::span<BlockedTouch> output) const noexcept {
+  std::size_t count = 0;
+  for (const auto& [id, touch] : touches_) {
+    if (touch == nullptr) continue;
+    if (count == output.size()) break;
+    output[count++] = {id, touch->x, touch->y};
+  }
+  return count;
+}
+
+void GameplaySession::fillBlockedTouchPositions(
+    std::vector<std::array<float, 2>>& output) const {
+  output.clear();
+  output.reserve(blockedTouches_.size());
+  for (const auto& touch : blockedTouches_) output.push_back({touch.x, touch.y});
 }
 
 std::vector<std::array<float, 2>> GameplaySession::blockedTouchPositions() const {
   std::vector<std::array<float, 2>> positions;
-  positions.reserve(blockedTouches_.size());
-  for (const auto& touch : blockedTouches_) positions.push_back({touch.x, touch.y});
+  fillBlockedTouchPositions(positions);
   return positions;
 }
 
@@ -384,6 +412,52 @@ void GameplaySession::publishBlockTouchState(double time) {
   if (blockTouchObserver_) blockTouchObserver_(touching);
 }
 
+void GameplaySession::updateBlockWindow(double time) {
+  const auto inWindow = [this, time](std::size_t index) {
+    const auto& block = blocks_[index];
+    return time >= static_cast<double>(block.appearTime)
+        && time < static_cast<double>(block.disappearTime);
+  };
+  const bool rebuilding = time < blockWindowTimeSec_;
+  if (rebuilding) {
+    // A seek can move previously live blocks outside their window. Keep runtime state for
+    // blocks that remain live, but reset those that the full scan would now reset.
+    for (const std::size_t index : blockWindowActive_) {
+      if (!inWindow(index)) blocks_[index].resetRuntime();
+    }
+    blockWindowActive_.clear();
+    blockWindowCursor_ = 0;
+  }
+
+  bool added = false;
+  while (blockWindowCursor_ < blockWindowOrder_.size()) {
+    const std::size_t index = blockWindowOrder_[blockWindowCursor_];
+    if (static_cast<double>(blocks_[index].appearTime) > time) break;
+    ++blockWindowCursor_;
+    if (inWindow(index)) {
+      blockWindowActive_.push_back(index);
+      added = true;
+    }
+  }
+  if (added) {
+    // The collision pass historically scans authored order; retain that order for overlapping
+    // normal and subtract regions even though the cursor is sorted by appear time.
+    std::sort(blockWindowActive_.begin(), blockWindowActive_.end());
+  }
+  if (!rebuilding) {
+    std::erase_if(blockWindowActive_, [this, time](std::size_t index) {
+      const auto& block = blocks_[index];
+      if (time < static_cast<double>(block.appearTime)
+          || time >= static_cast<double>(block.disappearTime)) {
+        blocks_[index].resetRuntime();
+        return true;
+      }
+      return false;
+    });
+  }
+  blockWindowTimeSec_ = time;
+}
+
 void GameplaySession::updateBlocks(double time, float frameDeltaSec) {
   blockedTouches_.clear();
   // Zone state only feeds the per-finger touch block latch, so with no zone, or with no finger
@@ -396,17 +470,34 @@ void GameplaySession::updateBlocks(double time, float frameDeltaSec) {
     return;
   }
   const auto view = stage();
-  // Zones whose window is closed are reset, exactly as the reference does on the same cull:
-  // a chapter chart can author more than ten thousand of them while only a handful are live
-  // at any moment, and an entry that is out of its window has no runtime state worth keeping.
-  for (auto& block : blocks_) {
-    if (time < static_cast<double>(block.appearTime)
-        || time >= static_cast<double>(block.disappearTime)) {
-      block.resetRuntime();
-      continue;
+  if (!std::isfinite(time)) {
+    // Invalid clocks use the full scan; the next finite sample rebuilds the index.
+    blockWindowReady_ = false;
+    for (auto& block : blocks_) {
+      if (time < static_cast<double>(block.appearTime)
+          || time >= static_cast<double>(block.disappearTime)) {
+        block.resetRuntime();
+        continue;
+      }
+      block.update(static_cast<float>(time), view.left, view.top, view.width, view.height,
+          frameDeltaSec);
     }
-    block.update(static_cast<float>(time), view.left, view.top, view.width, view.height,
-        frameDeltaSec);
+  } else {
+    if (!blockWindowReady_) {
+      for (auto& block : blocks_) {
+        if (time < static_cast<double>(block.appearTime)
+            || time >= static_cast<double>(block.disappearTime)) block.resetRuntime();
+      }
+      blockWindowActive_.clear();
+      blockWindowCursor_ = 0;
+      blockWindowTimeSec_ = -1.0e300;
+      blockWindowReady_ = true;
+    }
+    updateBlockWindow(time);
+    for (const std::size_t index : blockWindowActive_) {
+      blocks_[index].update(static_cast<float>(time), view.left, view.top, view.width, view.height,
+          frameDeltaSec);
+    }
   }
   if (std::any_of(touches_.begin(), touches_.end(), [&](const auto& touch) {
       return !blockedTouchIds_.contains(touch.first);
@@ -420,7 +511,10 @@ void GameplaySession::updateBlocks(double time, float frameDeltaSec) {
   for (auto& [id, touch] : touches_) {
     if (touch == nullptr) continue;
     if (blockedTouchIds_.find(id) == blockedTouchIds_.end()) {
-      bool blocked = OfficialBlock::tryGetBlockingBlock(blocks_, touch->x, touch->y, view.height);
+      bool blocked = blockWindowReady_
+          ? OfficialBlock::tryGetBlockingBlock(blocks_, blockWindowActive_, touch->x, touch->y,
+                view.height)
+          : OfficialBlock::tryGetBlockingBlock(blocks_, touch->x, touch->y, view.height);
       if (!blocked && chart_ != nullptr && !chart_->rpeNoiseAreas.empty()) {
         game::RpeNoisePoint point{
             (touch->x - view.left - view.width * 0.5F) * 1350.0 / view.width,
@@ -443,10 +537,7 @@ void GameplaySession::updateBlocks(double time, float frameDeltaSec) {
   std::erase_if(blockedTouchIds_, [this](std::int64_t id) {
     return touches_.find(id) == touches_.end();
   });
-  // The list order follows the touch map, which is not stable across frames; sorting keeps the
-  // renderer's output reproducible for a given set of fingers.
-  std::sort(blockedTouches_.begin(), blockedTouches_.end(),
-      [](const BlockedTouch& first, const BlockedTouch& second) { return first.id < second.id; });
+  // The touch map is ordered by id, so blocked points stay reproducible without a per-frame sort.
   // The pulse expands from the last frame a finger was confirmed inside a zone. It is stamped
   // every such frame rather than only on entry, because the dwell itself is what the feedback
   // shows; releasing every finger clears it instead of leaving a stale timestamp behind.

@@ -303,6 +303,7 @@ struct GameRenderer::Impl {
   double hudDisplayAccuracy{std::numeric_limits<double>::quiet_NaN()};
   double hudDisplayLastUpdateSec{-1.0};
   bool hudDisplayReset{true};
+  scene::HudTextCache hudText;
   fx::PauseBackdropPass pauseBackdrop;
   scene::BackgroundBlur backgroundBlur;
   scene::PauseHudBlur pauseHudBlur;
@@ -1490,7 +1491,7 @@ void GameRenderer::Impl::drawHudPass(const RenderFrameInput& input,
     batch.setScissor(true, layout.stage.x, layout.stage.y,
         layout.stage.right(), layout.stage.bottom());
   }
-  scene::drawHud(batch, text, layout, values, colors, hudTextures, transforms, hitOffset,
+  scene::drawHud(batch, text, layout, values, hudText, colors, hudTextures, transforms, hitOffset,
       hudAlpha, layout.projection());
   // The pass advanced the readout; keep the state for the next frame.
   hudDisplayScore = values.displayScore;

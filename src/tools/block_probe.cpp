@@ -623,6 +623,58 @@ int main(int argc, char** argv) {
               options.outputDirectory / "09_presented.png",
               options.outputDirectory / "10_after_state.png");
           std::cout << "  dimmed vs presented: " << dimDifference << "% of channels differ\n";
+
+          // A retained pass must match a freshly prepared one after target and camera changes.
+          std::cout << "Stage 7: retained uniforms across resize, scale and prepare\n";
+          const auto renderPixels = [&](fx::BlockCompositePass& candidate, int targetWidth,
+                                        int targetHeight, float scale) {
+            candidate.resize(targetWidth, targetHeight);
+            candidate.setRevealTransform({targetWidth * 0.5F, targetHeight * 0.5F, scale});
+            candidate.setStageRect(0.0F, 0.0F, static_cast<float>(targetWidth),
+                static_cast<float>(targetHeight));
+            overlay.updateAll(blocks, options.chartTimeSec, 0.0F, 0.0F, 0.0F,
+                static_cast<float>(targetWidth), static_cast<float>(targetHeight));
+            maskA.clear();
+            maskB.clear();
+            overlay.collectMaskQuads(blocks, options.chartTimeSec, maskA, maskB);
+            candidate.rasteriseMasks(maskA, maskB);
+            outputFbo.resize(targetWidth, targetHeight);
+            outputFbo.bind();
+            glViewport(0, 0, targetWidth, targetHeight);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glClearColor(1.0F, 0.0F, 1.0F, 1.0F);
+            glClear(GL_COLOR_BUFFER_BIT);
+            candidate.draw(sceneFbo.color(), options.chartTimeSec);
+            std::vector<std::uint8_t> pixels(static_cast<std::size_t>(targetWidth) * targetHeight * 4U);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, targetWidth, targetHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+          };
+          struct UniformCase { int width; int height; float scale; bool prepare; };
+          for (const auto& test : {
+                   UniformCase{width, height, 1.0F, false},
+                   UniformCase{width, height, 0.55F, false},
+                   UniformCase{width, height, 0.55F, false},
+                   UniformCase{std::max(64, width / 2), std::max(64, height / 2), 0.3F, false},
+                   UniformCase{width, height, 1.0F, false},
+                   UniformCase{width, height, 1.0F, true},
+                   UniformCase{width, height, 0.55F, true}}) {
+            fx::BlockCompositePass fresh;
+            if ((test.prepare && !pass.prepare(options.assetRoot, displaceMap, sparkMap, noiseMap))
+                || !fresh.prepare(options.assetRoot, displaceMap, sparkMap, noiseMap)) {
+              std::cerr << "  FAIL: uniform lifecycle preparation failed\n";
+              exitCode = 12;
+              break;
+            }
+            const auto retained = renderPixels(pass, test.width, test.height, test.scale);
+            const auto reference = renderPixels(fresh, test.width, test.height, test.scale);
+            const bool identical = retained == reference && glGetError() == GL_NO_ERROR;
+            std::cout << "  " << test.width << 'x' << test.height << " scale=" << test.scale
+                      << " prepare=" << test.prepare << ": " << (identical ? "PASS" : "FAIL")
+                      << " (exact RGBA comparison)\n";
+            if (!identical) exitCode = 12;
+          }
         }
       }
     }

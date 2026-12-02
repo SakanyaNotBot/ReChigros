@@ -13,6 +13,7 @@
 #include "rechigros/game/PracticeJudgeWindows.hpp"
 #include "rechigros/game/PlayResult.hpp"
 
+#include <array>
 #include <bitset>
 #include <chrono>
 #include <filesystem>
@@ -59,6 +60,8 @@ struct PlaySetup {
 struct GameRuntime {
   std::unique_ptr<game::Chart> chart;
   game::GameplaySession session;
+  // Reused by gameRender while its frame input owns the touch positions.
+  std::vector<std::array<float, 2>> blockedTouchPositionsScratch;
   GameplayPresentation presentation;
   double presentationPlayheadSec{};
   double audioOutputDelaySec{};

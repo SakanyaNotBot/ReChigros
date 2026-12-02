@@ -2412,7 +2412,8 @@ void gameRender(AppContext& context) {
   const float touchScaleY = context.windowHeight > 0
       ? static_cast<float>(context.drawableHeight) / static_cast<float>(context.windowHeight)
       : 1.0F;
-  input.blockedTouchPositions = game.session.blockedTouchPositions();
+  input.blockedTouchPositions.swap(game.blockedTouchPositionsScratch);
+  game.session.fillBlockedTouchPositions(input.blockedTouchPositions);
   for (auto& point : input.blockedTouchPositions) {
     point[0] *= touchScaleX;
     point[1] *= touchScaleY;
@@ -2421,14 +2422,17 @@ void gameRender(AppContext& context) {
   // The hover discs run on the wall clock so a paused chart does not freeze their fade, and a
   // finger that has been swallowed keeps its slot until it lifts.
   updateHoverSlots(context, context.nowSec, input.touches);
-  input.noiseTouchCount = 0;
-  for (const auto& touch : game.session.liveTouches()) {
-    if (input.noiseTouchCount >= static_cast<int>(input.noiseTouches.size())) break;
-    input.noiseTouches[input.noiseTouchCount++] = {
-        touch.id, touch.x * touchScaleX, touch.y * touchScaleY};
+  std::array<GameplaySession::BlockedTouch, 32> liveTouches{};
+  const std::size_t liveTouchCount = game.session.copyLiveTouches(liveTouches);
+  input.noiseTouchCount = static_cast<int>(liveTouchCount);
+  for (std::size_t index = 0; index < liveTouchCount; ++index) {
+    const auto& touch = liveTouches[index];
+    input.noiseTouches[index] = {touch.id, touch.x * touchScaleX, touch.y * touchScaleY};
   }
   if (context.captureGameplayRequested) gCaptureFrameInput = input;
   context.renderer->render(input, game.chart.get(), &judgement);
+  input.blockedTouchPositions.swap(game.blockedTouchPositionsScratch);
+  game.blockedTouchPositionsScratch.clear();
   game.gameplayFrameDrawn = true;
 }
 

@@ -102,6 +102,32 @@ std::string formatAccuracyHundredths(int hundredths) {
   return buffer;
 }
 
+const std::string& HudTextCache::score(int value) {
+  value = std::clamp(value, 0, 1000000);
+  if (scoreValue_ != value) {
+    scoreText_ = formatScore(value);
+    scoreValue_ = value;
+  }
+  return scoreText_;
+}
+
+const std::string& HudTextCache::accuracy(int hundredths) {
+  hundredths = std::clamp(hundredths, 0, 10000);
+  if (accuracyValue_ != hundredths) {
+    accuracyText_ = formatAccuracyHundredths(hundredths);
+    accuracyValue_ = hundredths;
+  }
+  return accuracyText_;
+}
+
+const std::string& HudTextCache::combo(int value) {
+  if (comboText_.empty() || comboValue_ != value) {
+    comboText_ = std::to_string(value);
+    comboValue_ = value;
+  }
+  return comboText_;
+}
+
 namespace {
 
 // Number of codepoints in a UTF-8 string; the reference counts Java chars, which only
@@ -895,7 +921,7 @@ void updateHudDisplayValuesForTest(HudValues& values, int& scoreOut,
 }
 
 void drawHud(batch::SpriteBatch& batch, text::TextRenderer& text, const StageLayout& layout,
-    HudValues& values, const HudColors& colors, const HudTextures& textures,
+    HudValues& values, HudTextCache& labels, const HudColors& colors, const HudTextures& textures,
     const HudTransforms& transforms, const HudHitOffset& hitOffset, float alpha,
     const math::Mat4& projection) {
   if (!(alpha > 0.001F) || !text.ready()) return;
@@ -1017,14 +1043,14 @@ void drawHud(batch::SpriteBatch& batch, text::TextRenderer& text, const StageLay
 
   // Score: seven digits, right-aligned to the score rect's right edge.
   {
-    const std::string label = formatScore(displayScore);
+    const std::string& label = labels.score(displayScore);
     const float sizePx = canvas.size(kScoreTextSize);
     LabelMetrics metrics;
     if (loadLabelMetrics(text, label, sizePx, metrics)) {
       const float rectRight = canvas.x(canvas.halfUiW + kScoreXOffset) +
           canvas.size(kScoreW) * 0.5F;
       const float rectCenterY = canvas.y(kScoreY);
-      const float contentWidth = std::ceil(text.measure(label, sizePx));
+      const float contentWidth = std::ceil(metrics.values.advanceWidth);
       const float contentHeight = std::ceil(metrics.values.descentPx + metrics.values.ascentPx);
       const float boxTop = rectCenterY - contentHeight * 0.5F;
       const float baseline = boxTop + metrics.values.ascentPx;
@@ -1037,14 +1063,14 @@ void drawHud(batch::SpriteBatch& batch, text::TextRenderer& text, const StageLay
 
   // Realtime accuracy readout, one combo line below the score.
   if (values.showAccuracy) {
-    const std::string label = formatAccuracyHundredths(accuracyHundredths);
+    const std::string& label = labels.accuracy(accuracyHundredths);
     const float sizePx = canvas.size(kAccTextSize);
     LabelMetrics metrics;
     if (loadLabelMetrics(text, label, sizePx, metrics)) {
       const float rectRight = canvas.x(canvas.halfUiW + kScoreXOffset) +
           canvas.size(kScoreW) * 0.5F;
       const float rectCenterY = canvas.y(kAccY);
-      const float contentWidth = std::ceil(text.measure(label, sizePx));
+      const float contentWidth = std::ceil(metrics.values.advanceWidth);
       const float contentHeight = std::ceil(metrics.values.descentPx + metrics.values.ascentPx);
       const float boxTop = rectCenterY - contentHeight * 0.5F;
       const float baseline = boxTop + metrics.values.ascentPx;
@@ -1059,18 +1085,18 @@ void drawHud(batch::SpriteBatch& batch, text::TextRenderer& text, const StageLay
   // challenge replaces them with the distorted block field, which the caller draws over the
   // same anchor; the plain widgets are suppressed by `showCombo` in that state.
   if (values.combo >= 3 && values.showCombo) {
-    const std::string label =
+    const std::string& label =
         transforms.element[static_cast<std::size_t>(HudElement::ComboLabel)].text.empty()
         ? values.comboLabel
         : transforms.element[static_cast<std::size_t>(HudElement::ComboLabel)].text;
-    const std::string number = std::to_string(values.combo);
+    const std::string& number = labels.combo(values.combo);
 
     const float numberSize = canvas.size(kComboNumberTextSize);
     LabelMetrics numberMetrics;
     if (loadLabelMetrics(text, number, numberSize, numberMetrics)) {
       const float inkWidth =
           std::ceil(numberMetrics.values.inkRight) - std::floor(numberMetrics.values.inkLeft);
-      const float contentWidth = std::ceil(std::max(inkWidth, text.measure(number, numberSize)));
+      const float contentWidth = std::ceil(std::max(inkWidth, numberMetrics.values.advanceWidth));
       const float contentHeight =
           std::ceil(numberMetrics.values.descentPx + numberMetrics.values.ascentPx);
       const float centerX = canvas.x(0.0F);
