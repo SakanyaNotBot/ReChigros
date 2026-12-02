@@ -12,9 +12,9 @@ target_include_directories(rechigros_mvc PUBLIC
 target_compile_features(rechigros_mvc PUBLIC cxx_std_20)
 target_link_libraries(rechigros_mvc PUBLIC
   rechigros_mvc_host ${RECHIGROS_SDL_TARGET})
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OHOS)
   target_link_libraries(rechigros_mvc PUBLIC glad_gl_core_33)
 endif()
-if(ANDROID OR IOS)
+if(ANDROID OR IOS OR OHOS)
   target_compile_definitions(rechigros_mvc PUBLIC RECHIGROS_GLES=1)
 endif()

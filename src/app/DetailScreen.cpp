@@ -3,12 +3,20 @@
 #include "rechigros/app/Screens.hpp"
 #include "rechigros/app/UiLayout.hpp"
 #include "rechigros/app/UiStyle.hpp"
+#include "rechigros/chart/RpeChartParser.hpp"
+#include "rechigros/chart/RpePackage.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace rechigros::app {
 namespace {
@@ -411,7 +419,319 @@ bool drawInfoDialog(AppContext& context, ui::Paint* drawList, const ui::Canvas& 
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Per-chart settings dialog
+// ---------------------------------------------------------------------------
+
+const char* dialectLabel(const std::string& dialect) {
+  if (dialect == "legacy") return "RPE 1.7";
+  if (dialect == "next") return "Next";
+  return "自动";
+}
+
+std::string nextDialect(const std::string& dialect) {
+  if (dialect.empty()) return "legacy";
+  if (dialect == "legacy") return "next";
+  return {};
+}
+
+// One chart identity: the probe result is only shown for the chart it was actually read from.
+struct ChartTarget {
+  std::filesystem::path path;
+  std::filesystem::path packRoot;
+  std::uint64_t size{};
+  std::int64_t mtime{};
+  std::string companionKey;
+  bool matches(const ChartTarget& other) const {
+    return path == other.path && packRoot == other.packRoot && size == other.size
+        && mtime == other.mtime && companionKey == other.companionKey;
+  }
+};
+
+// Draft state of the per-chart dialog plus a one-entry classification cache. The format probe
+// reads the whole chart once on a worker. `requested` is the chart the dialog currently shows;
+// `pending` is the chart an in-flight probe was started for; `inspected` is the chart the published
+// result belongs to. A result is published only when it matches the requested chart, so switching
+// charts mid-probe never shows one chart's format on another.
+constexpr char kLocalSettingsModal[] = "##detail_local_settings";
+
+struct LocalSettingsState {
+  bool open{};
+  bool justOpened{};
+  bool offsetActive{};
+  bool restoreDefaults{};
+  std::string chartId;
+
+  int offsetMs{};
+  bool offsetValid{true};
+  std::string dialect;
+  bool attachUiFix{true};
+  bool attachEdited{};
+  char offsetText[32]{};
+
+  ChartTarget requested;
+  ChartTarget pending;
+  ChartTarget inspected;
+  bool inspectedFailed{};
+  game::RpeFormatInfo formatInfo;
+  enum class Classify { Idle, Loading, Done, Failed };
+  Classify classify{Classify::Idle};
+  std::future<game::RpeFormatInfo> classifyFuture;
+};
+
+LocalSettingsState& localSettings() {
+  static LocalSettingsState state;
+  return state;
+}
+
+void syncOffsetText(LocalSettingsState& state) {
+  std::snprintf(state.offsetText, sizeof(state.offsetText), "%d", state.offsetMs);
+  state.offsetValid = true;
+}
+
+// Starts a probe for `target`. Only called when no future is in flight, so assigning the future
+// never blocks on a previous result.
+void beginProbe(LocalSettingsState& state, const ChartTarget& target) {
+  state.pending = target;
+  state.classify = LocalSettingsState::Classify::Loading;
+  state.classifyFuture = std::async(std::launch::async,
+      [target] { return chart::RpeChartParser::inspectFile(target.path, target.packRoot); });
+}
+
+// Ensures a probe is running (or a result cached) for the requested chart. An in-flight probe for
+// another chart is left to finish and be discarded by the poll, which then schedules this one.
+void ensureProbe(LocalSettingsState& state) {
+  if (state.classifyFuture.valid()) return;
+  // A published result for the requested chart is reused as-is; only a missing one is probed.
+  if (state.inspected.matches(state.requested)) {
+    return;
+  }
+  beginProbe(state, state.requested);
+}
+
+// Collects a finished background probe without blocking; called every frame so the future is
+// always consumed and never blocks on destruction. A result is published only for the requested
+// chart; a stale result (the dialog moved on) is discarded and the requested chart scheduled.
+void pollClassification(LocalSettingsState& state) {
+  if (!state.classifyFuture.valid()) return;
+  if (state.classifyFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+  game::RpeFormatInfo result;
+  bool failed = false;
+  try {
+    result = state.classifyFuture.get();
+  } catch (...) {
+    failed = true;
+  }
+  const ChartTarget probed = state.pending;
+  if (probed.matches(state.requested)) {
+    state.formatInfo = failed ? game::RpeFormatInfo{} : result;
+    state.inspected = probed;
+    state.inspectedFailed = failed;
+    state.classify = failed ? LocalSettingsState::Classify::Failed
+                            : LocalSettingsState::Classify::Done;
+  } else {
+    // Stale probe for a chart the dialog no longer shows; drop it and schedule the current one.
+    ensureProbe(state);
+  }
+}
+
+void openLocalSettings(LocalSettingsState& state, const ChartRecord& record) {
+  pollClassification(state);
+  state.chartId = record.id;
+  state.offsetMs = record.info.chartOffsetMs;
+  state.offsetValid = true;
+  state.offsetActive = false;
+  state.dialect = record.info.rpeDialect;
+  // An unset flag keeps the chart's effective default (on); only a declared value overrides it.
+  state.attachUiFix = record.info.hasUseAttachUiFix ? record.info.useAttachUiFix : true;
+  state.attachEdited = false;
+  state.restoreDefaults = false;
+  if (state.inspectedFailed && !state.classifyFuture.valid()) state.inspected = {};
+  syncOffsetText(state);
+
+  std::error_code error;
+  const auto size = std::filesystem::file_size(record.chartFile, error);
+  const auto modified = std::filesystem::last_write_time(record.chartFile, error);
+  state.requested.path = record.chartFile;
+  state.requested.packRoot = record.rootDir;
+  state.requested.companionKey = chart::rpeCompanionKey(record.chartFile, record.rootDir);
+  state.requested.size = error ? 0 : static_cast<std::uint64_t>(size);
+  state.requested.mtime = error ? 0
+      : static_cast<std::int64_t>(modified.time_since_epoch().count());
+  // A published result for this exact chart shows immediately; otherwise the format controls stay
+  // hidden until a probe for it lands.
+  if (state.inspected.matches(state.requested)) {
+    state.classify = state.inspectedFailed ? LocalSettingsState::Classify::Failed
+                                           : LocalSettingsState::Classify::Done;
+  } else {
+    state.classify = LocalSettingsState::Classify::Loading;
+  }
+  ensureProbe(state);
+  state.open = true;
+  state.justOpened = true;
+}
+
+void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
+  LocalSettingsState& state = localSettings();
+  const bool opening = state.justOpened || !ui::modalOpen(kLocalSettingsModal);
+  if (opening) ui::openModal(kLocalSettingsModal);
+  state.justOpened = false;
+
+  const bool done = state.classify == LocalSettingsState::Classify::Done;
+  const bool showDialect = done && state.formatInfo.isRpe && state.formatInfo.ambiguous;
+  const bool showAttachUi = done && state.formatInfo.isRpe && state.formatInfo.hasAttachUi;
+  constexpr float width = 440.0F;
+  const float height = 422.0F + (showDialect ? 64.0F : 0.0F) + (showAttachUi ? 64.0F : 0.0F);
+  const ui::Point viewport = ui::metrics().size;
+  const float scale = std::max(0.01F, std::min({
+      std::clamp(ui::canvas().scale * 0.62F, 0.7F, 1.6F),
+      viewport.x * 0.92F / width, viewport.y * 0.92F / height}));
+  // Cancel the modal helper's scaling so both the panel and its controls fit the viewport.
+  const float modalScale = std::max(0.7F,
+      std::min(viewport.x / 1280.0F, viewport.y / 720.0F));
+  if (!ui::beginModal(kLocalSettingsModal, {width * scale / modalScale, height * scale / modalScale})) {
+    return;
+  }
+  const ui::Rect box = ui::modalBounds();
+  ui::Paint* drawList = ui::paint();
+  drawList->pushClip(box.min, box.max);
+  const auto point = [&](float x, float y) {
+    return ui::Point{box.min.x + x * scale, box.min.y + y * scale};
+  };
+  const auto text = [&](float x, float y, float size, ui::Color tint, std::string_view value) {
+    drawList->text(point(x, y), size * scale, tint, value);
+  };
+  const auto primary = ui::argb(ui::kTextPrimary);
+  const auto secondary = ui::argb(ui::kTextSecondary);
+  const auto button = [&](const char* id, const char* label, float x, float y,
+                          float buttonWidth, float buttonHeight, bool enabled = true,
+                          bool selected = false) {
+    const ui::Point minimum = point(x, y);
+    const ui::Point maximum = point(x + buttonWidth, y + buttonHeight);
+    const auto fill = ui::argb(selected ? ui::kPanelPressed : ui::kChip);
+    const auto border = ui::argb(selected ? ui::kAccent : ui::kPanelBorderStrong);
+    if (enabled) {
+      return ui::skewButton(id, label, minimum, {buttonWidth * scale, buttonHeight * scale},
+          16.0F * scale, -1.0F, fill, border);
+    }
+    ui::drawPanel(drawList, minimum, maximum, buttonHeight * scale * ui::kSkewRatio,
+        ui::fade(fill, 0.45F), ui::fade(border, 0.45F), scale);
+    ui::drawTextCentered(drawList, point(x + buttonWidth * 0.5F, y + buttonHeight * 0.5F),
+        16.0F * scale, ui::fade(primary, 0.45F), label);
+    return false;
+  };
+
+  text(18.0F, 18.0F, 22.0F, primary, "谱面设置");
+  text(18.0F, 44.0F, 15.0F, secondary, record.songName);
+  drawList->line(point(18.0F, 70.0F), point(width - 18.0F, 70.0F),
+      ui::argb(ui::kPanelBorderStrong), scale);
+  text(18.0F, 80.0F, 18.0F, primary, "延迟 (ms)");
+  text(18.0F, 104.0F, 15.0F, secondary, "正值 = 谱面延后");
+  const auto field = ui::textField("##detail_local_offset", {point(18.0F, 124.0F),
+      point(width - 18.0F, 164.0F)}, state.offsetText, sizeof(state.offsetText),
+      20.0F * scale, true, opening);
+  if (field.changed || field.submitted || (state.offsetActive && !field.active)) {
+    int parsed = 0;
+    state.offsetValid = parseChartOffsetMs(state.offsetText, parsed);
+    if (state.offsetValid) {
+      state.offsetMs = parsed;
+      if (field.submitted || !field.active) syncOffsetText(state);
+    }
+  }
+  state.offsetActive = field.active;
+  if (!state.offsetValid) {
+    text(18.0F, 168.0F, 14.0F, ui::argb(ui::kDanger), "请输入整数毫秒（可带正负号）");
+  }
+
+  constexpr float gap = 8.0F;
+  constexpr float actionWidth = (width - 36.0F - gap * 2.0F) / 3.0F;
+  static constexpr int steps[] = {-50, -5, -1, 1, 5, 50};
+  static constexpr const char* stepLabels[] = {"-50", "-5", "-1", "+1", "+5", "+50"};
+  static constexpr const char* stepIds[] = {"##detail_offset_minus50", "##detail_offset_minus5",
+      "##detail_offset_minus1", "##detail_offset_plus1", "##detail_offset_plus5", "##detail_offset_plus50"};
+  for (int index = 0; index < 6; ++index) {
+    if (button(stepIds[index], stepLabels[index], 18.0F + (index % 3) * (actionWidth + gap),
+            188.0F + (index / 3) * 44.0F, actionWidth, 38.0F)) {
+      const long long next = static_cast<long long>(state.offsetMs) + steps[index];
+      state.offsetMs = static_cast<int>(
+          std::clamp<long long>(next, -kChartOffsetLimitMs, kChartOffsetLimitMs));
+      syncOffsetText(state);
+    }
+  }
+
+  if (state.classify == LocalSettingsState::Classify::Loading) {
+    text(18.0F, 280.0F, 15.0F, secondary, "正在检测谱面格式…");
+  } else if (state.classify == LocalSettingsState::Classify::Failed) {
+    text(18.0F, 280.0F, 15.0F, secondary, "无法检测谱面格式");
+  }
+  float cursor = 308.0F;
+  if (showDialect) {
+    text(18.0F, cursor, 17.0F, primary, "RPE 特性");
+    if (button("##detail_local_dialect", dialectLabel(state.dialect), 18.0F, cursor + 24.0F,
+            150.0F, 32.0F)) {
+      state.dialect = nextDialect(state.dialect);
+    }
+    text(180.0F, cursor + 31.0F, 14.0F, secondary, "点击切换解析特性");
+    cursor += 64.0F;
+  }
+  if (showAttachUi) {
+    if (button("##detail_local_attach", state.attachUiFix ? "UI 绑定修正：开" : "UI 绑定修正：关",
+            18.0F, cursor, width - 36.0F, 36.0F, true, state.attachUiFix)) {
+      state.attachUiFix = !state.attachUiFix;
+      state.attachEdited = true;
+    }
+    text(18.0F, cursor + 40.0F, 13.0F, secondary, "修正绑定到暂停/连击/分数等 UI 的判定线");
+  }
+
+  bool close = ui::keyPressed(SDLK_ESCAPE) || ui::keyPressed(SDLK_AC_BACK);
+  // Defaults remain a draft until the player saves them.
+  if (button("##detail_local_defaults", "恢复默认", 18.0F, height - 106.0F, actionWidth, 40.0F)) {
+    state.offsetMs = 0;
+    state.dialect.clear();
+    state.attachUiFix = true;
+    state.attachEdited = true;
+    state.restoreDefaults = true;
+    syncOffsetText(state);
+  }
+  if (button("##detail_local_cancel", "取消", 18.0F + actionWidth + gap,
+          height - 106.0F, actionWidth, 40.0F)) {
+    close = true;
+  }
+  if (button("##detail_local_save", "保存", 18.0F + (actionWidth + gap) * 2.0F,
+          height - 106.0F, actionWidth, 40.0F, state.offsetValid)) {
+    // A delay-only save leaves a stored or unset attach flag untouched.
+    std::optional<bool> attach;
+    if ((showAttachUi && state.attachEdited) || state.restoreDefaults) attach = state.attachUiFix;
+    if (context.library.updateLocalSettings(record.id, state.offsetMs, state.dialect, attach)) {
+      notify(context, "已保存谱面设置");
+      close = true;
+    } else {
+      notify(context, "保存失败");
+    }
+  }
+  const bool globalSettings = button("##detail_local_global", "打开全局设置", 18.0F,
+      height - 56.0F, width - 36.0F, 38.0F);
+  drawList->popClip();
+  ui::endModal();
+  if (close || globalSettings) closeDetailSettings();
+  if (globalSettings) {
+    context.settingsTab = 0;
+    context.settingsReturn = Screen::Detail;
+    navigateTo(context, Screen::Settings);
+  }
+}
+
 } // namespace
+
+bool closeDetailSettings() {
+  auto& state = localSettings();
+  const bool open = state.open;
+  state.open = false;
+  state.justOpened = false;
+  state.offsetActive = false;
+  if (ui::ready() && ui::modalOpen(kLocalSettingsModal)) ui::closeModal();
+  return open;
+}
 
 void drawDetailScreen(AppContext& context) {
   const ui::Canvas canvas = detailCanvas();
@@ -420,6 +740,10 @@ void drawDetailScreen(AppContext& context) {
   ui::Paint* drawList = ui::paint();
 
   const auto record = context.library.find(context.activeChartId);
+  LocalSettingsState& local = localSettings();
+  if (local.open && (!record || local.chartId != record->id)) {
+    closeDetailSettings();
+  }
   if (!record) {
     ui::drawBackdrop(drawList, viewport, context.nowSec);
     drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
@@ -445,6 +769,9 @@ void drawDetailScreen(AppContext& context) {
   static double dialogStartSec = -1.0;
   static double dialogCloseSec = -1.0;
   const bool dialogWasOpen = dialogOpen;
+
+  pollClassification(local);
+  const bool localWasOpen = local.open;
 
   // The page never owns a background: the GPU backdrop already draws the chart illustration
   // behind the grid (Application.cpp feeds it the active record). The reference adds the same
@@ -489,7 +816,7 @@ void drawDetailScreen(AppContext& context) {
   bool settingsPressed = false;
   bool startPressed = false;
   bool renderPressed = false;
-  if (!dialogWasOpen) {
+  if (!dialogWasOpen && !localWasOpen) {
     backPressed = ui::panelInteraction("##detail_back", canvas, backBox, backStyle).pressed;
     infoPressed = ui::panelInteraction("##detail_info", canvas, infoBox, topStyle).pressed;
     settingsPressed =
@@ -625,6 +952,8 @@ void drawDetailScreen(AppContext& context) {
     }
   }
 
+  // ---- per-chart settings dialog ----
+  if (local.open) drawLocalSettingsDialog(context, *record);
 
   if (infoPressed) {
     dialogOpen = true;
@@ -633,8 +962,7 @@ void drawDetailScreen(AppContext& context) {
   }
   if (backPressed) navigateTo(context, Screen::Library);
   if (settingsPressed) {
-    context.settingsReturn = Screen::Detail;
-    navigateTo(context, Screen::Settings);
+    openLocalSettings(local, *record);
   }
   if (startPressed) startChartWithLoading(context, false);
   if (renderPressed) {

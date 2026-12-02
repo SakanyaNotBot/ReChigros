@@ -7,6 +7,7 @@
 #include "rechigros/game/OfficialLevelEffects.hpp"
 #include "rechigros/game/RpeNoiseArea.hpp"
 #include "rechigros/game/RpeCamera.hpp"
+#include "rechigros/game/RpeCompatibility.hpp"
 
 #include <array>
 #include <deque>
@@ -21,6 +22,12 @@ class Chart final {
 public:
   double offset{};
   int formatVersion{}, rpeVersion{160};
+  // True only for charts parsed from the RPE format; gates RPE-specific runtime semantics
+  // apart from the official, PEC and plain JSON paths that also use formatVersion 0.
+  bool rpeFormat{false};
+  bool rpeHasRootEffects{false};
+  RpeFormatInfo rpeInfo;
+  RpeDialect rpeDialect{RpeDialect::Auto};
   std::shared_ptr<BpmTimeline> bpmTimeline;
   std::filesystem::path packDir;
   std::vector<PrprEffect> prprEffects;

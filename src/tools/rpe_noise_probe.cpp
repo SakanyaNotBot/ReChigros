@@ -179,7 +179,9 @@ void main() { gl_FragColor = vec4(texture2D(previous, uv).rrr, 1.0); }
 {"shader":"show.glsl","output":"$screen","inputs":{"previous":"history"}}]})");
   require(prepare(), "history skin compiles");
   require(color(draw(1), 32, 32, 32), "history starts clear");
-  require(color(draw(1.1), 64, 64, 64), "history persists to the next frame");
+  const auto shifted = read(*pass.draw(scene, areas, layers, 1.1, 0, 0, width, height,
+      false, {}, nullptr, 1, 2, 1, 100));
+  require(color(shifted, 64, 64, 64), "shader clock offsets do not reset chart-time history");
   require(color(draw(1.1), 64, 64, 64), "same-time redraw restores the frame input history");
   areas.clear();
   require(color(draw(1.2), 96, 96, 96), "history continues through empty geometry");

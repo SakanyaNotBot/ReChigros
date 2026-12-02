@@ -101,176 +101,18 @@ std::string imageKey(const NoiseTextureBinding& image) {
       (image.linear ? ":b" : ":n") + (image.mirror ? ":m" : image.repeat ? ":r" : ":c");
 }
 
-struct ShaderToken { std::string text; std::size_t begin{}, end{}; };
-struct ShaderEdit { std::size_t begin{}, end{}; std::string text; int priority{}; };
-
-std::vector<ShaderToken> shaderTokens(const std::string& source) {
-  std::vector<ShaderToken> result;
-  for (std::size_t i = 0; i < source.size();) {
-    if (std::isspace(static_cast<unsigned char>(source[i]))) { ++i; continue; }
-    if (source.compare(i, 2, "//") == 0 || source[i] == '#') {
-      do {
-        const auto end = source.find('\n', i);
-        if (end == std::string::npos) { i = source.size(); break; }
-        const bool continued = end > 0 && (source[end - 1] == '\\' ||
-            (end > 1 && source[end - 1] == '\r' && source[end - 2] == '\\'));
-        i = end + 1;
-        if (!continued) break;
-      } while (i < source.size());
-      continue;
+// The shader adapter keeps logical sampling coordinates independent of guard-band storage.
+std::string guardedSource(const std::string& source) {
+  auto result = paddedRpeNoiseShader(source);
+  for (const auto& [from, to] : {std::pair{"rpenGuardSampler_", "nfSampler_"},
+      std::pair{"rpenGuardRect_", "nfRect_"}, std::pair{"rpenGuardOrigin", "nfOrigin"},
+      std::pair{"rpenGuardLogicalSize", "nfLogicalSize"}}) {
+    for (std::size_t at = 0; (at = result.find(from, at)) != std::string::npos;) {
+      result.replace(at, std::char_traits<char>::length(from), to);
+      at += std::char_traits<char>::length(to);
     }
-    if (source.compare(i, 2, "/*") == 0) {
-      const auto end = source.find("*/", i + 2);
-      i = end == std::string::npos ? source.size() : end + 2;
-      continue;
-    }
-    const auto begin = i++;
-    if (std::isalpha(static_cast<unsigned char>(source[begin])) || source[begin] == '_') {
-      while (i < source.size() && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
-    }
-    result.push_back({source.substr(begin, i - begin), begin, i});
   }
   return result;
-}
-
-// Sampler aliases carry their logical rectangle through functions and macros. Aliases
-// follow lexical scopes so a local variable may safely reuse a global sampler's name.
-std::string guardedSource(std::string source) {
-  static const std::regex varying(R"(\b(?:varying|in)\s+(?:(?:highp|mediump|lowp)\s+)?vec2\s+uv\s*;)");
-  const bool hasUv = std::regex_search(source, varying);
-  if (hasUv) {
-    source = std::regex_replace(source, varying, "highp vec2 uv;");
-    source = std::regex_replace(source, std::regex(R"(void\s+main\s*\(\s*(?:void\s*)?\))"), "void nfMain()");
-  }
-  const auto tokens = shaderTokens(source);
-  std::vector<ShaderEdit> edits;
-  std::set<std::string> globals;
-  std::unordered_map<std::size_t, std::string> declarations;
-  const auto insert = [&](std::size_t at, std::string text, int priority = 0) {
-    edits.push_back({at, at, std::move(text), priority});
-  };
-  const auto define = [](const std::set<std::string>& names) {
-    std::string result;
-    for (const auto& name : names) result += "#define " + name + " nfSampler_" + name + ", nfRect_" + name + "\n";
-    return result;
-  };
-  const auto undefine = [](const std::set<std::string>& names) {
-    std::string result;
-    for (const auto& name : names) result += "#undef " + name + "\n";
-    return result;
-  };
-  const auto precision = [](const std::string& word) { return word == "lowp" || word == "mediump" || word == "highp"; };
-  const auto type = [](std::string_view word) {
-    static constexpr std::string_view types[]{"float", "int", "uint", "bool", "vec2", "vec3", "vec4",
-        "bvec2", "bvec3", "bvec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4",
-        "mat2", "mat3", "mat4", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4",
-        "mat4x2", "mat4x3", "mat4x4"};
-    return std::find(std::begin(types), std::end(types), word) != std::end(types);
-  };
-  for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
-    if (tokens[i].text != "sampler2D") continue;
-    const auto& name = tokens[i + 1];
-    const bool uniform = i > 0 && (tokens[i - 1].text == "uniform" ||
-        (precision(tokens[i - 1].text) && i > 1 && tokens[i - 2].text == "uniform"));
-    declarations[i + 1] = name.text;
-    edits.push_back({name.begin, name.end, "nfSampler_" + name.text +
-        (uniform ? "" : ", highp vec4 nfRect_" + name.text)});
-    if (!uniform) continue;
-    globals.insert(name.text);
-    auto end = i + 2;
-    while (end < tokens.size() && tokens[end].text != ";") ++end;
-    if (end < tokens.size()) insert(tokens[end].end, "\nuniform highp vec4 nfRect_" + name.text + ";\n");
-  }
-  std::unordered_map<std::size_t, std::size_t> pairs;
-  std::vector<std::size_t> parentheses, braces;
-  std::size_t firstGlobal = 0;
-  for (const auto& token : tokens) if (token.text == "uniform") { firstGlobal = token.begin; break; }
-  for (std::size_t i = 0; i < tokens.size(); ++i) {
-    const auto& word = tokens[i].text;
-    auto* stack = word == "(" || word == ")" ? &parentheses : word == "{" || word == "}" ? &braces : nullptr;
-    if (stack == nullptr) continue;
-    if (word == "(" || word == "{") stack->push_back(i);
-    else if (!stack->empty()) { const auto start = stack->back(); stack->pop_back(); pairs[start] = i; pairs[i] = start; }
-  }
-  int depth = 0;
-  for (std::size_t i = 0; i < tokens.size(); ++i) {
-    const auto& word = tokens[i].text;
-    if (word == "{" && depth++ == 0 && i > 0 && tokens[i - 1].text == ")") {
-      if (!pairs.contains(i - 1) || !pairs.contains(i) || pairs[i - 1] < 2) continue;
-      const auto opening = pairs[i - 1], closing = pairs[i];
-      auto start = opening - 2;
-      while (start > 0 && precision(tokens[start - 1].text)) --start;
-      firstGlobal = std::min(firstGlobal, tokens[start].begin);
-      auto names = globals;
-      std::set<std::string> parameters;
-      for (std::size_t j = opening + 1; j < i - 1; ++j) {
-        if (declarations.contains(j)) { parameters.insert(declarations[j]); names.insert(declarations[j]); }
-        else if (type(tokens[j - 1].text)) names.erase(tokens[j].text);
-      }
-      insert(tokens[start].begin, "\n" + undefine(globals), 1);
-      insert(tokens[i].end, "\n" + define(names), -1);
-      auto all = globals; all.insert(parameters.begin(), parameters.end());
-      insert(tokens[closing].begin, "\n" + undefine(all), 1);
-      insert(tokens[closing].end, "\n" + define(globals), -1);
-      struct Scope { std::size_t end; std::set<std::string> names; };
-      std::vector<Scope> scopes{{closing, names}};
-      for (std::size_t j = i + 1; j < closing; ++j) {
-        if (j == scopes.back().end) {
-          const auto previous = std::move(scopes.back()); scopes.pop_back();
-          if (!scopes.empty()) {
-            std::set<std::string> restored;
-            for (const auto& name : scopes.back().names) if (!previous.names.contains(name)) restored.insert(name);
-            insert(tokens[j].end, "\n" + define(restored), -1);
-          }
-        }
-        if (tokens[j].text == "{" && pairs.contains(j)) scopes.push_back({pairs[j], scopes.back().names});
-        if (type(tokens[j - 1].text) && scopes.back().names.erase(tokens[j].text)) {
-          insert(tokens[j].begin, "\n#undef " + tokens[j].text + "\n", 1);
-        }
-      }
-    } else if (word == "}") --depth;
-    else if (depth == 0 && word == ";" && i > 0 && tokens[i - 1].text == ")" && pairs.contains(i - 1)) {
-      const auto opening = pairs[i - 1];
-      if (opening < 2 || tokens[opening - 2].text == "=") continue;
-      auto start = opening - 2;
-      while (start > 0 && precision(tokens[start - 1].text)) --start;
-      if (!type(tokens[start].text) && tokens[start].text != "void") continue;
-      firstGlobal = std::min(firstGlobal, tokens[start].begin);
-      insert(tokens[start].begin, "\n" + undefine(globals), 1);
-      insert(tokens[i].end, "\n" + define(globals), -1);
-    }
-  }
-  insert(firstGlobal, "\n" + define(globals), -2);
-  std::stable_sort(edits.begin(), edits.end(), [](const auto& a, const auto& b) {
-    if (a.begin != b.begin) return a.begin > b.begin;
-    if (a.end != b.end) return a.end > b.end;
-    return a.priority > b.priority;
-  });
-  for (const auto& edit : edits) source.replace(edit.begin, edit.end - edit.begin, edit.text);
-  static const char* helpers = R"(
-precision highp float;
-uniform highp vec2 nfOrigin;
-uniform highp vec2 nfLogicalSize;
-vec4 nfFragment(){return vec4(gl_FragCoord.xy-nfOrigin,gl_FragCoord.zw);}
-vec4 nfSample(sampler2D s,vec4 r,vec2 p){return texture(s,r.xy+p*r.zw);}
-vec4 nfSample(sampler2D s,vec4 r,vec2 p,float b){return texture(s,r.xy+p*r.zw,b);}
-vec4 nfProj(sampler2D s,vec4 r,vec3 p){return nfSample(s,r,p.xy/p.z);}
-vec4 nfProj(sampler2D s,vec4 r,vec4 p){return nfSample(s,r,p.xy/p.w);}
-vec4 nfProj(sampler2D s,vec4 r,vec3 p,float b){return nfSample(s,r,p.xy/p.z,b);}
-vec4 nfProj(sampler2D s,vec4 r,vec4 p,float b){return nfSample(s,r,p.xy/p.w,b);}
-ivec2 nfSize(sampler2D s,vec4 r,int l){return ivec2(round(vec2(textureSize(s,l))*r.zw));}
-vec4 nfFetch(sampler2D s,vec4 r,ivec2 p,int l){return texelFetch(s,p+ivec2(round(r.xy*vec2(textureSize(s,l)))),l);}
-vec4 nfLod(sampler2D s,vec4 r,vec2 p,float l){return textureLod(s,r.xy+p*r.zw,l);}
-vec4 nfGrad(sampler2D s,vec4 r,vec2 p,vec2 x,vec2 y){return textureGrad(s,r.xy+p*r.zw,x*r.zw,y*r.zw);}
-#define gl_FragCoord nfFragment()
-#define texture nfSample
-#define textureProj nfProj
-#define textureSize nfSize
-#define texelFetch nfFetch
-#define textureLod nfLod
-#define textureGrad nfGrad
-)";
-  return helpers + source + (hasUv ? "\nvoid main(){uv=nfFragment().xy/nfLogicalSize;nfMain();}\n" : "");
 }
 
 void textureChannels(gl::Texture& texture, int channels) {
@@ -391,16 +233,13 @@ bool RpeNoisePass::loadChannel(const std::filesystem::path& root,
     Channel& result) {
   if (source == nullptr || !source->is_object()) return false;
   const auto& config = *source;
-  if (const auto padding = config.find("padding"); padding != config.end()) {
-    if (padding->is_number()) result.paddingPixels = std::max(0.0F, padding->get<float>());
-    else if (padding->is_object()) {
-      result.paddingPixels = padding->value("pixels", 0.0F);
-      result.paddingWidth = padding->value("screenWidth", 0.0F);
-      result.paddingHeight = padding->value("screenHeight", 0.0F);
-      result.paddingScreen = padding->value("screen", true);
-      result.geometryOnly = padding->value("geometryOnly", false);
-    }
-  }
+  const auto padding = parseRpeNoisePadding(&config, nullptr);
+  if (!padding.valid) return false;
+  result.paddingPixels = padding.pixels;
+  result.paddingWidth = padding.screenWidth;
+  result.paddingHeight = padding.screenHeight;
+  result.paddingScreen = padding.screen;
+  result.geometryOnly = padding.geometryOnly;
   if (const auto mask = config.find("blockMask"); mask != config.end() && mask->is_object()) {
     result.blockMaskScaleX = std::max(0.001F, mask->value("scaleX", 1.0F));
     result.blockMaskScaleY = std::max(0.001F, mask->value("scaleY", 1.0F));
@@ -426,7 +265,8 @@ bool RpeNoisePass::loadChannel(const std::filesystem::path& root,
     const std::string shader = item.value("shader", ""), output = item.value("output", "");
     if (shader.empty() || output.empty()) return false;
     const auto file = root / platform::pathFromUtf8(shader);
-    const auto passSource = readText(file);
+    const auto foundSource = resource.sources.find(shader);
+    const auto passSource = foundSource == resource.sources.end() ? readText(file) : foundSource->second;
     if (passSource.empty()) return false;
     Pass pass;
     pass.output = output.substr(0, output.find('.'));
@@ -509,15 +349,35 @@ std::unique_ptr<RpeNoisePass::Resource> RpeNoisePass::loadResource(const game::R
       if (std::string_view(file) == "main.glsl") root = path.parent_path();
     }
   } else root = packDirectory_ / platform::pathFromUtf8(layer.skin);
-  const auto main = readText(root / "main.glsl");
-  auto config = nlohmann::json::parse(readText(root / "config.json"), nullptr, false);
-  if (config.is_object()) {
-    const auto* normal = config.contains("passes") ? &config : config.contains("normal") ? &config["normal"] : nullptr;
-    if (!loadChannel(root, main, normal, *resource, resource->normal)) resource->normal = {};
+  resource->sources["main.glsl"] = readText(root / "main.glsl");
+  auto ordered = nlohmann::ordered_json::parse(readText(root / "config.json"), nullptr, false);
+  const auto collect = [&](const nlohmann::ordered_json& channel) {
+    const auto passes = channel.find("passes");
+    if (passes == channel.end() || !passes->is_array()) return;
+    for (const auto& pass : *passes) {
+      if (!pass.is_object()) continue;
+      const auto name = pass.value("shader", "");
+      if (!name.empty() && !resource->sources.contains(name)) resource->sources[name] = readText(root / platform::pathFromUtf8(name));
+    }
+  };
+  if (ordered.is_object()) {
+    collect(ordered);
+    for (const auto* name : {"normal", "lowPerformance"}) {
+      if (ordered.contains(name) && ordered[name].is_object()) collect(ordered[name]);
+    }
+    (void)adaptRpeNoiseSkin(ordered, resource->sources);
+  }
+  const auto& main = resource->sources.at("main.glsl");
+  if (ordered.is_object()) {
+    nlohmann::json config = ordered;
+    const auto channel = [&](nlohmann::json value, Channel& result) {
+      if (value.is_object() && !value.contains("padding") && config.contains("padding")) value["padding"] = config["padding"];
+      return loadChannel(root, main, &value, *resource, result);
+    };
+    const auto normal = config.contains("passes") ? config : config.value("normal", nlohmann::json{});
+    if (!channel(normal, resource->normal)) resource->normal = {};
     if (config.contains("lowPerformance")) {
-      auto low = config["lowPerformance"];
-      if (low.is_object() && !low.contains("padding") && config.contains("padding")) low["padding"] = config["padding"];
-      resource->hasLow = loadChannel(root, main, &low, *resource, resource->low);
+      resource->hasLow = channel(config["lowPerformance"], resource->low);
       if (!resource->hasLow) { resource->low = {}; resource->normal = {}; }
     }
   } else if (!main.empty()) {
@@ -548,7 +408,18 @@ bool RpeNoisePass::prepare(const std::filesystem::path& packDirectory,
   glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
   glBindVertexArray(0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
-  for (const auto& layer : layers) resources_.push_back(loadResource(layer));
+  for (const auto& layer : layers) {
+    std::unique_ptr<Resource> resource;
+    try { resource = loadResource(layer); }
+    catch (const std::exception& error) { SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[render] noise layer %s: %s", layer.id.c_str(), error.what()); }
+    if ((!resource || resource->normal.passes.empty()) && !layer.skin.empty()) {
+      auto fallback = layer;
+      fallback.skin.clear();
+      resource = loadResource(fallback);
+    }
+    if (!resource) return false;
+    resources_.push_back(std::move(resource));
+  }
   return ready();
 }
 
@@ -679,7 +550,7 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
 
 gl::Texture* RpeNoisePass::run(Resource& resource, const Channel& channel, gl::Texture& input,
     const game::RpeNoiseLayer& layer, double seconds,
-    const std::vector<RpeNoiseTouchSample>& touches, const float* sourceRect) {
+    const std::vector<RpeNoiseTouchSample>& touches, const float* sourceRect, double shaderTimeOffsetSec) {
   const bool resized = resource.width != fieldWidth_ || resource.height != fieldHeight_ || resource.channel != layer.channel;
   const bool discontinuity = seconds < resource.lastSeconds || seconds - resource.lastSeconds > 1.0 ||
       resource.lastParameters != layer.parameters;
@@ -742,7 +613,7 @@ gl::Texture* RpeNoisePass::run(Resource& resource, const Channel& channel, gl::T
     program.set2f("screenSize", static_cast<float>(fieldWidth_), static_cast<float>(fieldHeight_));
     program.set2f("targetSize", static_cast<float>(frame.width), static_cast<float>(frame.height));
     program.set2f("targetTexelSize", 1.0F / frame.width, 1.0F / frame.height);
-    program.set1f("time", static_cast<float>(seconds));
+    program.set1f("time", static_cast<float>(seconds + shaderTimeOffsetSec));
     program.set1i("touchCount", std::min(32, static_cast<int>(touches.size())));
     float points[128]{};
     for (std::size_t i = 0; i < touches.size() && i < 32; ++i) {
@@ -867,7 +738,7 @@ gl::Texture* RpeNoisePass::draw(gl::Texture& scene, const std::vector<game::RpeN
       point.x = (point.x - left) / outputWidth;
       point.y = 1.0F - (point.y - top) / outputHeight;
     }
-    auto* output = run(resource, channel, *current, layer, seconds + shaderTimeOffsetSec, samples, sourceRect);
+    auto* output = run(resource, channel, *current, layer, seconds, samples, sourceRect, shaderTimeOffsetSec);
     auto& target = result_[resultIndex];
     target.resize(width_, height_); target.bind();
     copyRegion(*current, identity);

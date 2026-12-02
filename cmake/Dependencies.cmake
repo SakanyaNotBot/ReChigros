@@ -3,10 +3,18 @@ include(FetchContent)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "Do not update dependencies after first download")
 
 set(RECHIGROS_SDL_SOURCE "" CACHE PATH "Optional local SDL3 source tree")
+# SDL's HarmonyOS port lives on upstream main and is not part of a release tag yet, so the
+# package target is pinned to a commit archive. Each archive is verified with the hash of the
+# bytes GitHub serves for that commit.
+set(RECHIGROS_SDL_HARMONYOS_COMMIT "3ebae2a704f945edd51e204d96a059d3946cb58e")
+set(RECHIGROS_SDL_HARMONYOS_SHA256 "219a1424bba92a31e0e8b8cea62ca9b64fa00f1a4abff0397ddfef3287d528c0")
 if(NOT RECHIGROS_BUILD_APP)
   # Core and chart layers only need header-only dependencies.
   set(RECHIGROS_SDL_TARGET "")
-elseif(ANDROID)
+elseif(ANDROID OR OHOS)
+  # SDL hands the HarmonyOS XComponent surface to the shared library named by the ArkTS
+  # page (`libraryname: 'SDL3'`), and the Android activity loads it the same way, so both
+  # packaged targets need libSDL3.so rather than the static archive.
   set(SDL_SHARED ON CACHE BOOL "" FORCE)
   set(SDL_STATIC OFF CACHE BOOL "" FORCE)
   set(RECHIGROS_SDL_TARGET SDL3::SDL3)
@@ -33,15 +41,22 @@ elseif(RECHIGROS_SDL_SOURCE AND EXISTS "${RECHIGROS_SDL_SOURCE}/CMakeLists.txt")
   add_subdirectory("${RECHIGROS_SDL_SOURCE}" "${CMAKE_BINARY_DIR}/third_party/SDL3")
 elseif(RECHIGROS_USE_SYSTEM_SDL)
   find_package(SDL3 3.4.20 CONFIG REQUIRED)
-  if(NOT ANDROID AND TARGET SDL3::SDL3-static)
+  if(NOT ANDROID AND NOT OHOS AND TARGET SDL3::SDL3-static)
     set(RECHIGROS_SDL_TARGET SDL3::SDL3-static)
   else()
     set(RECHIGROS_SDL_TARGET SDL3::SDL3)
   endif()
 else()
-  FetchContent_Declare(SDL3
-    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
-    URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f)
+  if(OHOS)
+    FetchContent_Declare(SDL3
+      URL https://github.com/libsdl-org/SDL/archive/${RECHIGROS_SDL_HARMONYOS_COMMIT}.tar.gz
+      URL_HASH SHA256=${RECHIGROS_SDL_HARMONYOS_SHA256}
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  else()
+    FetchContent_Declare(SDL3
+      URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
+      URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f)
+  endif()
   FetchContent_MakeAvailable(SDL3)
 endif()
 
@@ -203,7 +218,7 @@ if(RECHIGROS_BUILD_APP)
     "${CMAKE_BINARY_DIR}/third_party/SDL3_image")
 endif()
 
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OHOS)
   set(GLAD_BASE "${JSDELIVR}/JoeyDeVries/LearnOpenGL@a545a703f95893258d16dbe32f5ccbb6400fd213")
   rechigros_download("glad/include/glad/glad.h" "${GLAD_BASE}/includes/glad/glad.h" "83AC58D5E5C25042ED2512418F0920F2BFF74C3B9561EA8A77CA614490CF81C2")
   rechigros_download("glad/include/KHR/khrplatform.h" "${GLAD_BASE}/includes/KHR/khrplatform.h" "FE7725728DC40D46134D9838D29E3BBBC95A70E77A1182A2BE9DED6470A2378D")

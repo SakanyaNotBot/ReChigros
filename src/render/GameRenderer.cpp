@@ -356,6 +356,7 @@ struct GameRenderer::Impl {
   // Cached chart-shader setting of the frame being rendered, read before the per-chart
   // preparation so the storyboard chain can be skipped when the setting is off.
   bool disableChartShaderSetting{};
+  bool preparedShaderDisabled{};
 
   // Gameplay textures, resolved once per asset root.
   gl::Texture* background{};
@@ -421,9 +422,10 @@ struct GameRenderer::Impl {
       const game::Chart* chart) const;
   void drawLinePass(const RenderFrameInput& input, game::Chart* chart,
       const game::JudgementEngine* judgement, const scene::StageLayout& layout,
-      const scene::RevealCameraState& reveal);
+      const scene::RevealCameraState& reveal,
+      int minZ = std::numeric_limits<int>::min(), int maxZ = std::numeric_limits<int>::max());
   void drawNotePasses(const scene::StageLayout& layout, const RenderFrameInput& input,
-      game::Chart* chart, const scene::RevealCameraState& reveal);
+      game::Chart* chart, const scene::RevealCameraState& reveal, int parts = 3);
   void drawBadEffects(const scene::StageLayout& layout, const RenderFrameInput& input,
       game::Chart* chart);
   void drawHitEffects(const scene::StageLayout& layout, const RenderFrameInput& input, game::Chart* chart);
@@ -700,8 +702,17 @@ void GameRenderer::Impl::prefetchLineTextures(const game::Chart& chart) {
 
 void GameRenderer::Impl::prepareForChart(game::Chart* chart) {
   if (chart == nullptr) return;
-  if (chart == loadedChart) return;
+  if (chart == loadedChart) {
+    if (preparedShaderDisabled != disableChartShaderSetting) {
+      if (!disableChartShaderSetting) {
+        chain.prepare(assets, chart->prprShaderSources, chart->prprEffects, chart->rpeDialect);
+      }
+      preparedShaderDisabled = disableChartShaderSetting;
+    }
+    return;
+  }
   loadedChart = chart;
+  preparedShaderDisabled = disableChartShaderSetting;
   badEffects.clear();
   badSpawned.assign(chart->allNotesSorted.size(), 0);
   hitEffects.clear();
@@ -747,7 +758,7 @@ void GameRenderer::Impl::prepareForChart(game::Chart* chart) {
   // The chart-shader setting skips loading the storyboard chain entirely, like the
   // reference does for the shader path.
   if (!disableChartShaderSetting) {
-    chain.prepare(assets, chart->prprShaderSources, chart->prprEffects);
+    chain.prepare(assets, chart->prprShaderSources, chart->prprEffects, chart->rpeDialect);
   }
   chain.setAuxTextures(effectGlitchMap, effectGlitchDogMap, effectDisplaceMap);
   if (!chart->rpeNoiseAreas.empty()) {
@@ -939,7 +950,7 @@ void GameRenderer::Impl::drawBackgroundPass(const scene::StageLayout& layout, fl
 
 void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart* chart,
     const game::JudgementEngine* judgement, const scene::StageLayout& layout,
-    const scene::RevealCameraState& reveal) {
+    const scene::RevealCameraState& reveal, int minZ, int maxZ) {
   const auto projection = layout.stageProjection();
   const scene::LineTint indicatorTint = lineTintFor(input, judgement);
   const bool official = chart->formatVersion > 0;
@@ -973,7 +984,7 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
   for (const int lineIndex : lineDrawOrder) {
     if (lineIndex < 0 || lineIndex >= static_cast<int>(chart->judgeLineList.size())) continue;
     const auto& line = *chart->judgeLineList[static_cast<std::size_t>(lineIndex)];
-    if (line.attachUiElementId != 0) continue;
+    if (line.attachUiElementId != 0 || line.zOrder < minZ || line.zOrder > maxZ) continue;
     // Cover lines paint the stage backdrop (storyboard scenery, black plates and the like).
     // The exit collapse belongs to the note canvas, so these lines leave with the backdrop
     // instead of being squeezed with the judge-line canvas.
@@ -1172,7 +1183,7 @@ void GameRenderer::Impl::drawBadEffects(const scene::StageLayout& layout,
 }
 
 void GameRenderer::Impl::drawNotePasses(const scene::StageLayout& layout,
-    const RenderFrameInput& input, game::Chart* chart, const scene::RevealCameraState& reveal) {
+    const RenderFrameInput& input, game::Chart* chart, const scene::RevealCameraState& reveal, int parts) {
   if (chart == nullptr || lineFrames.size() != chart->judgeLineList.size()) return;
   const auto projection = layout.stageProjection();
 
@@ -1209,7 +1220,7 @@ void GameRenderer::Impl::drawNotePasses(const scene::StageLayout& layout,
       worldBounds.width + marginW * 2.0F, worldBounds.height + marginH * 2.0F};
 
   // Hold bodies and heads share one pass so the body never paints over its head.
-  for (int highlight = 0; highlight < 2; ++highlight) {
+  if ((parts & 1) != 0) for (int highlight = 0; highlight < 2; ++highlight) {
     gl::Texture* holdTexture = holdTextures[highlight];
     if (holdTexture == nullptr) continue;
     batch.begin();
@@ -1223,7 +1234,7 @@ void GameRenderer::Impl::drawNotePasses(const scene::StageLayout& layout,
   }
 
   // Note heads, one draw per distinct texture.
-  for (gl::Texture* texture : headTextureList) {
+  if ((parts & 2) != 0) for (gl::Texture* texture : headTextureList) {
     if (texture == nullptr) continue;
     for (const int type : kHeadDrawOrder) {
       for (int highlight = 0; highlight < 2; ++highlight) {
@@ -1818,9 +1829,6 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       const auto& touch = input.noiseTouches[index];
       rpeNoiseTouches.push_back({touch.id, touch.x, touch.y});
     }
-    if (rpeNoise.ready()) {
-      rpeNoise.updateTouches(rpeNoiseTouches, input.chartTimeSec, chart->rpeNoiseLayers);
-    }
   }
   // Demo mode reflects the play field about the stage centre. The reflection lives in the
   // stage projection, so notes, judge lines and hit effects all move with it while the HUD
@@ -1843,6 +1851,9 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
   sceneLayout.cameraMatrix = camera.matrix;
   scene::StageLayout maskLayout = layout;
   maskLayout.stage = scene::revealStageRect(layout, reveal.active, reveal.scale);
+  if (chart != nullptr && !chart->rpeNoiseAreas.empty() && rpeNoise.ready()) {
+    rpeNoise.updateTouches(rpeNoiseTouches, input.chartTimeSec, chart->rpeNoiseLayers);
+  }
 
   // The screen-space composite resamples the finished frame inside a red zone, so it
   // needs that frame as a texture while it writes into the caller's target. A frame with
@@ -1856,7 +1867,8 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
   // The composite has to keep running for those frames because the touch glow is added
   // outside the zone body; gating it on live zones alone made the special touch disappear
   // during gaps and reappear when the next zone opened.
-  const bool anyBlockHover = input.touches.count > 0;
+  const bool anyBlockHover = input.touches.count > 0 && chart != nullptr
+      && !chart->blockAreaList.empty();
   const bool useBlockComposite = (anyZoneVisible || anyBlockHover) && blockComposite.ready() &&
       blockComposite.allocated() && sceneFbo.valid();
 
@@ -1977,9 +1989,19 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
     // and under every note sprite, so they are submitted before the line pass.
     if (!blockNotes) drawBadEffects(sceneLayout, input, chart);
     gl::logErrors("scene.badEffects");
-    drawLinePass(input, chart, judgement, sceneLayout, reveal);
+    const bool interleaved = chart->rpeDialect == game::RpeDialect::Next && !input.transition.inIntro
+        && !lineDrawOrder.empty() && chart->judgeLineList[static_cast<std::size_t>(lineDrawOrder.back())]->zOrder >= 1000;
+    if (interleaved) {
+      drawLinePass(input, chart, judgement, sceneLayout, reveal, std::numeric_limits<int>::min(), 999);
+      if (!blockNotes) drawNotePasses(sceneLayout, input, chart, reveal, 1);
+      drawLinePass(input, chart, judgement, sceneLayout, reveal, 1000, 1000);
+      if (!blockNotes) drawNotePasses(sceneLayout, input, chart, reveal, 2);
+      drawLinePass(input, chart, judgement, sceneLayout, reveal, 1001, std::numeric_limits<int>::max());
+    } else {
+      drawLinePass(input, chart, judgement, sceneLayout, reveal);
+      if (!blockNotes) drawNotePasses(sceneLayout, input, chart, reveal);
+    }
     gl::logErrors("scene.lines");
-    if (!blockNotes) drawNotePasses(sceneLayout, input, chart, reveal);
     gl::logErrors("scene.notes");
     // The chart-debug overlay marks where each judge line and note actually is. It runs on the
     // same evaluated frames the passes above used, so a marker and the object it describes

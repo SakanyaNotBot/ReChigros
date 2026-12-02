@@ -86,10 +86,46 @@ void replaceAllText(std::string& text, const std::string& from, const std::strin
   }
 }
 
+std::pair<std::size_t, std::size_t> screenTextureDeclaration(std::string_view source) {
+  struct Token { std::string_view word; std::size_t begin, end; };
+  std::vector<Token> tokens;
+  for (std::size_t at = 0; at < source.size();) {
+    if (std::isspace(static_cast<unsigned char>(source[at]))) { ++at; continue; }
+    if (source.substr(at, 2) == "//") {
+      const auto end = source.find('\n', at + 2);
+      at = end == std::string_view::npos ? source.size() : end + 1;
+      continue;
+    }
+    if (source.substr(at, 2) == "/*") {
+      const auto end = source.find("*/", at + 2);
+      at = end == std::string_view::npos ? source.size() : end + 2;
+      continue;
+    }
+    const auto begin = at++;
+    if (std::isalnum(static_cast<unsigned char>(source[begin])) || source[begin] == '_') {
+      while (at < source.size() && (std::isalnum(static_cast<unsigned char>(source[at])) || source[at] == '_')) ++at;
+    }
+    tokens.push_back({source.substr(begin, at - begin), begin, at});
+  }
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (tokens[i].word != "uniform") continue;
+    auto next = i + 1;
+    if (next < tokens.size() && (tokens[next].word == "lowp" || tokens[next].word == "mediump"
+        || tokens[next].word == "highp")) ++next;
+    if (next + 2 < tokens.size() && tokens[next].word == "sampler2D"
+        && tokens[next + 1].word == "screenTexture" && tokens[next + 2].word == ";") {
+      return {tokens[i].begin, tokens[next + 2].end};
+    }
+  }
+  return {std::string::npos, std::string::npos};
+}
+
 std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
   if (!rpeViewport && body.find("CC_Texture0") == std::string::npos &&
       body.find("v_texCoord") == std::string::npos) return body;
-  const bool portable = body.find("uniform sampler2D screenTexture") != std::string::npos;
+  const auto declaration = screenTextureDeclaration(body);
+  const bool portable = declaration.first != std::string::npos;
+  if (portable) body.erase(declaration.first, declaration.second - declaration.first);
   const std::string coordinate = portable ? "uv" : "v_texCoord";
   const std::string origin = portable ? "vec2(0.0)" : "vec2(0.0, 0.0333)";
   const std::string size = portable ? "vec2(1.0)" : "vec2(0.7031, 1.0 / 1.2)";
@@ -121,6 +157,15 @@ std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
     replaceAllText(body, declaration, "");
   }
   body = replaceWord(body, coordinate.c_str(), "rpeCoordinate");
+  for (std::size_t at = 0; (at = body.find("texture", at)) != std::string::npos;) {
+    auto after = at + 7;
+    while (after < body.size() && std::isspace(static_cast<unsigned char>(body[after]))) ++after;
+    const bool boundary = at == 0 || !(std::isalnum(static_cast<unsigned char>(body[at - 1])) || body[at - 1] == '_');
+    if (boundary && after < body.size() && body[after] == '(') {
+      body.replace(at, 7, "rpeSample");
+      at += 9;
+    } else at += 7;
+  }
   replaceAllText(body, "texture2DProj", "rpeSampleProj");
   replaceAllText(body, "texture2D", "rpeSample");
   body = replaceWord(body, "texture", "u_texture_legacy");
@@ -153,6 +198,10 @@ std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
 }
 
 } // namespace
+
+bool declaresRpeScreenTexture(std::string_view source) {
+  return screenTextureDeclaration(source).first != std::string::npos;
+}
 
 std::string prepareShaderSourceForLanguage(bool fragment, bool esProfile,
     const std::string& source, bool rpeViewport) {

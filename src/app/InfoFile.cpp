@@ -5,8 +5,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -58,6 +60,15 @@ std::string firstNonEmpty(const std::vector<std::string>& values) {
   for (const auto& value : values) {
     if (!isBlank(value)) return value;
   }
+  return {};
+}
+
+// Normalises a stored RPE dialect choice to "legacy" or "next". An explicit "auto" and any
+// unrecognised value are represented by an empty string, which resolves to auto.
+std::string normalizeRpeDialect(const std::string& value) {
+  const std::string lowered = toLower(value);
+  if (lowered == "legacy" || lowered == "legacy17") return "legacy";
+  if (lowered == "next") return "next";
   return {};
 }
 
@@ -324,6 +335,8 @@ void assignFromKeyValues(ChartInfo& info, const std::unordered_map<std::string, 
       info.hasUseAttachUiFix = true;
     }
   }
+
+  info.rpeDialect = normalizeRpeDialect(find({"rpedialect", "rpe_dialect"}));
 }
 
 std::unordered_map<std::string, std::string> readKeyValueLines(const std::vector<std::string>& lines,
@@ -577,6 +590,14 @@ ChartInfo readJsonInfo(const std::filesystem::path& file) {
       }
     }
   }
+  for (const char* key : {"rpeDialect", "rpe_dialect"}) {
+    const auto iterator = root.find(key);
+    if (iterator == root.end() || iterator->is_null()) continue;
+    if (iterator->is_string()) {
+      info.rpeDialect = normalizeRpeDialect(iterator->get<std::string>());
+      break;
+    }
+  }
   return info;
 }
 
@@ -592,6 +613,24 @@ std::string getNestedString(const Json& object, std::initializer_list<const char
 }
 
 } // namespace
+
+bool parseChartOffsetMs(std::string_view text, int& valueOut) {
+  if (text.empty()) return false;
+  std::size_t at = 0;
+  if (text[at] == '+' || text[at] == '-') ++at;
+  if (at == text.size()) return false;
+  for (std::size_t index = at; index < text.size(); ++index) {
+    if (text[index] < '0' || text[index] > '9') return false;
+  }
+  const std::string narrow(text);
+  char* end = nullptr;
+  errno = 0;
+  const long long value = std::strtoll(narrow.c_str(), &end, 10);
+  if (end == narrow.c_str() || *end != '\0') return false;
+  if (errno == ERANGE || value > kChartOffsetLimitMs || value < -kChartOffsetLimitMs) return false;
+  valueOut = static_cast<int>(value);
+  return true;
+}
 
 std::string normalizeDifficultyText(const std::string& text) {
   if (text.empty()) return {};
@@ -671,7 +710,8 @@ ChartInfo readInfoFile(const std::filesystem::path& file) {
 ChartInfo readInfoFromChartFile(const std::filesystem::path& chartFile) {
   ChartInfo info;
   if (!platform::fileExists(chartFile)) return info;
-  if (toLower(chartFile.extension().string()) != ".json") return info;
+  const auto extension = toLower(chartFile.extension().string());
+  if (extension != ".json" && extension != ".rpe") return info;
   // Only a metadata block is wanted here, and a chart can be tens of megabytes. Parsing the
   // whole document for it made building the library list the single most expensive step of a
   // launch: every installed chart was read end to end on every start.
@@ -745,6 +785,7 @@ bool writeInfoJson(const std::filesystem::path& file, const ChartInfo& info) {
   root["illustrator"] = info.illustrator;
   root["chartOffsetMs"] = info.chartOffsetMs;
   if (info.hasUseAttachUiFix) root["useAttachUiFix"] = info.useAttachUiFix;
+  if (!info.rpeDialect.empty()) root["rpeDialect"] = info.rpeDialect;
   return platform::writeTextFile(file, root.dump(2));
 }
 

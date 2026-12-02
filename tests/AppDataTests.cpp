@@ -31,6 +31,13 @@
 
 #include <miniz.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "TestScratch.hpp"
 
 namespace {
@@ -508,6 +515,13 @@ void testInfoFileFormats() {
   requireEqual(meta.illustration, "bg.png", "chart META background");
   requireEqual(meta.music, "meta.ogg", "chart META music");
 
+  // The same embedded metadata is read from a .rpe-named chart document.
+  writeText(directory / "meta-chart.rpe",
+      chartJson("Rpe Song", "16", "bg.png", "rpe.ogg"));
+  const auto rpeMeta = readInfoFromChartFile(directory / "meta-chart.rpe");
+  requireEqual(rpeMeta.name, "Rpe Song", "a .rpe chart exposes its META name");
+  requireEqual(rpeMeta.music, "rpe.ogg", "a .rpe chart exposes its META music");
+
   // The canonical writer round-trips every field it stores.
   ChartInfo written;
   written.name = "Written";
@@ -574,6 +588,13 @@ void testChartLibraryPackDetection() {
   makeFile(unicode / "chart.json", chartJson(unicodeId, "15", "cover.png", "song.ogg"));
   makeFile(unicode / "song.ogg", "OggS");
   makeFile(unicode / "cover.png", "PNG");
+  // No info file: the chart META music must outrank a name-based audio guess, so a custom
+  // hit sound that sorts first is not mistaken for the song.
+  const auto epsilon = packs / "epsilon";
+  makeFile(epsilon / "chart.json", chartJson("Epsilon", "13", "image.png", "theme.ogg"));
+  makeFile(epsilon / "a-hit.ogg", "OggS");
+  makeFile(epsilon / "theme.ogg", "OggS");
+  makeFile(epsilon / "image.png", "PNG");
   ChartLibrary library(packs, work / "scores.txt");
   const auto unicodeRecord = library.loadRecord(unicodeId);
   require(unicodeRecord && unicodeRecord->complete() && unicodeRecord->songName == unicodeId,
@@ -627,6 +648,12 @@ void testChartLibraryPackDetection() {
   require(deltaRecord.has_value(), "an incomplete pack still yields a record");
   if (deltaRecord) {
     require(!deltaRecord->complete(), "a pack without music/illustration is incomplete");
+  }
+  const auto epsilonRecord = library.loadRecord("epsilon");
+  require(epsilonRecord.has_value(), "a pack with a hit sound and a META music reference loads");
+  if (epsilonRecord) {
+    requireEqual(epsilonRecord->musicFile.filename().string(), "theme.ogg",
+        "the chart META music outranks a name-based audio guess");
   }
   const auto& records = library.records(true);
   bool sawDelta = false;
@@ -877,6 +904,174 @@ void testNestedArchiveImport() {
           && afterRestart->info.illustration == imageName,
       "the UTF-8 nested archive reloads completely after a restart");
 }
+
+// The per-chart play settings persist on their own: a save changes the delay, dialect and
+// attach-UI flag without touching the name, difficulty or credits, refreshes the indexed record,
+// and survives a fresh index. The local delay is not limited to the global calibration band.
+void testLocalSettingsPersistence() {
+  using namespace rechigros::app;
+  const auto work = rechigros::test::scratchDirectory("app-data-local-settings");
+  std::filesystem::remove_all(work);
+  const auto packs = work / "packs";
+  const auto pack = packs / "local";
+  std::filesystem::create_directories(pack);
+  writeText(pack / "chart.json", chartJson("Local Song", "IN Lv.14", "cover.png", "music.ogg"));
+  writeText(pack / "music.ogg", "OggS");
+  writeText(pack / "cover.png", "PNG");
+  ChartInfo seed;
+  seed.name = "Local Song";
+  seed.level = "IN Lv.14";
+  seed.composer = "Composer X";
+  seed.charter = "Charter Y";
+  seed.illustrator = "Illustrator Z";
+  seed.chart = "chart.json";
+  seed.music = "music.ogg";
+  seed.illustration = "cover.png";
+  seed.chartOffsetMs = 10;
+  seed.hasChartOffset = true;
+  require(writeInfoJson(pack / "info.json", seed), "seed metadata is written");
+
+  ChartLibrary library(packs, work / "scores.txt");
+  auto record = library.find("local");
+  require(record.has_value(), "the local pack is indexed");
+  const std::string difficultyBefore = record ? record->difficulty : "";
+
+  require(library.updateLocalSettings("local", 123456, "next", true), "positive large delay saves");
+  record = library.find("local");
+  require(record && record->chartOffsetMs == 123456, "the indexed delay refreshes in place");
+  require(record && record->info.rpeDialect == "next", "the indexed dialect refreshes");
+  require(record && record->info.hasUseAttachUiFix && record->info.useAttachUiFix,
+      "the attach-UI flag is stored");
+  require(record && record->songName == "Local Song" && record->info.composer == "Composer X"
+          && record->info.charter == "Charter Y" && record->info.illustrator == "Illustrator Z"
+          && record->difficulty == difficultyBefore,
+      "saving local settings keeps the name, difficulty and credits");
+
+  ChartLibrary reopened(packs, work / "scores.txt");
+  auto persisted = reopened.loadRecord("local");
+  require(persisted && persisted->chartOffsetMs == 123456 && persisted->info.rpeDialect == "next"
+          && persisted->info.useAttachUiFix,
+      "the local settings survive a fresh index");
+
+  require(library.updateLocalSettings("local", -98765, "legacy", false), "negative large delay saves");
+  persisted = reopened.loadRecord("local");
+  require(persisted && persisted->chartOffsetMs == -98765, "a large negative delay is not clamped");
+  require(persisted && persisted->info.rpeDialect == "legacy", "the dialect updates to legacy");
+  require(persisted && persisted->info.hasUseAttachUiFix && !persisted->info.useAttachUiFix,
+      "the attach-UI flag turns off");
+
+  require(library.updateLocalSettings("local", 0, "", std::nullopt), "delay-only save");
+  persisted = reopened.loadRecord("local");
+  require(persisted && persisted->chartOffsetMs == 0 && persisted->info.rpeDialect.empty(),
+      "a delay-only save resets the delay and the dialect to auto");
+  require(persisted && persisted->info.hasUseAttachUiFix && !persisted->info.useAttachUiFix,
+      "a disengaged attach-UI optional keeps the stored flag");
+
+  const auto dialectFile = work / "dialect.json";
+  writeText(dialectFile, R"({"rpeDialect":"next"})");
+  requireEqual(readInfoFile(dialectFile).rpeDialect, "next", "a next dialect is read");
+  writeText(dialectFile, R"({"rpeDialect":"legacy"})");
+  requireEqual(readInfoFile(dialectFile).rpeDialect, "legacy", "a legacy dialect is read");
+  writeText(dialectFile, R"({"rpeDialect":"auto"})");
+  require(readInfoFile(dialectFile).rpeDialect.empty(), "an auto dialect resolves to unset");
+  writeText(dialectFile, R"({"rpeDialect":"bogus"})");
+  require(readInfoFile(dialectFile).rpeDialect.empty(), "an invalid dialect falls back to auto");
+}
+
+// The delay editor accepts a complete integer only: a fractional or garbage entry is rejected
+// (and reported) rather than silently truncated, and the local range is not the global band.
+void testOffsetInputValidation() {
+  using namespace rechigros::app;
+  int value = 7;
+  require(parseChartOffsetMs("123", value) && value == 123, "a plain integer parses");
+  require(parseChartOffsetMs("-456", value) && value == -456, "a negative integer parses");
+  require(parseChartOffsetMs("+789", value) && value == 789, "a signed positive integer parses");
+  require(parseChartOffsetMs("0", value) && value == 0, "zero parses");
+  require(parseChartOffsetMs("123456", value) && value == 123456,
+      "a large delay is not clamped to the global band");
+  require(parseChartOffsetMs("-98765", value) && value == -98765,
+      "a large negative delay is not clamped");
+  value = 7;
+  require(!parseChartOffsetMs("12.3", value) && value == 7,
+      "a fractional value is rejected, not truncated");
+  require(!parseChartOffsetMs("12abc", value) && value == 7, "trailing garbage is rejected");
+  require(!parseChartOffsetMs("", value) && value == 7, "empty input is rejected");
+  require(!parseChartOffsetMs("-", value) && value == 7, "a lone sign is rejected");
+  require(!parseChartOffsetMs(" 12", value) && value == 7, "leading whitespace is rejected");
+  require(!parseChartOffsetMs("99999999999999999999", value) && value == 7,
+      "an out-of-range value is rejected");
+  require(parseChartOffsetMs("2000000000", value) && value == 2000000000,
+      "the limit itself is accepted");
+  require(!parseChartOffsetMs("2000000001", value), "beyond the limit is rejected");
+}
+
+// A pack that never declared the attach-UI flag keeps it unset through a delay-only save; the
+// effective default (on) is a play-time concern, not a stored value. Only an explicit choice
+// declares the flag.
+void testLocalSettingsAttachDefault() {
+  using namespace rechigros::app;
+  const auto work = rechigros::test::scratchDirectory("app-data-attach-default");
+  std::filesystem::remove_all(work);
+  const auto packs = work / "packs";
+  const auto pack = packs / "unset";
+  std::filesystem::create_directories(pack);
+  writeText(pack / "chart.json", chartJson("Unset Song", "HD Lv.8", "cover.png", "music.ogg"));
+  writeText(pack / "music.ogg", "OggS");
+  writeText(pack / "cover.png", "PNG");
+  ChartInfo seed;
+  seed.name = "Unset Song";
+  seed.chart = "chart.json";
+  seed.music = "music.ogg";
+  seed.illustration = "cover.png";
+  seed.chartOffsetMs = 0;
+  seed.hasChartOffset = true;
+  require(writeInfoJson(pack / "info.json", seed), "seed without an attach flag is written");
+  ChartLibrary library(packs, work / "scores.txt");
+  auto record = library.find("unset");
+  require(record && !record->info.hasUseAttachUiFix, "the attach flag starts unset");
+  require(library.updateLocalSettings("unset", 30, "", std::nullopt), "delay-only save on unset pack");
+  record = library.find("unset");
+  require(record && record->chartOffsetMs == 30 && !record->info.hasUseAttachUiFix,
+      "a delay-only save leaves the attach flag unset");
+  ChartLibrary reopened(packs, work / "scores.txt");
+  auto persisted = reopened.loadRecord("unset");
+  require(persisted && !persisted->info.hasUseAttachUiFix,
+      "the attach flag stays unset across a reload");
+  require(library.updateLocalSettings("unset", 30, "", false), "an explicit attach choice saves");
+  persisted = reopened.loadRecord("unset");
+  require(persisted && persisted->info.hasUseAttachUiFix && !persisted->info.useAttachUiFix,
+      "an explicit attach choice declares the flag");
+}
+
+#ifdef _WIN32
+// A transient file hold (the way a real-time scanner or indexer briefly opens a freshly extracted
+// file) blocks the wrapper move. The fold must abort without losing the held entry and complete
+// once the hold is released. The hold is created explicitly so the case is deterministic.
+void testFoldTransientOccupation() {
+  using namespace rechigros::app;
+  const auto work = rechigros::test::scratchDirectory("app-data-fold-occupation");
+  std::filesystem::remove_all(work);
+  const auto root = work / "pack";
+  const auto wrapper = root / "wrapper";
+  const auto inner = wrapper / "inner";
+  std::filesystem::create_directories(inner);
+  const auto file = inner / "data.txt";
+  writeText(file, "payload");
+
+  HANDLE handle = CreateFileW(file.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  require(handle != INVALID_HANDLE_VALUE, "the occupation handle opens");
+  if (handle != INVALID_HANDLE_VALUE) {
+    ChartLibrary::foldWrapperDirectories(root);
+    require(std::filesystem::exists(file), "a blocked fold does not lose the held file");
+    require(std::filesystem::exists(wrapper), "the wrapper remains while the move is blocked");
+    CloseHandle(handle);
+  }
+  ChartLibrary::foldWrapperDirectories(root);
+  require(std::filesystem::exists(root / "data.txt"), "the fold completes after the hold releases");
+  require(!std::filesystem::exists(wrapper), "the wrapper is removed after a successful fold");
+}
+#endif
 
 void requireNear(float actual, float expected, const char* what) {
   require(std::abs(actual - expected) < 1.0e-4F,
@@ -1551,6 +1746,12 @@ int main() {
   testLibraryScoreUpdatesAndWarmUpLifetime();
   testNestedArchiveImport();
   testIncompleteMetadataNestedArchive();
+  testLocalSettingsPersistence();
+  testOffsetInputValidation();
+  testLocalSettingsAttachDefault();
+#ifdef _WIN32
+  testFoldTransientOccupation();
+#endif
   testSettingsDefaultsPersistenceAndClamps();
   testSidecarDiscovery();
   testReplayStoreRows();

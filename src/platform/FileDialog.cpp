@@ -6,6 +6,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__OHOS__)
+#include "HarmonyosPicker.hpp"
+#endif
+
 namespace rechigros::platform {
 namespace {
 
@@ -240,6 +244,41 @@ bool FileDialog::supportsDirectoryPicker() noexcept {
 }
 
 bool FileDialog::available() noexcept { return true; }
+
+} // namespace rechigros::platform
+
+#elif defined(__OHOS__)
+
+// HarmonyOS exposes no document dialog to native code. The picker lives on the ArkTS side and
+// is driven through the NAPI module compiled into libmain.so (HarmonyosPicker.cpp); it hands
+// back a sandbox copy of the chosen document, so every caller keeps working with a real path.
+namespace rechigros::platform {
+
+std::filesystem::path FileDialog::openChartFile() { return harmony::pickDocument("chart"); }
+
+std::filesystem::path FileDialog::openChartFolder() { return {}; }
+
+std::filesystem::path FileDialog::openChartPackage() {
+  return harmony::pickDocument("package");
+}
+
+std::filesystem::path FileDialog::openAudioFile() { return harmony::pickDocument("audio"); }
+
+std::filesystem::path FileDialog::openImageFile() { return harmony::pickDocument("image"); }
+
+std::filesystem::path FileDialog::openReplayFile() { return harmony::pickDocument("replay"); }
+
+std::filesystem::path FileDialog::openSkinPackage() { return harmony::pickDocument("skin"); }
+
+std::filesystem::path FileDialog::pickDirectory() { return {}; }
+
+bool FileDialog::asynchronous() noexcept { return false; }
+
+bool FileDialog::supportsChartFolder() noexcept { return false; }
+
+bool FileDialog::supportsDirectoryPicker() noexcept { return false; }
+
+bool FileDialog::available() noexcept { return harmony::pickerAvailable(); }
 
 } // namespace rechigros::platform
 

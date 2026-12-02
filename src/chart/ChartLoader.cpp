@@ -1,12 +1,18 @@
 #include "rechigros/chart/ChartLoader.hpp"
 
+#include "JsonSlice.hpp"
+
 #include "rechigros/chart/OfficialChartParser.hpp"
 #include "rechigros/chart/PecChartParser.hpp"
 #include "rechigros/chart/PlainChartParser.hpp"
 #include "rechigros/chart/RpeChartParser.hpp"
+#include "rechigros/chart/RpePackage.hpp"
+#include "RpeResourceResolver.hpp"
+#include "rechigros/game/BpmTimeline.hpp"
 #include "rechigros/game/Chart.hpp"
 #include "rechigros/game/OfficialLevelEffects.hpp"
 #include "rechigros/game/PrprEffect.hpp"
+#include "rechigros/game/RpeEventEasing.hpp"
 #include "rechigros/chart/Md5.hpp"
 
 #include <nlohmann/json.hpp>
@@ -14,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -65,15 +72,17 @@ bool looksLikeJsonObject(std::string_view text) {
 
 // Official charts carry `formatVersion`; the level-editor format carries one of its four
 // header keys. Anything else is the plain-text editor format.
-ChartFormat detectFormat(std::string_view content) {
+ChartFormat detectFormat(std::string_view content, game::RpeFormatInfo& rpeInfo) {
+  if (!looksLikeJsonObject(content)) return ChartFormat::PhiEdit;
+  std::size_t begin{}, end{};
   const auto prefix = content.substr(0, std::min(content.size(), kDetectionPrefixBytes));
-  if (!looksLikeJsonObject(prefix)) return ChartFormat::PhiEdit;
-  if (prefix.find("\"formatVersion\"") != std::string_view::npos) return ChartFormat::Official;
-  if (prefix.find("\"RPEVersion\"") != std::string_view::npos ||
-      prefix.find("\"BPMList\"") != std::string_view::npos ||
-      prefix.find("\"META\"") != std::string_view::npos ||
-      prefix.find("\"JudgeLineList\"") != std::string_view::npos) {
-    return ChartFormat::Rpe;
+  if (json_slice::findTopLevelValue(prefix, {"formatVersion", "FormatVersion"}, begin, end)) {
+    return ChartFormat::Official;
+  }
+  rpeInfo = RpeChartParser::inspect(content);
+  if (rpeInfo.isRpe) return ChartFormat::Rpe;
+  if (json_slice::findTopLevelValue(content, {"formatVersion", "FormatVersion"}, begin, end)) {
+    return ChartFormat::Official;
   }
   return ChartFormat::JsonObject;
 }
@@ -135,6 +144,19 @@ std::string lowercase(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(),
       [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
   return text;
+}
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+  const auto text = path.generic_u8string();
+  return {text.begin(), text.end()};
+}
+
+std::filesystem::path pathFromUtf8(std::string_view text) {
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+bool startsWithParent(const std::filesystem::path& path) {
+  return !path.empty() && *path.begin() == std::filesystem::path("..");
 }
 
 std::string trimSpaces(const std::string& text) {
@@ -303,10 +325,17 @@ const json* findFirst(const json& node, std::initializer_list<const char*> keys)
 // spans. Each span carries its own `startTime`/`endTime` beat triples, so a key is a full
 // interval rather than a point that has to be paired with its neighbour.
 void readEffectVariables(const json& varsNode, game::PrprEffect& effect,
-    const std::vector<BpmSegment>& segments) {
+    const std::vector<BpmSegment>& segments, const game::BpmTimeline* timeline) {
   if (!varsNode.is_object()) return;
   const auto readNumber = [](const json& node, double fallback) {
     return node.is_number() ? node.get<double>() : fallback;
+  };
+  // A Next sidecar span is evaluated on the chart tempo, like the root effects it stands in
+  // for; the legacy and official sidecar keeps the pack's own bpm table. RPE internal beats
+  // are 1/32 of a musical beat, which is the unit the chart timeline stores.
+  const auto toSeconds = [&segments, timeline](double musicalBeat) {
+    return timeline != nullptr ? timeline->beatToSec(musicalBeat * 32.0)
+                               : beatToSeconds(segments, musicalBeat);
   };
 
   for (auto it = varsNode.begin(); it != varsNode.end(); ++it) {
@@ -315,59 +344,9 @@ void readEffectVariables(const json& varsNode, game::PrprEffect& effect,
     if (value.is_null()) continue;
     game::PrprVariable variable;
 
-    const auto readSpans = [&variable, &segments, &readNumber](const json& list) {
-      for (const auto& key : list) {
-        if (!key.is_object()) continue;
-        const json* startTimeNode = findFirst(key, {"startTime", "start"});
-        const json* endTimeNode = findFirst(key, {"endTime", "end"});
-        if (startTimeNode == nullptr || endTimeNode == nullptr) continue;
-        const json* startValueNode = key.contains("start") ? &key["start"] : nullptr;
-        const bool vector = startValueNode != nullptr && startValueNode->is_array();
-        if (vector) {
-          game::PrprVariableEvent event;
-          event.startTime = beatToSeconds(segments, parseBeatTriple(*startTimeNode));
-          event.endTime = beatToSeconds(segments, parseBeatTriple(*endTimeNode));
-          event.count = static_cast<int>(std::min<std::size_t>(4, startValueNode->size()));
-          const json* endValueNode = key.contains("end") ? &key["end"] : nullptr;
-          for (int index = 0; index < event.count; ++index) {
-            event.from[static_cast<std::size_t>(index)] =
-                readNumber((*startValueNode)[static_cast<std::size_t>(index)], 0.0);
-            event.to[static_cast<std::size_t>(index)] = endValueNode != nullptr
-                    && endValueNode->is_array()
-                    && static_cast<std::size_t>(index) < endValueNode->size()
-                ? readNumber((*endValueNode)[static_cast<std::size_t>(index)],
-                      event.from[static_cast<std::size_t>(index)])
-                : event.from[static_cast<std::size_t>(index)];
-          }
-          event.type = std::max(0, static_cast<int>(readNumber(
-              key.contains("easingType") ? key["easingType"] : json(), 1.0)) - 1);
-          const auto leftIt = key.find("easingLeft");
-          event.left = leftIt != key.end() ? static_cast<float>(readNumber(*leftIt, 0.0)) : 0.0F;
-          const auto rightIt = key.find("easingRight");
-          event.right = rightIt != key.end() ? static_cast<float>(readNumber(*rightIt, 1.0)) : 1.0F;
-          const auto bezierIt = key.find("bezier");
-          event.bezier = bezierIt != key.end() && static_cast<int>(readNumber(*bezierIt, 0.0)) == 1;
-          if (event.bezier) {
-            if (const auto pointsIt = key.find("bezierPoints");
-                pointsIt != key.end() && pointsIt->is_array() && pointsIt->size() >= 4) {
-              event.bezierPoints = {
-                  static_cast<float>(readNumber((*pointsIt)[0], 0.0)),
-                  static_cast<float>(readNumber((*pointsIt)[1], 0.0)),
-                  static_cast<float>(readNumber((*pointsIt)[2], 1.0)),
-                  static_cast<float>(readNumber((*pointsIt)[3], 1.0))};
-            }
-          }
-          variable.vectorEvents.push_back(std::move(event));
-          continue;
-        }
-
-        game::LineEvent event;
-        event.startTime = beatToSeconds(segments, parseBeatTriple(*startTimeNode));
-        event.endTime = beatToSeconds(segments, parseBeatTriple(*endTimeNode));
-        const auto valueIt = key.find("start");
-        event.start = valueIt != key.end() ? readNumber(*valueIt, 0.0) : 0.0;
-        const auto endIt = key.find("end");
-        event.end = endIt != key.end() ? readNumber(*endIt, event.start) : event.start;
+    const auto readSpans = [&variable, &readNumber, &toSeconds, timeline](const json& list) {
+      // The legacy/official easing payload, read field by field as the pack authored it.
+      const auto legacyEasing = [&readNumber](game::EasingSpec& event, const json& key) {
         event.type = std::max(0, static_cast<int>(readNumber(
             key.contains("easingType") ? key["easingType"] : json(), 1.0)) - 1);
         const auto leftIt = key.find("easingLeft");
@@ -385,6 +364,64 @@ void readEffectVariables(const json& varsNode, game::PrprEffect& effect,
                 static_cast<float>(readNumber((*pointsIt)[2], 1.0)),
                 static_cast<float>(readNumber((*pointsIt)[3], 1.0))};
           }
+        }
+      };
+      for (const auto& key : list) {
+        if (!key.is_object()) continue;
+        const json* startTimeNode = findFirst(key, {"startTime", "start"});
+        const json* endTimeNode = findFirst(key, {"endTime", "end"});
+        if (startTimeNode == nullptr || endTimeNode == nullptr) continue;
+        const json* startValueNode = key.contains("start") ? &key["start"] : nullptr;
+        const bool vector = startValueNode != nullptr && startValueNode->is_array();
+        if (vector) {
+          game::PrprVariableEvent event;
+          event.startTime = toSeconds(parseBeatTriple(*startTimeNode));
+          event.endTime = toSeconds(parseBeatTriple(*endTimeNode));
+          event.count = static_cast<int>(std::min<std::size_t>(4, startValueNode->size()));
+          const json* endValueNode = key.contains("end") ? &key["end"] : nullptr;
+          for (int index = 0; index < event.count; ++index) {
+            event.from[static_cast<std::size_t>(index)] =
+                readNumber((*startValueNode)[static_cast<std::size_t>(index)], 0.0);
+            event.to[static_cast<std::size_t>(index)] = endValueNode != nullptr
+                    && endValueNode->is_array()
+                    && static_cast<std::size_t>(index) < endValueNode->size()
+                ? readNumber((*endValueNode)[static_cast<std::size_t>(index)],
+                      event.from[static_cast<std::size_t>(index)])
+                : event.from[static_cast<std::size_t>(index)];
+          }
+          if (timeline != nullptr) {
+            // The typed curve compiles customEasing; a source override replaces the authored
+            // endpoints before any unit conversion, matching the root-effect path.
+            game::parseRpeEasing(event, key);
+            std::array<double, 4> sourceStart{}, sourceEnd{};
+            if (game::rpeCustomVector(key, static_cast<std::size_t>(event.count),
+                    sourceStart, sourceEnd)) {
+              for (int index = 0; index < event.count; ++index) {
+                event.from[static_cast<std::size_t>(index)] =
+                    static_cast<float>(sourceStart[static_cast<std::size_t>(index)]);
+                event.to[static_cast<std::size_t>(index)] =
+                    static_cast<float>(sourceEnd[static_cast<std::size_t>(index)]);
+              }
+            }
+          } else {
+            legacyEasing(event, key);
+          }
+          variable.vectorEvents.push_back(std::move(event));
+          continue;
+        }
+
+        game::LineEvent event;
+        event.startTime = toSeconds(parseBeatTriple(*startTimeNode));
+        event.endTime = toSeconds(parseBeatTriple(*endTimeNode));
+        const auto valueIt = key.find("start");
+        event.start = valueIt != key.end() ? readNumber(*valueIt, 0.0) : 0.0;
+        const auto endIt = key.find("end");
+        event.end = endIt != key.end() ? readNumber(*endIt, event.start) : event.start;
+        if (timeline != nullptr) {
+          game::parseRpeEasing(event, key);
+          game::rpeCustomScalar(key, event.start, event.end);
+        } else {
+          legacyEasing(event, key);
         }
         variable.events.push_back(std::move(event));
       }
@@ -743,8 +780,10 @@ bool isShaderFileName(const std::string& shader) {
 
 // Reads the source of every file-backed shader an effect refers to. A reference is either
 // rooted ("/shader.glsl") or a bare file name; preset names resolve to nothing and keep
-// using the built-in program.
-void loadShaderSources(game::Chart& chart, const std::filesystem::path& chartDirectory) {
+// using the built-in program. An RPE chart resolves through the pack resolver (strict, no
+// basename guess); the official and level-editor formats keep the upward pack search.
+void loadShaderSources(game::Chart& chart, const std::filesystem::path& chartDirectory,
+    RpeResourceResolver* resolver) {
   if (chart.prprEffects.empty()) return;
   for (const auto& effect : chart.prprEffects) {
     const auto& authoredName = effect.sourceName.empty() ? effect.shader : effect.sourceName;
@@ -757,7 +796,9 @@ void loadShaderSources(game::Chart& chart, const std::filesystem::path& chartDir
       continue;
     }
     if (chart.prprShaderSources.contains(authoredName)) continue;
-    const auto shaderFile = resolveResource(chart.packDir, chartDirectory, relative);
+    const auto shaderFile = resolver != nullptr
+        ? resolver->resolveShader(relative)
+        : resolveResource(chart.packDir, chartDirectory, relative);
     if (shaderFile.empty() || !std::filesystem::is_regular_file(shaderFile)) continue;
     auto source = readFile(shaderFile);
     if (source.empty()) continue;
@@ -765,26 +806,54 @@ void loadShaderSources(game::Chart& chart, const std::filesystem::path& chartDir
   }
 }
 
-void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirectory) {
-  std::filesystem::path directory = chartDirectory;
-  std::filesystem::path extraPath;
-  for (int depth = 0; depth <= kExtraSearchDepth && !directory.empty(); ++depth) {
+// Rewrites an RPE chart's line textures and note hitsounds to the absolute pack paths the
+// resolver found, so the render and audio paths read a resolved file instead of searching the
+// disk. A reference that resolves nowhere keeps its authored path and simply fails to load.
+void resolveRpeMedia(game::Chart& chart, RpeResourceResolver& resolver) {
+  const auto rewrite = [&resolver](std::string& reference) {
+    if (reference.empty()) return;
+    const auto resolved = resolver.resolveMedia(reference);
+    if (!resolved.empty()) reference = pathToUtf8(resolved);
+  };
+  for (auto& lineSlot : chart.judgeLineList) {
+    if (lineSlot == nullptr) continue;
+    rewrite(lineSlot->texture);
+    // `notes` is the merged collection the runtime consumes (allNotesSorted points into it);
+    // the split arrays still hold the authored notes when the merge kept them, so every
+    // container that carries a hitsound is rewritten.
+    for (auto* notes : {&lineSlot->notes, &lineSlot->notesAbove, &lineSlot->notesBelow}) {
+      for (auto& note : *notes) rewrite(note.hitSound);
+    }
+  }
+}
+
+void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirectory,
+    const std::filesystem::path& rpeExtraPath, const std::string& rpeExtraText) {
+  std::filesystem::path extraPath = chart.rpeFormat ? rpeExtraPath : std::filesystem::path{};
+  const auto findIn = [&extraPath](const std::filesystem::path& directory) {
+    if (directory.empty()) return;
     for (const char* name : {"extra.json", "Extra.json"}) {
       const auto candidate = directory / name;
       std::error_code error;
       if (std::filesystem::is_regular_file(candidate, error)) {
         extraPath = candidate;
-        break;
+        return;
       }
     }
-    if (!extraPath.empty()) break;
-    if (!directory.has_parent_path() || directory.parent_path() == directory) break;
-    directory = directory.parent_path();
+  };
+  if (!chart.rpeFormat) {
+    std::filesystem::path directory = chartDirectory;
+    for (int depth = 0; depth <= kExtraSearchDepth && !directory.empty(); ++depth) {
+      findIn(directory);
+      if (!extraPath.empty()) break;
+      if (!directory.has_parent_path() || directory.parent_path() == directory) break;
+      directory = directory.parent_path();
+    }
   }
   if (extraPath.empty()) return;
 
   chart.packDir = extraPath.parent_path();
-  const auto text = readFile(extraPath);
+  const auto text = chart.rpeFormat ? rpeExtraText : readFile(extraPath);
   if (text.empty()) return;
   const auto root = json::parse(text, nullptr, false);
   if (root.is_discarded() || !root.is_object()) return;
@@ -792,10 +861,21 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
   const auto bpmIt = root.find("bpm");
   const auto segments = bpmIt != root.end() ? parseBpmSegments(*bpmIt) : std::vector<BpmSegment>{};
 
-  // An embedded array, including an empty one, owns the shader timeline. Sidecar videos
-  // and resources remain available without running the same effects a second time.
+  // A Next chart evaluates its sidecar effects on the chart tempo, the same timeline the root
+  // effects use; the legacy and official sidecar keeps the pack's bpm table. Videos stay on the
+  // pack table for every dialect.
+  const bool next = chart.rpeFormat && chart.rpeDialect == game::RpeDialect::Next;
+  const game::BpmTimeline* timeline = next ? chart.bpmTimeline.get() : nullptr;
+  const auto effectSeconds = [&segments, timeline](double musicalBeat) {
+    return timeline != nullptr ? timeline->beatToSec(musicalBeat * 32.0)
+                               : beatToSeconds(segments, musicalBeat);
+  };
+
+  // An RPE chart that already carries a root effects array owns its shader list; the
+  // sidecar effects are a fallback for charts without one, matching the package import rule.
+  const bool skipSidecarEffects = chart.hasEmbeddedEffects || (chart.rpeFormat && chart.rpeHasRootEffects);
   if (const auto effectsIt = root.find("effects");
-      !chart.hasEmbeddedEffects && effectsIt != root.end() && effectsIt->is_array()) {
+      !skipSidecarEffects && effectsIt != root.end() && effectsIt->is_array()) {
     for (const auto& item : *effectsIt) {
       if (!item.is_object()) continue;
       const auto shaderIt = item.find("shader");
@@ -817,8 +897,9 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
       const json* endIt = findFirst(item, {"end", "endTime"});
       const double startBeat = startIt != nullptr ? parseBeatTriple(*startIt) : 0.0;
       const double endBeat = endIt != nullptr ? parseBeatTriple(*endIt) : startBeat;
-      effect.startTime = beatToSeconds(segments, startBeat) * lineFactor;
-      effect.endTime = beatToSeconds(segments, endBeat) * lineFactor;
+      effect.startBeat = startBeat;
+      effect.startTime = effectSeconds(startBeat) * lineFactor;
+      effect.endTime = effectSeconds(endBeat) * lineFactor;
 
       if (const auto globalIt = item.find("global");
           globalIt != item.end() && globalIt->is_boolean()) {
@@ -829,7 +910,7 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
       }
 
       if (const auto varsIt = item.find("vars"); varsIt != item.end()) {
-        readEffectVariables(*varsIt, effect, segments);
+        readEffectVariables(*varsIt, effect, segments, timeline);
       }
       for (auto& [name, variable] : effect.variables) {
         (void)name;
@@ -843,6 +924,16 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
         }
       }
       chart.prprEffects.push_back(std::move(effect));
+    }
+    // A Next sidecar shares the root effects' ordering key, so the combined list (root entries
+    // from shaderEvents/META plus these) stays sorted by order then authored start beat. The
+    // legacy and official sidecar keeps its authored append order.
+    if (next) {
+      std::stable_sort(chart.prprEffects.begin(), chart.prprEffects.end(),
+          [](const game::PrprEffect& first, const game::PrprEffect& second) {
+            return first.order != second.order ? first.order < second.order
+                                               : first.startBeat < second.startBeat;
+          });
     }
   }
 
@@ -890,7 +981,14 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
 } // namespace
 
 std::unique_ptr<game::Chart> ChartLoader::loadFromFile(const std::filesystem::path& path,
-    const std::filesystem::path& assetRoot, const std::string& songName, bool storyMode) {
+    const std::filesystem::path& assetRoot, const std::string& songName, bool storyMode,
+    game::RpeDialect dialect, const std::filesystem::path& packRoot) {
+  const auto chartDirectory = path.parent_path();
+  const auto explicitRoot = validatedRpePackRoot(path, packRoot);
+  if (!packRoot.empty() && explicitRoot.empty()) {
+    std::fprintf(stderr, "chart: pack root does not contain chart, ignored: %s\n",
+        pathToUtf8(packRoot).c_str());
+  }
   std::ifstream input(path, std::ios::binary);
   const auto utf8 = path.u8string();
   const std::string filename(utf8.begin(), utf8.end());
@@ -909,7 +1007,17 @@ std::unique_ptr<game::Chart> ChartLoader::loadFromFile(const std::filesystem::pa
     }
   }
   if (content.empty()) throw std::runtime_error("Cannot read chart: " + filename);
-  const ChartFormat format = detectFormat(content);
+  game::RpeFormatInfo rpeInfo;
+  const ChartFormat format = detectFormat(content, rpeInfo);
+  std::filesystem::path extraPath;
+  std::string extraText;
+  if (format == ChartFormat::Rpe) {
+    extraPath = rpeExtraFile(path, explicitRoot);
+    if (!extraPath.empty()) {
+      extraText = readFile(extraPath);
+      RpeChartParser::inspectSidecar(rpeInfo, extraText);
+    }
+  }
   game::Chart chart;
   switch (format) {
     case ChartFormat::Official:
@@ -918,7 +1026,7 @@ std::unique_ptr<game::Chart> ChartLoader::loadFromFile(const std::filesystem::pa
       chart = OfficialChartParser::parseParallel(std::string_view(content));
       break;
     case ChartFormat::Rpe:
-      chart = RpeChartParser::parse(content, path.parent_path());
+      chart = RpeChartParser::parse(content, path.parent_path(), dialect, rpeInfo);
       break;
     case ChartFormat::JsonObject:
       // A JSON object with none of the identifying headers binds like a plain chart: the
@@ -945,14 +1053,22 @@ std::unique_ptr<game::Chart> ChartLoader::loadFromFile(const std::filesystem::pa
   }
   // `extra.json` may relocate the pack root, so it runs after the CSV pass and its result
   // must not be overwritten afterwards.
-  applyPrprExtra(chart, path.parent_path());
+  applyPrprExtra(chart, chartDirectory, extraPath, extraText);
   // A pack's metadata may switch the attach-UI correction off; this applies for every chart
   // format, after the chart and its storyboard companions have been read.
   applyAttachUiFixFlag(chart, path);
 
-  // File-backed storyboard shaders carry their source in the pack; presets use the built-in
-  // programs, so a missing source is not an error.
-  loadShaderSources(chart, path.parent_path());
+  // RPE resources resolve once, here at load: textures and hitsounds through the media ladder,
+  // file shaders through the strict ladder, sharing one lazily built pack index. The official
+  // and level-editor formats keep their upward pack search.
+  const auto packRootResolved = explicitRoot.empty() ? chart.packDir : explicitRoot;
+  if (chart.rpeFormat) {
+    RpeResourceResolver resolver(chartDirectory, packRootResolved);
+    resolveRpeMedia(chart, resolver);
+    loadShaderSources(chart, chartDirectory, &resolver);
+  } else {
+    loadShaderSources(chart, chartDirectory, nullptr);
+  }
 
   // A level effect replaces the chart's own storyboard list when one is selected; the
   // effect table lives beside the executable, not in the chart pack. Its passes are appended

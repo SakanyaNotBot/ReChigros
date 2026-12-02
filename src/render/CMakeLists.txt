@@ -35,6 +35,9 @@ add_library(rechigros_render STATIC
   fx/PauseBackdropPass.cpp
   fx/PrprChain.cpp
   fx/RpeNoisePass.cpp
+  fx/RpeNoiseShader.cpp
+  fx/RpeNoisePadding.cpp
+  fx/RpeNoiseCompatibility.cpp
   fx/RpeNoiseMaterial.cpp
   scene/BackgroundBlur.cpp
   scene/PauseHudBlur.cpp
@@ -53,7 +56,7 @@ target_include_directories(rechigros_render PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/text")
 target_link_libraries(rechigros_render PUBLIC rechigros_core rechigros_platform rechigros_image_cache stb_headers nlohmann_json::nlohmann_json)
-if(ANDROID)
+if(ANDROID OR OHOS)
   target_link_libraries(rechigros_render PUBLIC GLESv3)
   target_compile_definitions(rechigros_render PUBLIC RECHIGROS_GLES=1)
 elseif(IOS)
@@ -65,7 +68,7 @@ else()
 endif()
 
 # Headless smoke path: loads a chart, renders offscreen frames and writes a PNG.
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OHOS)
   add_executable(rechigros_render_smoke RenderSmoke.cpp)
   target_include_directories(rechigros_render_smoke PRIVATE
     "${PROJECT_SOURCE_DIR}/include"

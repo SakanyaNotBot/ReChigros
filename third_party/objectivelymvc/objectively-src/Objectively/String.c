@@ -24,7 +24,7 @@
 #include "Config.h"
 
 #include <assert.h>
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 #include <SDL3/SDL_stdinc.h>
 #else
 #include <iconv.h>
@@ -140,8 +140,8 @@ static size_t transcode(Transcode *trans) {
   assert(trans->out);
   assert(trans->size);
 
-#if defined(__ANDROID__)
-  /* SDL supplies conversion on API 24-27, where bionic does not provide iconv. */
+#if defined(__ANDROID__) || defined(__OHOS__)
+  /* SDL supplies text conversion without requiring a platform iconv library. */
   SDL_iconv_t cd = SDL_iconv_open(NameForStringEncoding(trans->to), NameForStringEncoding(trans->from));
   assert(cd != (SDL_iconv_t) -1);
   const char *in = trans->in;

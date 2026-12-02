@@ -31,11 +31,11 @@
 #include "Hash.h"
 #include "String.h"
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 
 #include <SDL3/SDL_stdinc.h>
 
-/* Android portability: bionic has no qsort_r; SDL keeps comparator context per call. */
+/* SDL keeps comparator context per call on platforms without qsort_r. */
 static int SDLCALL _quicksort(void *data, const void *a, const void *b) {
   const Comparator comparator = *((const Comparator *) data);
   return comparator(*((const ident *) a), *((const ident *) b));

@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "ReChigros entry module",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libmain.so": "file:./src/main/cpp/types/libmain"
+  }
+}

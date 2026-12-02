@@ -29,7 +29,7 @@ void require(bool condition, const char* message) {
 bool close(double a, double b, double epsilon = 1e-5) { return std::abs(a - b) <= epsilon; }
 }
 
-int main() {
+int main() try {
   using namespace rechigros::game;
   const auto chart = rechigros::chart::RpeChartParser::parse(std::string_view{R"json(
   {
@@ -1220,6 +1220,7 @@ int main() {
      "judgeLineList":[
        {"father":-1,"eventLayers":[{"rotateEvents":[{"startTime":[0,0,1],"endTime":[1,0,1],"start":45,"end":45}]}]},
        {"father":0,"rotateWithFather":false,"skewControl":[{"x":0,"skew":0.5,"easing":1},{"x":900,"skew":0.5,"easing":1}],
+        "eventLayers":[{"speedEvents":[{"startTime":[0,0,1],"endTime":[8,0,1],"start":4.5,"end":4.5}]}],
         "notes":[
           {"type":2,"startTime":[2,0,1],"endTime":[1,0,1],"speed":1,"hitsound":"audio/cue.ogg"},
           {"type":2,"startTime":[4,0,1],"endTime":[5,0,1],"speed":-2,"hitSound":"音效/cue.wav"}
@@ -1521,11 +1522,15 @@ int main() {
     write(shaderFile, shaderSource);
     const auto chart = rechigros::chart::ChartLoader::loadFromFile(chartFile, "assets");
     require(chart != nullptr, "a chart with UTF-8 resource references loads from disk");
-    const auto textureUtf8 = textureFile.generic_u8string();
-    require(chart->judgeLineList[0]->texture == std::string(textureUtf8.begin(), textureUtf8.end()),
+    const auto texturePath = std::filesystem::u8path(chart->judgeLineList[0]->texture);
+    std::error_code textureError;
+    require(texturePath.filename() == textureFile.filename()
+            && std::filesystem::equivalent(texturePath, textureFile, textureError) && !textureError,
         "the chart texture resolves through its UTF-8 path");
-    const auto soundUtf8 = soundFile.generic_u8string();
-    require(chart->judgeLineList[0]->notes[0].hitSound == std::string(soundUtf8.begin(), soundUtf8.end()),
+    const auto soundPath = std::filesystem::u8path(chart->judgeLineList[0]->notes[0].hitSound);
+    std::error_code soundError;
+    require(soundPath.filename() == soundFile.filename()
+            && std::filesystem::equivalent(soundPath, soundFile, soundError) && !soundError,
         "the hit sound resolves through its UTF-8 path");
     require(chart->prprShaderSources.contains("着色器/特效.glsl")
         && chart->prprShaderSources.at("着色器/特效.glsl") == shaderSource,
@@ -1685,6 +1690,80 @@ int main() {
         "duplicate noise keys retain the JSON parser's last-value selection");
   }
 
+  // --- custom animation curves --------------------------------------------
+  {
+    const auto curveChart = rechigros::chart::RpeChartParser::parse(std::string_view{R"json(
+    {"META":{"RPEVersion":250},"BPMList":[{"bpm":60,"startTime":[0,0,1]}],
+     "judgeLineList":[{"eventLayers":[{
+       "alphaEvents":[{"startTime":[0,0,1],"endTime":[4,0,1],"start":255,"end":255}],
+       "rotateEvents":[{"startTime":[0,0,1],"endTime":[2,0,1],"start":10,"end":20,
+         "customEasing":{"curve":{"version":1,"nodes":[
+           {"x":0,"y":0,"mode":"hold"},{"x":0.5,"y":2,"mode":"linear"},{"x":1,"y":1,"mode":"linear"}]}}}],
+       "speedEvents":[{"startTime":[0,0,1],"endTime":[1,0,1],"start":0,"end":2,
+         "customEasing":{"curve":{"version":1,"nodes":[
+           {"x":0,"y":0,"mode":"linear"},{"x":1,"y":1,"mode":"linear"}]}}}]
+     }]}]})json"});
+    auto& curveLine = *curveChart.judgeLineList[0];
+    require(close(curveLine.fillState(0.5, 1.5F).rotateDeg, 10.0),
+        "custom curve hold segment keeps the start value");
+    require(close(curveLine.fillState(1.0, 1.5F).rotateDeg, 30.0),
+        "custom curve overshoots at the hold/linear boundary");
+    require(close(curveLine.fillState(1.5, 1.5F).rotateDeg, 25.0),
+        "custom curve linear segment interpolates the overshoot back");
+    require(close(curveLine.fillState(2.0, 1.5F).rotateDeg, 20.0),
+        "custom curve reaches the authored end value");
+    require(close(curveLine.fillState(1.0, 1.5F).floorPosition, (2.0 / 4.5) * 0.5 * 32.0),
+        "custom curve speed integrates the exact curve area");
+  }
+  {
+    const auto cameraChart = rechigros::chart::RpeChartParser::parse(std::string_view{R"json(
+    {"META":{"RPEVersion":240},"BPMList":[{"bpm":60,"startTime":[0,0,1]}],
+     "globalEvents":{"version":1,"types":{
+       "spatial-camera/position":{"columns":{
+         "x":{"events":[{"startTime":[0,0,1],"endTime":[2,0,1],"start":0,"end":200}]}
+       }}
+     }},"judgeLineList":[]})json"});
+    require(cameraChart.rpeCamera.available(),
+        "camera events without optional easing fields parse safely");
+    require(close(cameraChart.rpeCamera.sample(1.0).x, 100.0),
+        "camera optional easing fields default to linear interpolation");
+  }
+
+  // --- trajectory domain / offsets / inst ---------------------------------
+  {
+    const auto trajChart = rechigros::chart::RpeChartParser::parse(std::string_view{R"json(
+    {"META":{"RPEVersion":210},"BPMList":[{"bpm":60,"startTime":[0,0,1]}],
+     "judgeLineList":[{"eventLayers":[{
+       "alphaEvents":[{"startTime":[0,0,1],"endTime":[8,0,1],"start":255,"end":255}],
+       "moveXEvents":[{"startTime":[2,0,1],"endTime":[4,0,1],"start":-999,"end":999,
+         "trajectory":{"version":1,"segments":4,
+           "options":{"xExpression":"100*t","yExpression":"0"},
+           "domain":[0.25,0.75],"offsets":{"x":[4,8]}}}]
+     }]}]})json"});
+    auto& trajLine = *trajChart.judgeLineList[0];
+    const auto xAt = [&trajLine](double t) { return (trajLine.fillState(t, 1.5F).xNorm - 0.5) * 1350.0; };
+    require(close(xAt(0.0), 30.0, 1e-3), "trajectory holds its domain-mapped first value before the event");
+    require(close(xAt(2.0), 30.0, 1e-3), "trajectory starts at the cropped domain value");
+    require(close(xAt(3.0), 56.0, 1e-3), "trajectory applies per-axis offsets over the cropped domain");
+    require(close(xAt(4.0), 82.0, 1e-3), "trajectory ends at the cropped domain value");
+    require(close(xAt(10.0), 82.0, 1e-3), "trajectory holds its last value after the event");
+  }
+  // --- negative beats extrapolate before the first BPM point --------------
+  {
+    const auto negChart = rechigros::chart::RpeChartParser::parse(std::string_view{R"json(
+    {"META":{"RPEVersion":160},"BPMList":[{"bpm":60,"startTime":[0,0,1]}],
+     "judgeLineList":[{"eventLayers":[{
+       "alphaEvents":[{"startTime":[-2,0,1],"endTime":[2,0,1],"start":255,"end":255}],
+       "moveXEvents":[{"startTime":[-2,0,1],"endTime":[0,0,1],"start":0,"end":100}]
+     }]}]})json"});
+    auto& negLine = *negChart.judgeLineList[0];
+    require(close((negLine.fillState(-1.0, 1.5F).xNorm - 0.5) * 1350.0, 50.0, 1e-3),
+        "negative-beat events interpolate on the extrapolated tempo timeline");
+  }
+
   std::cout << "All ReChigros chart parser tests passed\n";
   return 0;
+} catch (const std::exception& error) {
+  std::cerr << "FAIL: parser test exception: " << error.what() << '\n';
+  return 1;
 }

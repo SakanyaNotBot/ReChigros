@@ -38,6 +38,7 @@ platform/ios/DerivedData/
 *.apk
 *.aab
 *.ipa
+*.hap
 *.exe
 *.dll
 *.so

@@ -20,6 +20,11 @@ option(RECHIGROS_BUILD_TESTS "Build core regression tests" ON)
 option(RECHIGROS_USE_SYSTEM_SDL "Use an installed SDL3 package" OFF)
 option(RECHIGROS_ENABLE_ASAN "Enable AddressSanitizer in supported toolchains" OFF)
 option(RECHIGROS_ENABLE_LTO "Enable interprocedural optimisation for release builds" ON)
+# A HarmonyOS package contains only the application: the tests and the desktop diagnostics
+# need a host shell and a desktop GL context, and hvigor drives the native build itself.
+if(OHOS)
+  set(RECHIGROS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+endif()
 # The interface framework is GNU C and cannot be compiled by MSVC's C front end. On a
 # Windows host this points at a clang that can, and the framework's three libraries are
 # built from it as static archives.
@@ -47,7 +52,7 @@ add_subdirectory(src/core)
 add_subdirectory(src/chart)
 if(RECHIGROS_BUILD_APP)
   # The framework uses GNU C. Windows builds use clang COFF objects beside MSVC C++;
-  # Android supplies its missing contextual sort and text conversion through SDL.
+  # Android and HarmonyOS use SDL for contextual sort and text conversion.
   option(RECHIGROS_WITH_OMVC "Build the ObjectivelyMVC interface framework" ON)
   if(NOT RECHIGROS_WITH_OMVC)
     message(FATAL_ERROR "Application builds require ObjectivelyMVC. Core-only builds can use RECHIGROS_BUILD_APP=OFF.")
@@ -58,13 +63,13 @@ if(RECHIGROS_BUILD_APP)
   add_subdirectory(src/render)
   add_subdirectory(src/app)
   # Developer diagnostics that need a desktop GL context; the packaged platforms skip them.
-  if(NOT ANDROID AND NOT IOS)
+  if(NOT ANDROID AND NOT IOS AND NOT OHOS)
     add_subdirectory(src/tools)
   endif()
 endif()
 
 if(RECHIGROS_BUILD_TESTS)
-  if(NOT ANDROID AND NOT IOS)
+  if(NOT ANDROID AND NOT IOS AND NOT OHOS)
     enable_testing()
   endif()
   add_subdirectory(tests)

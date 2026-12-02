@@ -78,6 +78,7 @@ bool buildAdhocSetup(AppContext& context, const std::filesystem::path& chartFile
   context.play = PlaySetup{};
   context.play.chartId.clear();
   context.play.chartFile = chartFile;
+  context.play.chartRoot = directory;
   context.play.musicFile = resolveInside(directory, info.music);
   if (context.play.musicFile.empty()) {
     context.play.musicFile = findSidecarMusicFile(directory);
@@ -90,6 +91,9 @@ bool buildAdhocSetup(AppContext& context, const std::filesystem::path& chartFile
   context.play.songName = info.name;
   context.play.difficulty = buildDifficultyLabel(info, chartFile);
   context.play.chartOffsetMs = info.hasChartOffset ? info.chartOffsetMs : 0;
+  context.play.rpeDialect = game::rpeDialectFromName(info.rpeDialect);
+  context.play.useAttachUiFix = info.useAttachUiFix;
+  context.play.hasUseAttachUiFix = info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.autoplay = context.settings.autoplay;
   context.play.challenge = context.settings.challengeMode;
@@ -196,6 +200,7 @@ void notify(AppContext& context, std::string message) {
 }
 
 void navigateTo(AppContext& context, Screen screen) {
+  if (context.screen == Screen::Detail && screen != Screen::Detail) closeDetailSettings();
   if (context.screen == Screen::Settings) commitSettings(context);
   if (context.screen != screen) {
     if (context.screen == Screen::Settings) leaveSettingsScreen();
@@ -246,9 +251,13 @@ bool prepareRenderChart(AppContext& context, std::string& error) {
   context.play.songName = record->songName;
   context.play.difficulty = record->difficulty;
   context.play.chartFile = record->chartFile;
+  context.play.chartRoot = record->rootDir;
   context.play.musicFile = record->musicFile;
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
+  context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
+  context.play.useAttachUiFix = record->info.useAttachUiFix;
+  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.autoplay = true;
   context.play.practice = false;
@@ -303,9 +312,13 @@ void startChart(AppContext& context, bool practice) {
   context.play.songName = record->songName;
   context.play.difficulty = record->difficulty;
   context.play.chartFile = record->chartFile;
+  context.play.chartRoot = record->rootDir;
   context.play.musicFile = record->musicFile;
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
+  context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
+  context.play.useAttachUiFix = record->info.useAttachUiFix;
+  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.practice = practice;
   context.play.autoplay = context.settings.autoplay;
@@ -340,9 +353,13 @@ void startChartWithLoading(AppContext& context, bool practice) {
   context.play.songName = record->songName;
   context.play.difficulty = record->difficulty;
   context.play.chartFile = record->chartFile;
+  context.play.chartRoot = record->rootDir;
   context.play.musicFile = record->musicFile;
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
+  context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
+  context.play.useAttachUiFix = record->info.useAttachUiFix;
+  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.practice = practice;
   context.play.autoplay = context.settings.autoplay;
@@ -385,11 +402,15 @@ void startSavedReplay(AppContext& context, const std::string& replayId) {
   context.play.songName = record->songName;
   context.play.difficulty = record->difficulty;
   context.play.chartFile = record->chartFile;
+  context.play.chartRoot = record->rootDir;
   context.play.musicFile = record->musicFile;
   context.play.bgFile = record->bgFile;
   // Playback uses the viewer's own settings, exactly like startAdhocReplay: the modes stored
   // in the replay are display-only.
   context.play.chartOffsetMs = record->chartOffsetMs;
+  context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
+  context.play.useAttachUiFix = record->info.useAttachUiFix;
+  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.musicSpeed = context.settings.musicSpeed;
   context.play.scrollSpeed = context.settings.scrollSpeed;

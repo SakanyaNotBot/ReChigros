@@ -6,6 +6,7 @@
       desktop    Host-native SDL application (Ninja + MSVC on Windows).
       core       Cross-compiled static core library, no application or tests.
       android    Gradle application package.
+      harmonyos  HarmonyOS HAP package (hvigor + OpenHarmony SDK).
       ios        Xcode project generation (macOS only).
       all        Every target that the current host can produce.
       clean      Delete build/.
@@ -15,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('desktop', 'core', 'android', 'ios', 'all', 'clean')]
+    [ValidateSet('desktop', 'core', 'android', 'harmonyos', 'ios', 'all', 'clean')]
     [string]$Target = 'desktop',
 
     [ValidateSet('Debug', 'Release', 'RelWithDebInfo', 'MinSizeRel')]
@@ -615,6 +616,85 @@ function Build-Android {
     if (-not $apk) { throw "Gradle reported success but no package was produced in $apkDirectory" }
 }
 
+function Find-HarmonyOSToolchain {
+    foreach ($candidate in @($env:DEVECO_SDK_HOME, 'E:\HarmonyOS\command-line-tools\sdk')) {
+        if (-not $candidate) { continue }
+        $tools = Split-Path -Parent $candidate
+        $hvigor = Join-Path $tools 'bin\hvigorw.bat'
+        $ohpm = Join-Path $tools 'bin\ohpm.bat'
+        if (Test-Path -LiteralPath $hvigor) {
+            return [pscustomobject]@{ Tools = $tools; Sdk = $candidate; Hvigor = $hvigor; Ohpm = $ohpm }
+        }
+    }
+    return $null
+}
+
+function Sync-HarmonyOSAssets {
+    # The package reads its artwork through SDL's rawfile layer, which resolves relative names
+    # below resources/rawfile. The copy is generated, so it stays out of the repository.
+    $rawfile = Join-Path $Root 'platform\harmonyos\entry\src\main\resources\rawfile'
+    $target = Join-Path $rawfile 'assets'
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $rawfile | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Root 'assets') -Destination $rawfile -Recurse -Force
+    if (-not (Test-Path -LiteralPath (Join-Path $target 'res'))) {
+        throw "Copying assets into $target did not produce the expected layout."
+    }
+    Write-Info "Assets: $target"
+}
+
+function Build-HarmonyOS {
+    Write-Step "HarmonyOS $Configuration"
+
+    $toolchain = Find-HarmonyOSToolchain
+    if (-not $toolchain) {
+        throw 'The HarmonyOS command-line tools were not found. Set DEVECO_SDK_HOME.'
+    }
+    $env:DEVECO_SDK_HOME = $toolchain.Sdk
+    Write-Info "SDK:   $($toolchain.Sdk)"
+    Write-Info "Tools: $($toolchain.Tools)"
+
+    Sync-HarmonyOSAssets
+
+    $projectDirectory = Join-Path $Root 'platform\harmonyos'
+    $buildMode = if ($Configuration -eq 'Debug') { 'debug' } else { 'release' }
+    $arguments = @(
+        '--mode', 'module',
+        '-p', 'product=default',
+        '-p', 'module=entry@default',
+        '-p', "buildMode=$buildMode",
+        'assembleHap',
+        '--no-daemon'
+    )
+    $logDirectory = Get-BuildDirectory 'harmonyos-logs'
+    Push-Location -LiteralPath $projectDirectory
+    try {
+        # The only package dependency is the local NAPI type declaration for libmain.so, so
+        # this resolves without contacting a registry. It still has to run before ArkTS
+        # compiles, which is why a fresh clone does not need a manual ohpm step.
+        if (Test-Path -LiteralPath $toolchain.Ohpm) {
+            Invoke-ToolChecked -FilePath $toolchain.Ohpm -ArgumentList @('install', '--all') `
+                -LogPath (Get-LogPath $logDirectory 'ohpm') -Activity 'ohpm' | Out-Null
+        }
+        $result = Invoke-Tool -FilePath $toolchain.Hvigor -ArgumentList $arguments `
+            -LogPath (Get-LogPath $logDirectory "hvigor-$buildMode") -Activity 'hvigor'
+    }
+    finally {
+        Pop-Location
+    }
+
+    $outputDirectory = Join-Path $projectDirectory 'entry\build\default\outputs\default'
+    $hap = Get-ChildItem -LiteralPath $outputDirectory -Filter '*.hap' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($hap) { Write-Info "Package: $($hap.FullName) ($([math]::Round($hap.Length / 1MB, 1)) MB)" }
+
+    if ($result.ExitCode -ne 0) {
+        Write-Failure -Message "hvigor failed with exit code $($result.ExitCode)." -LogPath $result.LogPath -Tail $result.Tail
+        throw "HarmonyOS build failed with exit code $($result.ExitCode)."
+    }
+    if (-not $hap) { throw "hvigor reported success but no HAP was produced in $outputDirectory" }
+}
+
 function Build-Ios {
     Write-Step "iOS $Configuration"
 
@@ -660,6 +740,21 @@ function Invoke-Clean {
         Remove-Item -LiteralPath $androidCxx -Recurse -Force
         Write-Info "Removed $androidCxx"
     }
+    $harmonyBuild = Join-Path $Root 'platform\harmonyos\entry\build'
+    if (Test-Path -LiteralPath $harmonyBuild) {
+        Remove-Item -LiteralPath $harmonyBuild -Recurse -Force
+        Write-Info "Removed $harmonyBuild"
+    }
+    $harmonyState = Join-Path $Root 'platform\harmonyos\.hvigor'
+    if (Test-Path -LiteralPath $harmonyState) {
+        Remove-Item -LiteralPath $harmonyState -Recurse -Force
+        Write-Info "Removed $harmonyState"
+    }
+    $harmonyCxx = Join-Path $Root 'platform\harmonyos\entry\.cxx'
+    if (Test-Path -LiteralPath $harmonyCxx) {
+        Remove-Item -LiteralPath $harmonyCxx -Recurse -Force
+        Write-Info "Removed $harmonyCxx"
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -704,6 +799,7 @@ if ($needsNative) {
 if ($needsDesktop) { Build-Desktop }
 if ($needsCore) { Build-Core }
 if (($Target -eq 'android') -or ($Target -eq 'all')) { Build-Android }
+if (($Target -eq 'harmonyos') -or ($Target -eq 'all')) { Build-HarmonyOS }
 if (($Target -eq 'ios') -or ($Target -eq 'all' -and $IsMacOSHost)) { Build-Ios }
 
 Write-Host ''

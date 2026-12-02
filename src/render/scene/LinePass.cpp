@@ -61,6 +61,7 @@ void evaluateLines(const game::Chart& chart, const StageLayout& layout, double c
     frame.anchorY = state.anchorY;
     frame.gifPosition = state.gifPosition;
     frame.inclineSinr = state.inclineSinr;
+    frame.inclineRadians = state.inclineRadians;
     frame.bpm = line.bpm > 0.0 ? line.bpm : 120.0;
     frame.floorPosition = state.floorPosition;
 

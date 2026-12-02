@@ -36,6 +36,8 @@ void drawLibraryScreen(AppContext& context);
 void leaveLibraryScreen();
 [[nodiscard]] int libraryScrollPosition();
 void drawDetailScreen(AppContext& context);
+// Discards the open per-chart settings draft; returns true when it consumed a close action.
+bool closeDetailSettings();
 void drawSettingsScreen(AppContext& context);
 void leaveSettingsScreen();
 [[nodiscard]] float settingsScrollPosition(int tab);

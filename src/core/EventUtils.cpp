@@ -2,6 +2,7 @@
 
 #include "rechigros/game/Easing.hpp"
 #include "rechigros/game/JudgeLine.hpp"
+#include "rechigros/game/RpeAnimationCurve.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,34 @@ bool laterGifEventStarted(double time, const std::vector<GifEvent>& events, std:
   return index + 1 < events.size() && eventStarted(time, events[index + 1].startTime);
 }
 
+// Value a track holds outside an event. A custom curve advances the raw source endpoint
+// by the curve value at the cropped domain edge; an ordinary event keeps its endpoint.
+double heldStart(const EasingSpec& spec, double start, double end) noexcept {
+  if (spec.customCurve) {
+    return start + (end - start) * spec.customCurve->value(spec.customDomainLeft);
+  }
+  return start;
+}
+
+double heldEnd(const EasingSpec& spec, double start, double end) noexcept {
+  if (spec.customCurve) {
+    return start + (end - start) * spec.customCurve->value(spec.customDomainRight);
+  }
+  return end;
+}
+
+double resolvedEnd(double start, double end) noexcept {
+  return std::isfinite(end) ? end : start;
+}
+
+double speedHeldStart(const SpeedEvent& event) noexcept {
+  return heldStart(event, event.value, resolvedEnd(event.value, event.endValue));
+}
+
+double speedHeldEnd(const SpeedEvent& event) noexcept {
+  return heldEnd(event, event.value, resolvedEnd(event.value, event.endValue));
+}
+
 // Returns the index of the last event whose start time has been reached, or -1.
 int findEvent(double time, const std::vector<LineEvent>& events) {
   int found = -1;
@@ -71,10 +100,7 @@ double evaluateLineEvent(double time, const LineEvent& event, double last) noexc
   const double duration = event.endTime - event.startTime;
   const double progress = duration <= 1e-9 ? 1.0 : (time - event.startTime) / duration;
   if (event.trajectory) {
-    const auto value = event.trajectory->sample(progress);
-    if (event.trajectoryAxis == 1) return value.y * event.trajectoryScale;
-    if (event.trajectoryAxis == 2) return value.rotation * event.trajectoryScale;
-    return value.x * event.trajectoryScale;
+    return rpeTrajectoryAxisValue(event, progress);
   }
   const double start = std::isfinite(event.start) ? event.start : last;
   const double end = std::isfinite(event.end) ? event.end : start;
@@ -84,6 +110,10 @@ double evaluateLineEvent(double time, const LineEvent& event, double last) noexc
 double applyEasingImpl(double progress, const EasingSpec& event) noexcept {
   if (!std::isfinite(progress)) return 0.0;
   auto p = Easing::clamp01(progress);
+  if (event.customCurve) {
+    return event.customCurve->value(event.customDomainLeft
+        + (event.customDomainRight - event.customDomainLeft) * p);
+  }
   if (event.bezier && (hasBezierLut(event) || hasBezierPoints(event))) {
     if (hasBezierPoints(event)) return Easing::cubicBezierYForX(p, event.bezierPoints[0],
         event.bezierPoints[1], event.bezierPoints[2], event.bezierPoints[3]);
@@ -101,10 +131,14 @@ double applyEasingImpl(double progress, const EasingSpec& event) noexcept {
   return Easing::clampedTween(tweenId, p, left, right);
 }
 
-double applyRawRpeEasingImpl(double progress, const EasingSpec& event) noexcept {
+double applyRawRpeEasingImpl(double progress, const EasingSpec& event, bool ignoreBezier = false) noexcept {
   if (!std::isfinite(progress)) return 0.0;
   const auto p = Easing::clamp01(progress);
-  if (event.bezier && (hasBezierLut(event) || hasBezierPoints(event))) {
+  if (event.customCurve) {
+    return event.customCurve->value(event.customDomainLeft
+        + (event.customDomainRight - event.customDomainLeft) * p);
+  }
+  if (!ignoreBezier && event.bezier && (hasBezierLut(event) || hasBezierPoints(event))) {
     if (hasBezierPoints(event)) return Easing::cubicBezierYForX(p, event.bezierPoints[0],
         event.bezierPoints[1], event.bezierPoints[2], event.bezierPoints[3]);
     return Easing::lookupBezierLut(event.bezierLut, p);
@@ -119,6 +153,18 @@ double applyRawRpeEasingImpl(double progress, const EasingSpec& event) noexcept 
   }
   if (std::abs(left - right) < 1e-12) return p;
   return Easing::clampedTween(tweenId, p, left, right);
+}
+
+double sampledSpeedEasingIntegral(const SpeedEvent& event, double progress) noexcept {
+  constexpr int steps = 20;
+  const double step = Easing::clamp01(progress) / steps;
+  if (!(step > 0.0)) return 0.0;
+  double sum = 0.0;
+  for (int index = 0; index <= steps; ++index) {
+    const double weight = index == 0 || index == steps ? 1.0 : index % 2 != 0 ? 4.0 : 2.0;
+    sum += weight * applyRawRpeEasingImpl(index * step, event, event.ignoreSpeedBezier);
+  }
+  return sum * step / 3.0;
 }
 
 double integrateBezierEasing(SpeedEvent& event, double progress) {
@@ -168,7 +214,20 @@ double computeFpInEvent(SpeedEvent& event, double time) {
   const double v0 = event.value;
   const double v1 = std::isfinite(event.endValue) ? event.endValue : event.value;
 
+  if (event.customCurve) {
+    const double a = event.customDomainLeft;
+    const double b = event.customDomainRight;
+    const double mapped = a + (b - a) * p;
+    const double normalized = v0 * p
+        + (v1 - v0) * event.customCurve->integral(a, mapped) / (b - a);
+    return event.floorPosition + normalized * duration;
+  }
+
   if (event.type == 0 || std::abs(v0 - v1) < 1e-6) return event.floorPosition + v0 * elapsed;
+  if (event.sampledIntegral && (event.isBezier || event.type > 1)) {
+    const double integral = sampledSpeedEasingIntegral(event, p);
+    return event.floorPosition + (v0 * p + (v1 - v0) * integral) * duration;
+  }
 
   if (event.speedK == 0.0 && event.speedB == 0.0) {
     const double acceleration = (v1 - v0) / duration;
@@ -198,13 +257,14 @@ double computeFpForCumulative(SpeedEvent& event, double time) {
   const double start = event.startTime;
   double end = event.endTime;
   if (!std::isfinite(end)) end = start;
-  if (std::isfinite(start) && time < start) return event.floorPosition + event.value * (time - start);
+  if (std::isfinite(start) && time < start) {
+    return event.floorPosition + speedHeldStart(event) * (time - start);
+  }
   if (time <= end) return computeFpInEvent(event, time);
-  const double v1 = std::isfinite(event.endValue) ? event.endValue : event.value;
   const double fpEnd = computeFpInEvent(event, end);
   double elapsed = time - end;
   if (elapsed < 0.0) elapsed = 0.0;
-  return fpEnd + v1 * elapsed;
+  return fpEnd + speedHeldEnd(event) * elapsed;
 }
 
 std::string replaceAll(const std::string& source, const std::string& from, const std::string& to) {
@@ -245,6 +305,19 @@ std::string formatThreeDecimals(double value) {
 std::string formatInteger(double value) { return std::to_string(static_cast<long long>(value)); }
 } // namespace
 
+double rpeTrajectoryAxisValue(const LineEvent& event, double progress) noexcept {
+  if (!event.trajectory) return 0.0;
+  const double unit = event.trajectoryDomainLeft
+      + (event.trajectoryDomainRight - event.trajectoryDomainLeft)
+          * (event.trajectoryInst ? 0.0 : Easing::clamp01(progress));
+  const auto sample = event.trajectory->sample(unit);
+  const double axisValue = event.trajectoryAxis == 1 ? sample.y
+      : event.trajectoryAxis == 2 ? sample.rotation : sample.x;
+  const double offset = event.trajectoryOffsetStart
+      + (event.trajectoryOffsetEnd - event.trajectoryOffsetStart) * unit;
+  return (axisValue + offset) * event.trajectoryScale;
+}
+
 double lerp(double a, double b, double progress) noexcept { return a + (b - a) * progress; }
 
 double applyEasing(double progress, const EasingSpec& event) noexcept {
@@ -265,17 +338,20 @@ double getEventVal(double time, const std::vector<LineEvent>& events) noexcept {
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterLineEventStarted(time, events, i)) {
-      const double b = std::isfinite(event.end) ? event.end : event.start;
+      const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
       if (std::isfinite(b)) { last = b; hasLast = true; }
       continue;
     }
     if (containsEventTime(time, start, end, i == events.size() - 1)) {
       return evaluateLineEvent(time, event, last);
     }
-    const double b = std::isfinite(event.end) ? event.end : event.start;
+    const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
     if (std::isfinite(b)) { last = b; hasLast = true; }
   }
-  return hasLast ? last : 0.0;
+  if (hasLast) return last;
+  const auto& front = events.front();
+  return front.customCurve
+      ? heldStart(front, front.start, resolvedEnd(front.start, front.end)) : 0.0;
 }
 
 double getEventVal(double time, const std::vector<LineEvent>& events, EventCursor& cursor) noexcept {
@@ -301,7 +377,7 @@ double getEventVal(double time, const std::vector<LineEvent>& events, EventCurso
   bool hasLast = false;
   if (index > 0) {
     const auto& previous = events[static_cast<std::size_t>(index) - 1];
-    const double b = std::isfinite(previous.end) ? previous.end : previous.start;
+    const double b = heldEnd(previous, previous.start, resolvedEnd(previous.start, previous.end));
     if (std::isfinite(b)) { last = b; hasLast = true; }
   }
   for (int i = index; i < size; ++i) {
@@ -311,17 +387,20 @@ double getEventVal(double time, const std::vector<LineEvent>& events, EventCurso
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterLineEventStarted(time, events, static_cast<std::size_t>(i))) {
-      const double b = std::isfinite(event.end) ? event.end : event.start;
+      const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
       if (std::isfinite(b)) { last = b; hasLast = true; }
       continue;
     }
     if (containsEventTime(time, start, end, i == size - 1)) {
       return evaluateLineEvent(time, event, last);
     }
-    const double b = std::isfinite(event.end) ? event.end : event.start;
+    const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
     if (std::isfinite(b)) { last = b; hasLast = true; }
   }
-  return hasLast ? last : 0.0;
+  if (hasLast) return last;
+  const auto& front = events.front();
+  return front.customCurve
+      ? heldStart(front, front.start, resolvedEnd(front.start, front.end)) : 0.0;
 }
 
 double getMoveEventVal1(double time, const std::vector<MoveEvent>& events) noexcept {
@@ -334,7 +413,7 @@ double getMoveEventVal1(double time, const std::vector<MoveEvent>& events) noexc
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterMoveEventStarted(time, events, i)) {
-      const double b = std::isfinite(event.end) ? event.end : event.start;
+      const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
       if (std::isfinite(b)) last = b;
       continue;
     }
@@ -342,10 +421,10 @@ double getMoveEventVal1(double time, const std::vector<MoveEvent>& events) noexc
       const double a = std::isfinite(event.start) ? event.start : last;
       const double b = std::isfinite(event.end) ? event.end : a;
       const double duration = end - start;
-      if (duration <= 1e-9) return b;
+      if (duration <= 1e-9) return heldEnd(event, a, b);
       return lerp(a, b, applyEasingImpl((time - start) / duration, event));
     }
-    const double b = std::isfinite(event.end) ? event.end : event.start;
+    const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
     if (std::isfinite(b)) last = b;
   }
   return last;
@@ -371,7 +450,7 @@ double getMoveEventVal1(double time, const std::vector<MoveEvent>& events, Event
   double last = NAN_VALUE;
   if (index > 0) {
     const auto& previous = events[static_cast<std::size_t>(index) - 1];
-    const double b = std::isfinite(previous.end) ? previous.end : previous.start;
+    const double b = heldEnd(previous, previous.start, resolvedEnd(previous.start, previous.end));
     if (std::isfinite(b)) last = b;
   }
   for (int i = index; i < size; ++i) {
@@ -381,7 +460,7 @@ double getMoveEventVal1(double time, const std::vector<MoveEvent>& events, Event
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterMoveEventStarted(time, events, static_cast<std::size_t>(i))) {
-      const double b = std::isfinite(event.end) ? event.end : event.start;
+      const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
       if (std::isfinite(b)) last = b;
       continue;
     }
@@ -389,10 +468,10 @@ double getMoveEventVal1(double time, const std::vector<MoveEvent>& events, Event
       const double a = std::isfinite(event.start) ? event.start : last;
       const double b = std::isfinite(event.end) ? event.end : a;
       const double duration = end - start;
-      if (duration <= 1e-9) return b;
+      if (duration <= 1e-9) return heldEnd(event, a, b);
       return lerp(a, b, applyEasingImpl((time - start) / duration, event));
     }
-    const double b = std::isfinite(event.end) ? event.end : event.start;
+    const double b = heldEnd(event, event.start, resolvedEnd(event.start, event.end));
     if (std::isfinite(b)) last = b;
   }
   return last;
@@ -408,7 +487,7 @@ double getMoveEventVal2(double time, const std::vector<MoveEvent>& events) noexc
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterMoveEventStarted(time, events, i)) {
-      const double b = std::isfinite(event.end2) ? event.end2 : event.start2;
+      const double b = heldEnd(event, event.start2, resolvedEnd(event.start2, event.end2));
       if (std::isfinite(b)) last = b;
       continue;
     }
@@ -416,10 +495,10 @@ double getMoveEventVal2(double time, const std::vector<MoveEvent>& events) noexc
       const double a = std::isfinite(event.start2) ? event.start2 : last;
       const double b = std::isfinite(event.end2) ? event.end2 : a;
       const double duration = end - start;
-      if (duration <= 1e-9) return b;
+      if (duration <= 1e-9) return heldEnd(event, a, b);
       return lerp(a, b, applyEasingImpl((time - start) / duration, event));
     }
-    const double b = std::isfinite(event.end2) ? event.end2 : event.start2;
+    const double b = heldEnd(event, event.start2, resolvedEnd(event.start2, event.end2));
     if (std::isfinite(b)) last = b;
   }
   return last;
@@ -445,7 +524,7 @@ double getMoveEventVal2(double time, const std::vector<MoveEvent>& events, Event
   double last = NAN_VALUE;
   if (index > 0) {
     const auto& previous = events[static_cast<std::size_t>(index) - 1];
-    const double b = std::isfinite(previous.end2) ? previous.end2 : previous.start2;
+    const double b = heldEnd(previous, previous.start2, resolvedEnd(previous.start2, previous.end2));
     if (std::isfinite(b)) last = b;
   }
   for (int i = index; i < size; ++i) {
@@ -455,7 +534,7 @@ double getMoveEventVal2(double time, const std::vector<MoveEvent>& events, Event
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterMoveEventStarted(time, events, static_cast<std::size_t>(i))) {
-      const double b = std::isfinite(event.end2) ? event.end2 : event.start2;
+      const double b = heldEnd(event, event.start2, resolvedEnd(event.start2, event.end2));
       if (std::isfinite(b)) last = b;
       continue;
     }
@@ -463,10 +542,10 @@ double getMoveEventVal2(double time, const std::vector<MoveEvent>& events, Event
       const double a = std::isfinite(event.start2) ? event.start2 : last;
       const double b = std::isfinite(event.end2) ? event.end2 : a;
       const double duration = end - start;
-      if (duration <= 1e-9) return b;
+      if (duration <= 1e-9) return heldEnd(event, a, b);
       return lerp(a, b, applyEasingImpl((time - start) / duration, event));
     }
-    const double b = std::isfinite(event.end2) ? event.end2 : event.start2;
+    const double b = heldEnd(event, event.start2, resolvedEnd(event.start2, event.end2));
     if (std::isfinite(b)) last = b;
   }
   return last;
@@ -476,7 +555,10 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, EventCursor
     std::array<float, 3>& out) noexcept {
   if (events.empty()) return false;
   if (time < events.front().startTime) {
-    out = {events.front().startR, events.front().startG, events.front().startB};
+    const auto& first = events.front();
+    out = {static_cast<float>(heldStart(first, first.startR, first.endR)),
+        static_cast<float>(heldStart(first, first.startG, first.endG)),
+        static_cast<float>(heldStart(first, first.startB, first.endB))};
     return true;
   }
   const auto size = static_cast<int>(events.size());
@@ -501,9 +583,9 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, EventCursor
   float lastB = 0.0F;
   if (index > 0) {
     const auto& previous = events[static_cast<std::size_t>(index) - 1];
-    lastR = previous.endR;
-    lastG = previous.endG;
-    lastB = previous.endB;
+    lastR = static_cast<float>(heldEnd(previous, previous.startR, previous.endR));
+    lastG = static_cast<float>(heldEnd(previous, previous.startG, previous.endG));
+    lastB = static_cast<float>(heldEnd(previous, previous.startB, previous.endB));
     hasLast = true;
   }
   for (int i = index; i < size; ++i) {
@@ -513,14 +595,14 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, EventCursor
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterColorEventStarted(time, events, static_cast<std::size_t>(i))) {
-      lastR = event.endR; lastG = event.endG; lastB = event.endB;
+      lastR = static_cast<float>(heldEnd(event, event.startR, event.endR)); lastG = static_cast<float>(heldEnd(event, event.startG, event.endG)); lastB = static_cast<float>(heldEnd(event, event.startB, event.endB));
       hasLast = true;
       continue;
     }
     if (containsEventTime(time, start, end, i == size - 1)) {
       const double duration = end - start;
       if (duration <= 1e-9) {
-        out[0] = event.endR; out[1] = event.endG; out[2] = event.endB;
+        out[0] = static_cast<float>(heldEnd(event, event.startR, event.endR)); out[1] = static_cast<float>(heldEnd(event, event.startG, event.endG)); out[2] = static_cast<float>(heldEnd(event, event.startB, event.endB));
       } else {
         const double p = applyEasingImpl((time - start) / duration, event);
         out[0] = static_cast<float>(lerp(event.startR, event.endR, p));
@@ -529,7 +611,7 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, EventCursor
       }
       return true;
     }
-    lastR = event.endR; lastG = event.endG; lastB = event.endB;
+    lastR = static_cast<float>(heldEnd(event, event.startR, event.endR)); lastG = static_cast<float>(heldEnd(event, event.startG, event.endG)); lastB = static_cast<float>(heldEnd(event, event.startB, event.endB));
     hasLast = true;
   }
   if (!hasLast) return false;
@@ -540,7 +622,10 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, EventCursor
 bool getColorVal(double time, const std::vector<ColorEvent>& events, std::array<float, 3>& out) noexcept {
   if (events.empty()) return false;
   if (time < events.front().startTime) {
-    out = {events.front().startR, events.front().startG, events.front().startB};
+    const auto& first = events.front();
+    out = {static_cast<float>(heldStart(first, first.startR, first.endR)),
+        static_cast<float>(heldStart(first, first.startG, first.endG)),
+        static_cast<float>(heldStart(first, first.startB, first.endB))};
     return true;
   }
   bool hasLast = false;
@@ -551,14 +636,14 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, std::array<
     double end = event.endTime;
     if (!std::isfinite(end)) end = start;
     if (laterColorEventStarted(time, events, i)) {
-      out[0] = event.endR; out[1] = event.endG; out[2] = event.endB;
+      out[0] = static_cast<float>(heldEnd(event, event.startR, event.endR)); out[1] = static_cast<float>(heldEnd(event, event.startG, event.endG)); out[2] = static_cast<float>(heldEnd(event, event.startB, event.endB));
       hasLast = true;
       continue;
     }
     if (containsEventTime(time, start, end, i == events.size() - 1)) {
       const double duration = end - start;
       if (duration <= 1e-9) {
-        out[0] = event.endR; out[1] = event.endG; out[2] = event.endB;
+        out[0] = static_cast<float>(heldEnd(event, event.startR, event.endR)); out[1] = static_cast<float>(heldEnd(event, event.startG, event.endG)); out[2] = static_cast<float>(heldEnd(event, event.startB, event.endB));
       } else {
         const double p = applyEasingImpl((time - start) / duration, event);
         out[0] = static_cast<float>(lerp(event.startR, event.endR, p));
@@ -567,7 +652,7 @@ bool getColorVal(double time, const std::vector<ColorEvent>& events, std::array<
       }
       return true;
     }
-    out[0] = event.endR; out[1] = event.endG; out[2] = event.endB;
+    out[0] = static_cast<float>(heldEnd(event, event.startR, event.endR)); out[1] = static_cast<float>(heldEnd(event, event.startG, event.endG)); out[2] = static_cast<float>(heldEnd(event, event.startB, event.endB));
     hasLast = true;
   }
   return hasLast;
@@ -697,7 +782,7 @@ float getGifVal(double time, const std::vector<GifEvent>& events, EventCursor& c
     if (laterGifEventStarted(time, events, static_cast<std::size_t>(i))) continue;
     if (containsEventTime(time, start, end, i == size - 1)) {
       const double duration = end - start;
-      if (duration <= 1e-9) return static_cast<float>(event.end);
+      if (duration <= 1e-9) return static_cast<float>(heldEnd(event, event.start, event.end));
       return static_cast<float>(lerp(event.start, event.end,
           applyEasingImpl((time - start) / duration, event)));
     }
@@ -798,27 +883,33 @@ double speedAt(const std::vector<SpeedEvent>& events, double time) noexcept {
   if (events.empty()) return 1.0;
   const auto found = findEvent(time, events);
   if (found < 0) {
-    if (time < events.front().startTime) return events.front().value;
+    if (time < events.front().startTime) return speedHeldStart(events.front());
     const SpeedEvent* previous = nullptr;
     for (const auto& event : events) {
       if (std::isfinite(event.startTime) && time < event.startTime) break;
       previous = &event;
     }
-    if (previous) return std::isfinite(previous->endValue) ? previous->endValue : previous->value;
+    if (previous) return speedHeldEnd(*previous);
     return 1.0;
   }
   const auto& event = events[static_cast<std::size_t>(found)];
   const double duration = event.endTime - event.startTime;
-  if (duration <= 1e-9) return std::isfinite(event.endValue) ? event.endValue : event.value;
+  if (duration <= 1e-9) return speedHeldEnd(event);
   auto p = (time - event.startTime) / duration;
   if (p < 0.0) p = 0.0;
   if (p > 1.0) p = 1.0;
   const double v0 = event.value;
   const double v1 = std::isfinite(event.endValue) ? event.endValue : event.value;
+  if (event.customCurve) {
+    const double a = event.customDomainLeft;
+    const double b = event.customDomainRight;
+    return v0 + (v1 - v0) * event.customCurve->value(a + (b - a) * p);
+  }
   if (event.type == 0) return v0;
-  const bool bezier = event.bezier && (hasBezierLut(event) || hasBezierPoints(event));
+  const bool bezier = !event.ignoreSpeedBezier && event.bezier
+      && (hasBezierLut(event) || hasBezierPoints(event));
   if (event.type <= 1 && !bezier) return v0 + (v1 - v0) * p;
-  return v0 + (v1 - v0) * applyRawRpeEasingImpl(p, event);
+  return v0 + (v1 - v0) * applyRawRpeEasingImpl(p, event, event.ignoreSpeedBezier);
 }
 
 void initSpeedEvents(std::vector<SpeedEvent>& events) {
@@ -836,12 +927,20 @@ void initSpeedEvents(std::vector<SpeedEvent>& events) {
 
     event.tweenId = Easing::rpeRawEasingToTweenId(event.type);
     event.isClamped = (event.left != 0.0F || event.right != 1.0F) && (event.left < event.right);
-    event.isBezier = event.bezier && (hasBezierLut(event) || hasBezierPoints(event));
+    event.isBezier = !event.ignoreSpeedBezier && event.bezier
+        && (hasBezierLut(event) || hasBezierPoints(event));
+    event.isCustom = event.customCurve != nullptr;
 
     if (duration <= 1e-9) {
       event.speedK = 0.0;
       event.speedB = v0;
       event.totalHeight = 0.0;
+    } else if (event.isCustom) {
+      const double a = event.customDomainLeft;
+      const double b = event.customDomainRight;
+      event.speedK = 0.0;
+      event.speedB = 0.0;
+      event.totalHeight = v0 + (v1 - v0) * event.customCurve->integral(a, b) / (b - a);
     } else if (event.type == 0 || std::abs(v0 - v1) < 1e-6) {
       event.speedK = 0.0;
       event.speedB = v0;
@@ -857,7 +956,9 @@ void initSpeedEvents(std::vector<SpeedEvent>& events) {
       event.speedK = v1 - v0;
       event.speedB = v0;
       double integralEnd;
-      if (event.isBezier) {
+      if (event.sampledIntegral) {
+        integralEnd = sampledSpeedEasingIntegral(event, 1.0);
+      } else if (event.isBezier) {
         integralEnd = integrateBezierEasing(event, 1.0);
       } else if (event.isClamped) {
         integralEnd = Easing::intClampedTween(event.tweenId, 1.0, static_cast<double>(event.left),
@@ -923,31 +1024,33 @@ double getFloorPosition(double time, const std::vector<SpeedEvent>& events) noex
       const auto lastIndex = static_cast<std::size_t>(last - events.data());
       double end = last->endTime;
       if (!std::isfinite(end)) end = last->startTime;
-      const double v1 = std::isfinite(last->endValue) ? last->endValue : last->value;
       const double fpEnd = last->floorPosition + last->totalHeight * (end - last->startTime);
       double elapsed = time - end;
       if (elapsed < 0.0) elapsed = 0.0;
       (void)lastIndex;
-      return fpEnd + v1 * elapsed;
+      return fpEnd + speedHeldEnd(*last) * elapsed;
     }
     const auto& first = events.front();
-    if (std::isfinite(first.startTime)) return first.floorPosition + first.value * (time - first.startTime);
+    if (std::isfinite(first.startTime)) {
+      return first.floorPosition + speedHeldStart(first) * (time - first.startTime);
+    }
     return 0.0;
   }
 
   auto& event = mutableEvents[static_cast<std::size_t>(index)];
   const double start = event.startTime;
-  if (std::isfinite(start) && time < start) return event.floorPosition + event.value * (time - start);
+  if (std::isfinite(start) && time < start) {
+    return event.floorPosition + speedHeldStart(event) * (time - start);
+  }
 
   double end = event.endTime;
   if (!std::isfinite(end)) end = start;
   if (time <= end) return computeFpInEvent(event, time);
 
-  const double v1 = std::isfinite(event.endValue) ? event.endValue : event.value;
   const double fpEnd = event.floorPosition + event.totalHeight * (end - start);
   double elapsed = time - end;
   if (elapsed < 0.0) elapsed = 0.0;
-  return fpEnd + v1 * elapsed;
+  return fpEnd + speedHeldEnd(event) * elapsed;
 }
 
 double getFloorPosition(double time, const std::vector<SpeedEvent>& events,
@@ -991,11 +1094,12 @@ double floorPositionMonotonic(double time, const std::vector<SpeedEvent>& events
 
   auto& event = mutableEvents[static_cast<std::size_t>(i)];
   const double start = event.startTime;
-  if (std::isfinite(start) && time < start) return event.floorPosition + event.value * (time - start);
+  if (std::isfinite(start) && time < start) {
+    return event.floorPosition + speedHeldStart(event) * (time - start);
+  }
 
   double end = event.endTime;
   if (!std::isfinite(end)) end = start;
-  const double v1 = std::isfinite(event.endValue) ? event.endValue : event.value;
   if (time <= end) return computeFpInEvent(event, time);
 
   double duration = end - start;
@@ -1003,7 +1107,7 @@ double floorPositionMonotonic(double time, const std::vector<SpeedEvent>& events
   const double fpEnd = event.floorPosition + event.totalHeight * duration;
   double elapsed = time - end;
   if (elapsed < 0.0) elapsed = 0.0;
-  return fpEnd + v1 * elapsed;
+  return fpEnd + speedHeldEnd(event) * elapsed;
 }
 
 double floorPositionMonotonic(double time, const std::vector<SpeedEvent>& events,

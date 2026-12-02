@@ -1007,8 +1007,9 @@ int main(){
   require(close(Easing::applyTween(21,0.5),1.0-std::sqrt(0.75)),"circIn");
   // backIn at 0.5: ((1.70158+1)*0.5 - 1.70158) * 0.25
   require(close(Easing::applyTween(24,0.5),((1.70158+1.0)*0.5-1.70158)*0.25),"backIn");
-  // bounceOut(0.5): xm=0.5 -> 0.5 < 2/2.75, d = 0.5-1.5/2.75, 7.5625*d*d+0.75, negated.
-  {const double d=0.5-1.5/2.75;require(close(Easing::applyTween(31,0.5),1.0-(7.5625*d*d+0.75)),"bounceOut");}
+  require(close(Easing::applyTween(31,0.5),0.765625),"bounceOut");
+  require(close(Easing::applyTween(30,0.5),0.234375),"bounceIn");
+  require(close(Easing::applyTween(32,0.25),0.1171875),"bounceInOut");
   // inOut halves the argument then maps the two sides.
   require(close(Easing::applyTween(8,0.25),0.125),"quadInOut lower half");
   require(close(Easing::applyTween(8,0.75),1.0-0.125),"quadInOut upper half");

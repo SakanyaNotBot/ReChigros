@@ -2,6 +2,7 @@
 
 #include "rechigros/game/Easing.hpp"
 #include "rechigros/game/EventUtils.hpp"
+#include "rechigros/game/RpeEventEasing.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -15,12 +16,18 @@ double number(const nlohmann::json& value, double fallback = 0.0) {
   return value.is_number() ? value.get<double>() : fallback;
 }
 
-double beat(const nlohmann::json& value) {
-  if (value.is_number()) return value.get<double>();
-  if (!value.is_array() || value.size() < 3) return 0.0;
-  const double denominator = number(value[2]);
-  return denominator == 0.0 ? number(value[0])
-      : number(value[0]) + number(value[1]) / denominator;
+double beat(const nlohmann::json* value) {
+  if (value == nullptr) return 0.0;
+  if (value->is_number()) return value->get<double>();
+  if (!value->is_array() || value->size() < 3) return 0.0;
+  const double denominator = number((*value)[2]);
+  return denominator == 0.0 ? number((*value)[0])
+      : number((*value)[0]) + number((*value)[1]) / denominator;
+}
+
+const nlohmann::json* member(const nlohmann::json& object, const char* key) {
+  const auto found = object.find(key);
+  return found == object.end() ? nullptr : &*found;
 }
 
 std::vector<LineEvent> events(const nlohmann::json& source,
@@ -30,27 +37,19 @@ std::vector<LineEvent> events(const nlohmann::json& source,
   for (const auto& item : source) {
     if (!item.is_object()) continue;
     LineEvent event;
-    event.startTime = timeline->beatToSec(beat(item["startTime"]) * 32.0);
-    event.endTime = timeline->beatToSec(beat(item["endTime"]) * 32.0);
+    event.startTime = timeline->beatToSec(beat(member(item, "startTime")) * 32.0);
+    event.endTime = timeline->beatToSec(beat(member(item, "endTime")) * 32.0);
     if (event.endTime < event.startTime) event.endTime = event.startTime;
-    event.start = number(item["start"]);
-    event.end = number(item["end"], event.start);
-    event.type = std::max(0, static_cast<int>(number(item["easingType"], 1.0)) - 1);
-    event.left = static_cast<float>(number(item["easingLeft"]));
-    event.right = static_cast<float>(number(item["easingRight"], 1.0));
-    event.bezier = item["bezier"].is_boolean() ? item["bezier"].get<bool>()
-        : number(item["bezier"]) != 0.0;
-    event.bezierPoints = {0.0F, 0.0F, 1.0F, 1.0F};
-    if (const auto points = item.find("bezierPoints");
-        points != item.end() && points->is_array() && points->size() == 4) {
-      for (std::size_t index = 0; index < 4; ++index) {
-        event.bezierPoints[index] = static_cast<float>(number((*points)[index],
-            index < 2 ? 0.0 : 1.0));
-      }
-    }
-    if (event.bezier) {
-      event.bezierLut = Easing::buildBezierLut(event.bezierPoints[0], event.bezierPoints[1],
-          event.bezierPoints[2], event.bezierPoints[3]);
+    const auto* startValue = member(item, "start");
+    const auto* endValue = member(item, "end");
+    event.start = startValue != nullptr ? number(*startValue) : 0.0;
+    event.end = endValue != nullptr ? number(*endValue, event.start) : event.start;
+    parseRpeEasing(event, item);
+    double sourceStart = 0.0;
+    double sourceEnd = 0.0;
+    if (rpeCustomScalar(item, sourceStart, sourceEnd)) {
+      event.start = sourceStart;
+      event.end = sourceEnd;
     }
     result.push_back(std::move(event));
   }
@@ -158,7 +157,20 @@ RpeCameraFrame RpeCamera::sample(double seconds) const noexcept {
     const auto& track = tracks_[index];
     double value = track.fallback;
     if (!track.events.empty() && seconds >= track.events.front().startTime) {
-      value = EventUtils::getEventVal(seconds, track.events);
+      // A stateless upper bound locates the active event; the local cursor reuses the
+      // shared sampler without mutable state, so sample() stays const and thread-safe.
+      const auto& events = track.events;
+      int low = 0;
+      int high = static_cast<int>(events.size());
+      while (low < high) {
+        const int middle = (low + high) / 2;
+        if (events[static_cast<std::size_t>(middle)].startTime <= seconds) low = middle + 1;
+        else high = middle;
+      }
+      EventCursor cursor;
+      cursor.index = low - 1;
+      cursor.lastTime = seconds;
+      value = EventUtils::getEventVal(seconds, events, cursor);
       if (!std::isfinite(value)) value = track.fallback;
     }
     value = std::clamp(value, track.minimum, track.maximum);

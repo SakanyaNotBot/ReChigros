@@ -26,6 +26,12 @@ if(IOS)
   target_link_libraries(rechigros_platform PUBLIC "${RECHIGROS_PHOTOS_FRAMEWORK}"
     "${RECHIGROS_PLATFORM_AVFOUNDATION_FRAMEWORK}")
 endif()
+if(OHOS)
+  # The system has no file dialog exposed to native code, so the picker is driven through
+  # ArkTS and this bridge is the NAPI module it talks to.
+  target_sources(rechigros_platform PRIVATE HarmonyosPicker.cpp)
+  target_link_libraries(rechigros_platform PUBLIC libace_napi.z.so)
+endif()
 target_include_directories(rechigros_platform PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(rechigros_platform PUBLIC ${RECHIGROS_SDL_TARGET} miniz)
 target_compile_features(rechigros_platform PUBLIC cxx_std_20)

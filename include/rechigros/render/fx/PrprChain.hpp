@@ -1,14 +1,17 @@
 #pragma once
 
 #include "rechigros/game/PrprEffect.hpp"
+#include "rechigros/game/RpeCompatibility.hpp"
 #include "rechigros/render/gl/Texture.hpp"
 #include "rechigros/render/fx/BloomPass.hpp"
 #include "rechigros/render/fx/FullscreenPass.hpp"
 
+#include <array>
 #include <filesystem>
 #include <future>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -33,10 +36,12 @@ public:
   void prefetchAuxTextures(const std::filesystem::path& assetRoot,
       const std::vector<game::PrprEffect>& effects);
 
-  // Registers the presets used by a chart. Custom sources win over presets.
+  // Registers the presets used by a chart. Custom portable sources retain their raw
+  // uniform values when selected by the chart dialect.
   void prepare(const std::filesystem::path& assetRoot,
       const std::unordered_map<std::string, std::string>& chartSources,
-      const std::vector<game::PrprEffect>& effects);
+      const std::vector<game::PrprEffect>& effects,
+      game::RpeDialect dialect = game::RpeDialect::Auto);
   void release() noexcept;
 
   // The chain is usable when it owns at least one single-pass program or a prepared
@@ -69,6 +74,9 @@ private:
     FullscreenPass pass;
     UniformDefaults defaults;
     bool valid{};
+    // A Next chart's user-authored portable shader receives uniform values verbatim;
+    // bundled presets and the legacy colour conversion leave this false.
+    bool rawUniforms{};
   };
 
   struct WireNoiseData {
@@ -136,5 +144,19 @@ struct StageRect {
 
 // Reads the `// %...%` uniform defaults out of a preset source.
 [[nodiscard]] UniformDefaults parseUniformDefaults(const std::string& source);
+
+// True when the source declares `uniform [precision] sampler2D screenTexture`, the
+// portable form a user-authored shader uses to sample the frame.
+[[nodiscard]] bool rpeShaderPortable(std::string_view source);
+
+// True when a line begins with the `// @rpen-builtin` marker that opts a source into
+// the bundled preset value policy even though it is portable.
+[[nodiscard]] bool rpeShaderBuiltinMarker(std::string_view source);
+
+// Pads a uniform value list to four components and, for builtin programs only, applies
+// the byte-colour conversion: a four-component value named color/*Color or carrying any
+// component above 1 is divided by 255. Raw (user-authored Next) values pass through.
+[[nodiscard]] std::array<float, 4> normaliseRpeUniformVec4(const std::string& name,
+    const std::vector<float>& values, bool builtin);
 
 } // namespace rechigros::render::fx

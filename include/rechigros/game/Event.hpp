@@ -4,13 +4,17 @@
 
 #include <array>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace rechigros::game {
 
+class RpeAnimationCurve;
+
 // Common easing payload shared by every event type. An empty bezierLut means "not
-// precomputed"; an empty bezierPoints means "no bezier data at all".
+// precomputed"; an empty bezierPoints means "no bezier data at all". A customCurve
+// takes priority over the standard and Bezier fields, sampled over its domain.
 struct EasingSpec {
   int type{0};
   float left{0.0F};
@@ -18,6 +22,9 @@ struct EasingSpec {
   bool bezier{false};
   std::vector<float> bezierPoints;
   std::vector<float> bezierLut;
+  std::shared_ptr<const RpeAnimationCurve> customCurve;
+  double customDomainLeft{0.0};
+  double customDomainRight{1.0};
 };
 
 struct LineEvent : EasingSpec {
@@ -28,6 +35,11 @@ struct LineEvent : EasingSpec {
   std::shared_ptr<RpeTrajectory> trajectory;
   int trajectoryAxis{};
   double trajectoryScale{1.0};
+  double trajectoryDomainLeft{0.0};
+  double trajectoryDomainRight{1.0};
+  double trajectoryOffsetStart{0.0};
+  double trajectoryOffsetEnd{0.0};
+  bool trajectoryInst{false};
 };
 
 struct MoveEvent : EasingSpec {
@@ -52,6 +64,9 @@ struct SpeedEvent : EasingSpec {
   int tweenId{2};
   bool isClamped{false};
   bool isBezier{false};
+  bool isCustom{false};
+  bool ignoreSpeedBezier{false};
+  bool sampledIntegral{false};
   double totalHeight{0.0};
   double speedK{0.0};
   double speedB{0.0};

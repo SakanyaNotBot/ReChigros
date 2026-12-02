@@ -34,7 +34,9 @@ if(TARGET objectivelymvc)
   add_subdirectory(mvc)
 endif()
 
-if(ANDROID)
+if(ANDROID OR OHOS)
+  # Both packaged platforms load the application as a shared library named libmain.so:
+  # Android's SDLActivity and HarmonyOS' XComponent glue resolve that exact file name.
   add_library(ReChigros SHARED ${RECHIGROS_APP_SOURCES})
   set_target_properties(ReChigros PROPERTIES OUTPUT_NAME main)
 else()
@@ -65,12 +67,16 @@ endif()
 if(TARGET SDL3::SDL3main)
   target_link_libraries(ReChigros PRIVATE SDL3::SDL3main)
 endif()
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OHOS)
   target_link_libraries(ReChigros PRIVATE glad_gl_core_33)
+endif()
+if(OHOS)
+  # The document picker bridge registers its own NAPI module inside libmain.so.
+  target_link_libraries(ReChigros PRIVATE libace_napi.z.so)
 endif()
 
 target_compile_definitions(ReChigros PRIVATE RECHIGROS_VERSION="${PROJECT_VERSION}")
-if(ANDROID OR IOS)
+if(ANDROID OR IOS OR OHOS)
   target_compile_definitions(ReChigros PRIVATE RECHIGROS_GLES=1)
 endif()
 if(IOS)
@@ -121,14 +127,17 @@ if(IOS)
 else()
   set(RECHIGROS_ASSET_DESTINATION "$<TARGET_FILE_DIR:ReChigros>/assets")
 endif()
-if(NOT ANDROID)
+# A HarmonyOS package carries its assets in resources/rawfile, which the build script
+# synchronises before hvigor packages the module; copying them next to libmain.so would
+# only duplicate twenty megabytes into an ignored build directory.
+if(NOT ANDROID AND NOT OHOS)
   add_custom_command(TARGET ReChigros POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/assets" "${RECHIGROS_ASSET_DESTINATION}")
 endif()
 
 # Batch check for the file import flows. It only links the import logic and the library /
 # replay persistence it drives, so it runs without a window or a GL context.
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OHOS)
   add_executable(rechigros_import_check
     ImportCheck.cpp
     ImportCore.cpp
@@ -137,6 +146,7 @@ if(NOT ANDROID AND NOT IOS)
     Replay.cpp)
   target_include_directories(rechigros_import_check PRIVATE "${PROJECT_SOURCE_DIR}/include")
   target_link_libraries(rechigros_import_check PRIVATE
+    rechigros_chart
     rechigros_platform
     rechigros_image_cache
     nlohmann_json_headers

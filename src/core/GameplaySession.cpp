@@ -191,7 +191,7 @@ NoteGeometry GameplaySession::geometryFor(const Note& note, const JudgeLine::Sta
   auto* line = note.master;
   if (!line) return {};
   return resolveNoteGeometry(note, *line, state.inclineSinr, state.floorPosition, line->bpm,
-      viewport_.scrollSpeed, view.width, view.height);
+      viewport_.scrollSpeed, view.width, view.height, state.inclineRadians);
 }
 
 float GameplaySession::effectiveJudgeArea(const Note& note, double chartTime) const noexcept {

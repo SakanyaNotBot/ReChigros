@@ -7,7 +7,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -41,6 +43,36 @@ struct NoiseTargetFrame {
 [[nodiscard]] NoiseTargetFrame noiseTargetFrame(int width, int height, float scaleX,
     float scaleY, int paddingX, int paddingY) noexcept;
 [[nodiscard]] bool invertedNoiseCoveredForTest(int overlapCount, bool single = false) noexcept;
+
+struct RpeNoisePadding {
+  float pixels{};
+  float screenWidth{};
+  float screenHeight{};
+  bool screen{true};
+  bool geometryOnly{};
+  bool valid{true};
+};
+
+[[nodiscard]] RpeNoisePadding parseRpeNoisePadding(const nlohmann::json* channel,
+    const nlohmann::json* config);
+[[nodiscard]] std::array<int, 2> rpeNoisePaddingPixels(const RpeNoisePadding& padding,
+    int width, int height);
+
+struct RpeNoiseTargetFrame {
+  int width{}, height{};
+  int padX{}, padY{};
+  int logicalWidth{}, logicalHeight{};
+  float sampleRect[4]{0.0F, 0.0F, 1.0F, 1.0F};
+  float outputRect[4]{0.0F, 0.0F, 1.0F, 1.0F};
+};
+
+[[nodiscard]] RpeNoiseTargetFrame rpeNoiseTargetFrame(int screenWidth, int screenHeight,
+    int logicalWidth, int logicalHeight, int padX, int padY);
+[[nodiscard]] std::string paddedRpeNoiseShader(const std::string& source);
+[[nodiscard]] std::string rpeNoiseSkinFingerprint(const nlohmann::ordered_json& config,
+    const std::map<std::string, std::string>& sources);
+[[nodiscard]] bool adaptRpeNoiseSkin(nlohmann::ordered_json& config,
+    std::map<std::string, std::string>& sources);
 
 class RpeNoisePass final {
 public:
@@ -105,6 +137,7 @@ private:
     std::unordered_map<std::string, gl::Texture> images;
     std::unordered_map<std::string, std::vector<NoiseTextureBinding>> imageBindings;
     std::unordered_map<std::string, std::vector<float>> parameterDefaults;
+    std::map<std::string, std::string> sources;
     std::unordered_map<std::string, std::unique_ptr<Target>> targets;
     std::unordered_map<std::string, std::unique_ptr<gl::Framebuffer>> history;
     std::unordered_map<std::string, std::vector<float>> lastParameters;
@@ -123,7 +156,7 @@ private:
       const nlohmann::json* channel, Resource& resource, Channel& result);
   gl::Texture* run(Resource& resource, const Channel& channel, gl::Texture& input,
       const game::RpeNoiseLayer& layer, double seconds,
-      const std::vector<RpeNoiseTouchSample>& touches, const float* sourceRect);
+      const std::vector<RpeNoiseTouchSample>& touches, const float* sourceRect, double shaderTimeOffsetSec);
   double touchReleaseSeconds(const Resource& resource, const game::RpeNoiseLayer& layer) const;
   static void clearTarget(gl::Framebuffer& target, bool opaqueAlpha = false);
   void copyRegion(gl::Texture& source, const float* sourceRect, const float* bounds = nullptr);
