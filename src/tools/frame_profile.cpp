@@ -771,7 +771,7 @@ void runTapProfile(const Options& options, rechigros::game::Chart& chart) {
         input.hud.miss = judgement.counts()[3];
         input.hud.playheadSec = time;
         input.hud.visualTimeSec = input.visualTimeSec;
-        input.blockedTouchPositions = session.blockedTouchPositions();
+        session.fillBlockedTouchPositions(input.blockedTouchPositions);
         input.blockedTouchPulseSec = session.blockedTouchPulseSec();
         const auto renderAllocBefore = allocationCount();
         const auto renderStart = Clock::now();

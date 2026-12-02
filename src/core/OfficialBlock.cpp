@@ -37,6 +37,45 @@ int findEventIndex(const std::vector<Event>& events, float time) noexcept {
   }
   return index;
 }
+
+bool tryGetBlockingBlockImpl(const std::vector<OfficialBlock>& blocks,
+    std::span<const std::size_t> candidateIndices, bool indexed, float x, float y,
+    float screenHeight) {
+  bool sawOriginalNormal = false;
+  int insideOriginalSubtract = 0;
+  int insideSubtract = 0;
+  const OfficialBlock* firstNormal = nullptr;
+  const OfficialBlock* firstSubtract = nullptr;
+
+  const auto test = [&](const OfficialBlock& block) {
+    if (!block.active || !block.visible) return;
+    if (block.containsOriginal(x, y)) {
+      if (block.isSubtract) ++insideOriginalSubtract;
+      else sawOriginalNormal = true;
+    }
+    if (block.containsInset(x, y, screenHeight)) {
+      if (block.isSubtract) {
+        ++insideSubtract;
+        if (!firstSubtract) firstSubtract = &block;
+      } else if (!firstNormal) {
+        firstNormal = &block;
+      }
+    }
+  };
+  if (indexed) {
+    for (const std::size_t index : candidateIndices) {
+      if (index < blocks.size()) test(blocks[index]);
+    }
+  } else {
+    for (const auto& block : blocks) test(block);
+  }
+
+  // Parity: a subtract hole cancels the enclosing normal block.
+  if (((sawOriginalNormal ? 1 : 0) ^ (insideOriginalSubtract & 1)) == 0) return false;
+  const auto normalActive = firstNormal != nullptr;
+  if ((insideSubtract & 1) == (normalActive ? 1 : 0)) return false;
+  return normalActive || firstSubtract != nullptr;
+}
 } // namespace
 
 void OfficialBlock::rotateAround(std::array<float, 2>& out, float cx, float cy, float anchorPctX,
@@ -239,33 +278,12 @@ bool OfficialBlock::containsInset(float x, float y, float screenHeight) const no
 
 bool OfficialBlock::tryGetBlockingBlock(const std::vector<OfficialBlock>& blocks, float x, float y,
     float screenHeight) {
-  bool sawOriginalNormal = false;
-  int insideOriginalSubtract = 0;
-  int insideSubtract = 0;
-  const OfficialBlock* firstNormal = nullptr;
-  const OfficialBlock* firstSubtract = nullptr;
+  return tryGetBlockingBlockImpl(blocks, {}, false, x, y, screenHeight);
+}
 
-  for (const auto& block : blocks) {
-    if (!block.active || !block.visible) continue;
-    if (block.containsOriginal(x, y)) {
-      if (block.isSubtract) ++insideOriginalSubtract;
-      else sawOriginalNormal = true;
-    }
-    if (block.containsInset(x, y, screenHeight)) {
-      if (block.isSubtract) {
-        ++insideSubtract;
-        if (!firstSubtract) firstSubtract = &block;
-      } else if (!firstNormal) {
-        firstNormal = &block;
-      }
-    }
-  }
-
-  // Parity: a subtract hole cancels the enclosing normal block.
-  if (((sawOriginalNormal ? 1 : 0) ^ (insideOriginalSubtract & 1)) == 0) return false;
-  const auto normalActive = firstNormal != nullptr;
-  if ((insideSubtract & 1) == (normalActive ? 1 : 0)) return false;
-  return normalActive || firstSubtract != nullptr;
+bool OfficialBlock::tryGetBlockingBlock(const std::vector<OfficialBlock>& blocks,
+    std::span<const std::size_t> candidateIndices, float x, float y, float screenHeight) {
+  return tryGetBlockingBlockImpl(blocks, candidateIndices, true, x, y, screenHeight);
 }
 
 void OfficialBlock::resetRuntime() noexcept {

@@ -1475,6 +1475,173 @@ int main(){
     require(!Chart{}.hasLiveBlock(1.0), "a chart without zones never reports a live block");
   }
 
+  // --- gameplay block window index follows the full-scan state ----------------
+  {
+    const auto makeWindow = [](float appear, float enable, float disable, float disappear) {
+      OfficialBlock zone;
+      zone.bottomLeftX = 0.05F;
+      zone.bottomLeftY = 0.05F;
+      zone.topRightX = 0.15F;
+      zone.topRightY = 0.15F;
+      zone.appearTime = appear;
+      zone.enableTime = enable;
+      zone.disableTime = disable;
+      zone.disappearTime = disappear;
+      return zone;
+    };
+    Chart blockChart;
+    // Authored order intentionally differs from appear-time order.
+    blockChart.blockAreaList = {
+        makeWindow(1.0F, 3.0F, 4.0F, 5.0F),
+        makeWindow(0.0F, 0.0F, 0.2F, 0.25F),
+        makeWindow(2.0F, 2.0F, 3.0F, 4.0F)};
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.setChart(&blockChart);
+    session.touchDown(7, viewport.width * 0.5F, viewport.height * 0.5F);
+    const float frameDelta = 1.0F / 60.0F;
+
+    session.update(1.5, frameDelta);
+    require(session.blocks()[0].visible && !session.blocks()[0].active,
+        "a live disabled block updates when its window opens");
+    require(!session.blocks()[1].visible && !session.blocks()[2].visible,
+        "expired and future blocks remain reset outside the active window");
+    const float fadeBeforeSeek = session.blocks()[0].showProgress();
+    session.update(1.4, frameDelta);
+    require(session.blocks()[0].showProgress() > fadeBeforeSeek,
+        "a backward seek inside the same block window preserves its fade state");
+
+    session.update(0.5, frameDelta);
+    require(!session.blocks()[0].visible && !session.blocks()[0].showStarted,
+        "a backward seek before appearance resets the block runtime");
+    session.update(2.5, frameDelta);
+    require(session.blocks()[2].visible && session.blocks()[2].active,
+        "a forward jump activates only blocks whose windows contain the new time");
+    session.update(5.0, frameDelta);
+    require(!session.blocks()[0].visible && !session.blocks()[2].visible,
+        "leaving a block window resets its runtime state");
+    session.update(2.5, frameDelta);
+    require(session.blocks()[2].visible && session.blocks()[2].active,
+        "seeking back into a released window reactivates the block");
+  }
+
+  // --- indexed block updates and collision match the full-scan path -------------
+  {
+    Chart chart;
+    for (int index = 0; index < 32; ++index) {
+      OfficialBlock zone;
+      zone.appearTime = static_cast<float>((index * 7) % 16) * 0.25F;
+      zone.enableTime = zone.appearTime + 0.25F;
+      zone.disableTime = zone.appearTime + 1.0F;
+      zone.disappearTime = zone.appearTime + 1.5F;
+      zone.bottomLeftX = 0.15F + static_cast<float>(index % 3) * 0.1F;
+      zone.bottomLeftY = 0.2F;
+      zone.topRightX = 0.85F;
+      zone.topRightY = 0.8F;
+      zone.isSubtract = index % 3 != 0;
+      zone.rotateEvents.push_back({0.5F, 0.5F, 0.0F, 0, static_cast<float>(index * 11)});
+      chart.blockAreaList.push_back(zone);
+    }
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.setChart(&chart);
+    auto reference = chart.blockAreaList;
+    for (auto& zone : reference) zone.resetRuntime();
+    const float delta = 1.0F / 60.0F;
+    const auto compareAt = [&](double time) {
+      session.cancelTouches();
+      for (int point = 0; point < 9; ++point) {
+        session.touchDown(point, viewport.width * (0.2F + (point % 3) * 0.3F),
+            viewport.height * (0.25F + (point / 3) * 0.25F));
+      }
+      session.update(time, delta);
+      for (std::size_t index = 0; index < reference.size(); ++index) {
+        auto& expected = reference[index];
+        if (time < static_cast<double>(expected.appearTime)
+            || time >= static_cast<double>(expected.disappearTime)) {
+          expected.resetRuntime();
+        } else {
+          expected.update(static_cast<float>(time), 0.0F, 0.0F, viewport.width, viewport.height, delta);
+        }
+        const auto& actual = session.blocks()[index];
+        require(actual.visible == expected.visible && actual.active == expected.active
+                && actual.showStarted == expected.showStarted
+                && close(actual.showProgress(), expected.showProgress()),
+            "indexed block state and fade match the full scan across time jumps");
+        if (expected.visible) {
+          std::array<float, 8> actualCorners{}, expectedCorners{};
+          actual.corners(actualCorners);
+          expected.corners(expectedCorners);
+          require(actualCorners == expectedCorners,
+              "indexed visible block geometry matches the full scan exactly");
+        }
+      }
+      for (const auto& touch : session.liveTouches()) {
+        require(session.touchBlocked(touch.id) == OfficialBlock::tryGetBlockingBlock(reference,
+                    touch.x, touch.y, viewport.height),
+            "indexed touch collision retains full-scan normal/subtract parity");
+      }
+    };
+    for (int step = 0; step <= 384; ++step) compareAt(step / 64.0);
+    for (const double time : {2.75, 2.75, 1.0, 0.0, 5.0, 1.25, 1.25, 6.0}) compareAt(time);
+    compareAt(std::nextafter(0.25, 0.0));
+    compareAt(0.25);
+    compareAt(std::nextafter(1.5, 0.0));
+    compareAt(1.5);
+    session.cancelTouches();
+    session.update(20.0, delta);
+    compareAt(1.75);
+    session.setChart(&chart);
+    for (auto& zone : reference) zone.resetRuntime();
+    compareAt(2.0);
+    compareAt(std::numeric_limits<double>::quiet_NaN());
+    compareAt(2.0);
+    compareAt(std::numeric_limits<double>::infinity());
+    compareAt(2.0);
+  }
+
+  // --- live touch copy preserves pointer-id order and caller capacity ------------
+  {
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.touchDown(9, 900.0F, 90.0F);
+    session.touchDown(2, 200.0F, 20.0F);
+    session.touchDown(5, 500.0F, 50.0F);
+    std::array<GameplaySession::BlockedTouch, 2> firstTouches{};
+    const auto copied = session.copyLiveTouches(firstTouches);
+    require(copied == 2 && firstTouches[0].id == 2 && firstTouches[1].id == 5,
+        "caller storage receives the first live touches in pointer-id order");
+    const auto allTouches = session.liveTouches();
+    require(allTouches.size() == 3 && allTouches[0].id == 2 && allTouches[1].id == 5
+            && allTouches[2].id == 9,
+        "the vector accessor keeps the same pointer-id order without sorting");
+  }
+
+  // --- blocked touch output remains ordered by pointer id ----------------------
+  {
+    Chart chart;
+    OfficialBlock zone;
+    zone.appearTime = 0.0F;
+    zone.enableTime = 0.0F;
+    zone.disableTime = 10.0F;
+    zone.disappearTime = 10.0F;
+    chart.blockAreaList.push_back(zone);
+    GameplaySession session;
+    session.setViewport(viewport);
+    session.setChart(&chart);
+    session.touchDown(9, viewport.width * 0.7F, viewport.height * 0.6F);
+    session.touchDown(2, viewport.width * 0.5F, viewport.height * 0.4F);
+    session.update(1.0, 1.0F / 60.0F);
+    require(session.blockedTouches().size() == 2 && session.blockedTouches()[0].id == 2
+            && session.blockedTouches()[1].id == 9,
+        "blocked touch output follows the map's pointer-id order without sorting");
+    std::vector<std::array<float, 2>> positions;
+    session.fillBlockedTouchPositions(positions);
+    require(positions.size() == 2 && close(positions[0][0], viewport.width * 0.5F)
+            && close(positions[1][0], viewport.width * 0.7F),
+        "blocked render positions keep the same pointer-id order");
+  }
+
   // --- red zone touch gating --------------------------------------------------
   // A zone swallows the finger that lands in it: that finger produces no judge candidate for
   // the rest of the press, so the note under it stays open even though the press is inside its
@@ -1525,9 +1692,13 @@ int main(){
             "the swallowed finger reports its view position");
       }
       const auto positions = session.blockedTouchPositions();
+      std::vector<std::array<float, 2>> reusedPositions;
+      reusedPositions.reserve(1);
+      session.fillBlockedTouchPositions(reusedPositions);
+      const auto retainedPositionCapacity = reusedPositions.capacity();
       require(positions.size() == 1 && close(positions[0][0], 800.0) &&
-              close(positions[0][1], 450.0),
-          "the swallowed positions match the reported fingers");
+              close(positions[0][1], 450.0) && reusedPositions == positions,
+          "the reusable position output matches the swallowed fingers");
       require(close(session.blockedTouchPulseSec(), 0.95),
           "the pulse is stamped on the frame the finger is held");
 
@@ -1541,6 +1712,10 @@ int main(){
       require(session.blockedTouches().size() == 1 &&
               close(session.blockedTouches()[0].y, 330.0),
           "the swallowed position follows the latched finger");
+      session.fillBlockedTouchPositions(reusedPositions);
+      require(reusedPositions.capacity() == retainedPositionCapacity && reusedPositions.size() == 1
+              && close(reusedPositions[0][1], 330.0),
+          "filling the same position buffer retains its capacity");
       require(close(session.blockedTouchPulseSec(), 0.95),
           "the pulse is re-stamped while the finger is held");
 

@@ -25,6 +25,7 @@
 #include <SDL3/SDL_init.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -69,6 +70,18 @@ int main() {
         const auto cached = renderer.cachedMeasurements();
         require(close(renderer.measure(label, size), expected) && renderer.cachedMeasurements() == cached,
             "an unchanged HUD label reuses its measurement");
+      }
+    }
+    for (const auto& label : {std::string("1000000"), std::string("100.00%"),
+             std::string("12345")}) {
+      for (const float size : {20.0F, 32.0F, 48.0F}) {
+        rechigros::render::text::ComposedTextMetrics metrics;
+        std::array<rechigros::render::text::ComposedGlyphPlacement,
+            rechigros::render::text::kMaxComposedGlyphs> placements{};
+        int placementCount{};
+        const auto* strip = renderer.compose(label, size, metrics, placements, placementCount);
+        require(strip != nullptr && close(metrics.advanceWidth, renderer.measure(label, size)),
+            "HUD composed advance width matches the existing measurement path");
       }
     }
     for (int index = 0; index < 600; ++index) (void)renderer.measure("event-" + std::to_string(index), 32);
@@ -939,6 +952,22 @@ int main() {
     require(formatAccuracyHundredths(5) == "0.05%", "a small fraction keeps its zero");
     require(formatAccuracyHundredths(-1) == "0.00%", "a negative accuracy clamps");
     require(formatAccuracyHundredths(99999) == "100.00%", "an oversized accuracy clamps");
+
+    HudTextCache labels;
+    for (const int value : {-5, 0, 1234, 1234, 1000000, 2000000, 0}) {
+      const auto& text = labels.score(value);
+      require(text == formatScore(value) && &labels.score(value) == &text,
+          "cached score text follows the displayed value and reuses unchanged labels");
+    }
+    for (const int value : {-1, 0, 5, 6534, 10000, 99999, 0}) {
+      const auto& text = labels.accuracy(value);
+      require(text == formatAccuracyHundredths(value) && &labels.accuracy(value) == &text,
+          "cached accuracy text retains clamping and the two-digit fraction");
+    }
+    for (const int value : {0, 3, 12345, 12345, 0, 3}) {
+      require(labels.combo(value) == std::to_string(value),
+          "cached combo text follows changes and restarts at the current count");
+    }
   }
 
   {

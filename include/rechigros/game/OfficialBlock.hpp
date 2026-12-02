@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <span>
 #include <vector>
 
 namespace rechigros::game {
@@ -86,6 +88,8 @@ public:
   // True when the point is swallowed by some active block.
   static bool tryGetBlockingBlock(const std::vector<OfficialBlock>& blocks, float x, float y,
       float screenHeight);
+  static bool tryGetBlockingBlock(const std::vector<OfficialBlock>& blocks,
+      std::span<const std::size_t> candidateIndices, float x, float y, float screenHeight);
 
   void resetRuntime() noexcept;
 

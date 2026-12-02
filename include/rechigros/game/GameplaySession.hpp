@@ -9,10 +9,12 @@
 
 #include <array>
 #include <bitset>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -114,6 +116,8 @@ public:
     return blockedTouches_;
   }
   [[nodiscard]] std::vector<BlockedTouch> liveTouches() const;
+  // Copies the first pointer-id-ordered touches into caller-owned storage.
+  [[nodiscard]] std::size_t copyLiveTouches(std::span<BlockedTouch> output) const noexcept;
   // Whether a pointer id already has a live touch. Re-seating a held pointer must not reset
   // the touch that is already judging.
   [[nodiscard]] bool hasTouch(std::int64_t id) const noexcept {
@@ -132,6 +136,7 @@ public:
   // Chart time the swallowed fingers were last confirmed, or -1 while none is held. The pulse
   // expands from this instant, and the reference re-stamps it every frame of the press.
   [[nodiscard]] double blockedTouchPulseSec() const noexcept { return blockedTouchPulseSec_; }
+  void fillBlockedTouchPositions(std::vector<std::array<float, 2>>& output) const;
   [[nodiscard]] std::vector<std::array<float, 2>> blockedTouchPositions() const;
 
 private:
@@ -175,6 +180,7 @@ private:
   void settleHoldTails(double time);
   void detectMisses(double time);
   void updateBlocks(double time, float frameDeltaSec);
+  void updateBlockWindow(double time);
   // Publishes the current swallowed-finger state to the audio filter and the effect chain.
   // Runs on every path that can change it, including the early return taken when no zone is
   // authored, because the falling edge is what the two listeners act on.
@@ -213,6 +219,13 @@ private:
   std::size_t frameTimeIndex_{}, frameTimeCount_{};
   std::size_t autoNoteIndex_{};
   std::vector<OfficialBlock> blocks_;
+  // Runtime copies use their own window because touch judgement and rendering can sample
+  // different chart times.
+  std::vector<std::size_t> blockWindowOrder_;
+  std::vector<std::size_t> blockWindowActive_;
+  std::size_t blockWindowCursor_{};
+  double blockWindowTimeSec_{-1.0e300};
+  bool blockWindowReady_{};
   // Fingers latched inside a red zone emit no judge candidates for the rest of the press.
   std::unordered_set<std::int64_t> blockedTouchIds_;
   // The same set as positions, refreshed every frame for the renderer and the audio duck.

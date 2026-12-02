@@ -112,6 +112,22 @@ struct HudValues {
   bool showFps{false};
 };
 
+// Numeric labels depend on the displayed integer, independently of the font and HUD transform.
+class HudTextCache final {
+public:
+  [[nodiscard]] const std::string& score(int value);
+  [[nodiscard]] const std::string& accuracy(int hundredths);
+  [[nodiscard]] const std::string& combo(int value);
+
+private:
+  int scoreValue_{-1};
+  int accuracyValue_{-1};
+  int comboValue_{};
+  std::string scoreText_;
+  std::string accuracyText_;
+  std::string comboText_;
+};
+
 struct HudColors {
   float textR{1.0F}, textG{1.0F}, textB{1.0F}, textA{1.0F};
   float scoreR{1.0F}, scoreG{1.0F}, scoreB{1.0F};
@@ -188,7 +204,7 @@ inline constexpr float kHudOutroRootScaleEnd = 1.1875F;
 void updateHudDisplayValuesForTest(HudValues& values, int& scoreOut, int& accuracyHundredthsOut);
 
 void drawHud(batch::SpriteBatch& batch, text::TextRenderer& text, const StageLayout& layout,
-    HudValues& values, const HudColors& colors, const HudTextures& textures,
+    HudValues& values, HudTextCache& labels, const HudColors& colors, const HudTextures& textures,
     const HudTransforms& transforms, const HudHitOffset& hitOffset, float alpha,
     const math::Mat4& projection);
 

@@ -215,6 +215,11 @@ void BlockCompositePass::release() noexcept {
   effect_.reset();
   width_ = 0;
   height_ = 0;
+  uploadedGeometryScale_ = 0.0F;
+  uploadedDilateWidth_ = 0;
+  uploadedDilateHeight_ = 0;
+  materialsUploaded_ = false;
+  dilateTexelUploaded_ = false;
   stageLeft_ = stageTop_ = stageRight_ = stageBottom_ = 0.0F;
 }
 
@@ -281,6 +286,7 @@ void BlockCompositePass::setGeometryScale(float scale) noexcept {
   const float quantized = std::max(0.05F, std::round(clamped * 20.0F) / 20.0F);
   if (std::abs(quantized - geometryScale_) < 1.0e-5F) return;
   geometryScale_ = quantized;
+  materialsUploaded_ = false;
   if (width_ > 0 && height_ > 0) resize(width_, height_);
 }
 
@@ -489,9 +495,9 @@ bool BlockCompositePass::ensureHoverProgram(const std::filesystem::path& assetRo
   return hoverTexture_.valid();
 }
 
-void BlockCompositePass::uploadMaterials() const {
-  auto& program = const_cast<gl::ShaderProgram&>(composite_.program());
-  program.use();
+void BlockCompositePass::uploadMaterials() {
+  if (materialsUploaded_ && uploadedGeometryScale_ == geometryScale_) return;
+  auto& program = composite_.program();
   // Displacement amplitudes are in screen UV space. When the reveal camera shrinks the
   // stage, those offsets must shrink with it or a small zone is warped far past its own
   // boundary instead of merely wobbling at its edge.
@@ -508,6 +514,8 @@ void BlockCompositePass::uploadMaterials() const {
   glUniform4fv(program.uniform("matParams[0]"), 8, &params[0][0]);
   glUniform4fv(program.uniform("matColors[0]"), 7, &kMatColors[0][0]);
   glUniform4fv(program.uniform("matExtra[0]"), 5, &extra[0][0]);
+  uploadedGeometryScale_ = geometryScale_;
+  materialsUploaded_ = true;
 }
 
 void BlockCompositePass::runPrepasses(float chartTimeSec) {
@@ -524,8 +532,16 @@ void BlockCompositePass::runPrepasses(float chartTimeSec) {
   program.set2f("displaceDirection", DISPLACE_DIRECTION, DISPLACE_DIRECTION);
   program.set4f("composeParams", kMatExtra[0][0], kMatExtra[0][1], kMatExtra[0][2],
       kMatExtra[0][3]);
-  program.set2f("dilateTexel", 1.0F / static_cast<float>(std::max(1, effect_.width())),
-      1.0F / static_cast<float>(std::max(1, effect_.height())));
+  const int dilateWidth = std::max(1, effect_.width());
+  const int dilateHeight = std::max(1, effect_.height());
+  if (!dilateTexelUploaded_ || uploadedDilateWidth_ != dilateWidth
+      || uploadedDilateHeight_ != dilateHeight) {
+    program.set2f("dilateTexel", 1.0F / static_cast<float>(dilateWidth),
+        1.0F / static_cast<float>(dilateHeight));
+    uploadedDilateWidth_ = dilateWidth;
+    uploadedDilateHeight_ = dilateHeight;
+    dilateTexelUploaded_ = true;
+  }
 
   glDisable(GL_BLEND);
   glDisable(GL_DEPTH_TEST);
