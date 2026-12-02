@@ -3,7 +3,8 @@ precision highp float;
 varying highp vec2 uv;
 uniform sampler2D screenTexture;
 uniform float time;
-uniform sampler2D wireNoise;  // 11 frames stacked vertically (_WireNoiseArray)
+uniform highp sampler2DArray wireNoise;  // 11 full-resolution layers
+uniform vec2 wireNoiseTexelSize;
 uniform sampler2D displaceMap;
 uniform sampler2D glitchDogMap;  // GlitchDogSettings.glitchMap (GlitchMap_0.png, R-only, Point+Repeat)
 uniform vec2 screenSize;
@@ -58,13 +59,10 @@ float polyAtan(vec2 d) {
   return flip ? -r : r;
 }
 
-// Textures are uploaded V-flipped so the original v-origin is reproduced. The slice
-// stack keeps its frame order and v = (layer + localV)/frames samples it like an
-// array texture.
+// Half-texel insets keep each array layer's bilinear samples inside its image.
 float sampleWireNoise(vec2 n, float layer) {
-  float inset = 1.0 / 1024.0;
-  vec2 a = n * (1.0 - 2.0 * inset) + inset;
-  return texture2D(wireNoise, vec2(a.x, (layer + a.y) / noiseFrameCount)).x;
+  vec2 a = n * (1.0 - wireNoiseTexelSize) + 0.5 * wireNoiseTexelSize;
+  return texture(wireNoise, vec3(a, layer)).x;
 }
 
 void main() {

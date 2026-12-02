@@ -1190,10 +1190,26 @@ int main() {
       out << "uniform sampler2D screenTexture; varying vec2 uv; void main(){gl_FragColor=texture2D(screenTexture,uv);}";
     }
     const auto named = rechigros::chart::ChartLoader::loadFromFile(packDir / "rpe.json");
-    require(named != nullptr && named->prprEffects.size() == 3
-        && named->prprEffects[0].shader == "fog", "a named custom shader keeps its canonical identity");
+    require(named != nullptr && named->prprEffects.size() == 1
+        && named->prprEffects[0].shader == "fog", "embedded shader effects take precedence over sidecar effects");
     require(named != nullptr && named->prprShaderSources.contains("/fog_pr.glsl"),
         "a named custom shader loads its source from the original path");
+    {
+      std::ofstream out(packDir / "rpe-empty.json", std::ios::binary);
+      out << R"({"META":{"RPEVersion":240},"BPMList":[{"bpm":120,"startTime":[0,0,1]}],
+        "effects":[],"judgeLineList":[]})";
+    }
+    const auto empty = rechigros::chart::ChartLoader::loadFromFile(packDir / "rpe-empty.json");
+    require(empty->hasEmbeddedEffects && empty->prprEffects.empty(),
+        "an explicitly empty embedded effects array still overrides sidecar effects");
+    {
+      std::ofstream out(packDir / "rpe-sidecar.json", std::ios::binary);
+      out << R"({"META":{"RPEVersion":240},"BPMList":[{"bpm":120,"startTime":[0,0,1]}],
+        "judgeLineList":[]})";
+    }
+    const auto sidecar = rechigros::chart::ChartLoader::loadFromFile(packDir / "rpe-sidecar.json");
+    require(!sidecar->hasEmbeddedEffects && sidecar->prprEffects.size() == 2,
+        "a chart without an embedded effects array uses its sidecar effects");
     std::filesystem::remove_all(packDir, ignored);
   }
 
@@ -1338,6 +1354,57 @@ int main() {
         "touch bounds expand inverted areas and shrink normal areas");
     require(rpeNoiseTouchBlocked(triple, 0.5, {60.0, 0.0}, 900.0, false),
         "coverage of the original and inset touch areas is composed together");
+  }
+
+  {
+    RpeNoiseArea area;
+    area.left = -100.0; area.right = 100.0;
+    area.bottom = -20.0; area.top = 20.0;
+    area.appear = -1.0; area.disappear = 10.0;
+    area.intervals.push_back({0.0, 10.0, 0.5});
+    RpeNoiseEvent rotation;
+    rotation.startTime = 0.0; rotation.endTime = 0.0;
+    rotation.start = 45.0; rotation.end = 45.0;
+    area.rotate.events.push_back(rotation);
+    const auto sample = RpeNoiseRuntime(area).sample(1.0);
+    const double diagonal = 90.0 / std::sqrt(2.0);
+    require(rpeNoiseContains(area, sample, {diagonal, -diagonal})
+            && !rpeNoiseContains(area, sample, {diagonal, diagonal}),
+        "rotated non-square areas use the inverse transform for coverage");
+    for (const double aspect : {4.0 / 3.0, 1.5, 16.0 / 9.0, 20.0 / 9.0}) {
+      const auto display = rpeNoiseDisplaySample(sample, aspect);
+      const auto a = RpeNoisePoint{display.points[1].x - display.points[0].x,
+          display.points[1].y - display.points[0].y};
+      const auto b = RpeNoisePoint{display.points[3].x - display.points[0].x,
+          display.points[3].y - display.points[0].y};
+      require(close(a.x * b.x + a.y * b.y, 0.0, 1e-8),
+          "aspect adaptation preserves orthogonal rectangle edges");
+      require(close(std::hypot(a.x, a.y), 200.0 * std::min(1.0, aspect / 1.5))
+              && close(std::hypot(b.x, b.y), 40.0 * std::min(1.0, 1.5 / aspect)),
+          "aspect adaptation scales each local rectangle axis");
+    }
+    RpeNoiseEvent move;
+    for (int i = 0; i < 4096; ++i) {
+      move.startTime = i * 0.01; move.endTime = (i + 1) * 0.01;
+      move.start = i; move.end = i + 1;
+      area.moveX.events.push_back(move);
+    }
+    const RpeNoiseRuntime runtime(area);
+    const std::vector<RpeNoiseArea> areas{area};
+    const std::vector<RpeNoiseSample> samples{runtime.sample(1.0)};
+    for (const double aspect : {4.0 / 3.0, 1.5, 16.0 / 9.0, 20.0 / 9.0}) {
+      for (const RpeNoisePoint point : {RpeNoisePoint{100, 0}, RpeNoisePoint{140, 50}, RpeNoisePoint{150, -50}}) {
+        const bool expected = rpeNoiseTouchBlocked(areas, 1.0, point, 900, false, aspect);
+        for (const double height : {480.0, 720.0, 1080.0, 2160.0}) {
+          require(rpeNoiseTouchBlocked(areas, 1.0, point, height, false, aspect, &samples) == expected,
+              "cached touch coverage is independent of physical pixel density");
+        }
+      }
+    }
+    for (const double time : {0.0, 0.005, 0.01, 3.125, 7.995, 1.0}) {
+      require(close(runtime.sample(time).center.x, time * 100.0, 1e-7),
+          "dense event lookup retains interpolation, boundary selection and backward seeks");
+    }
   }
 
   {
@@ -1584,6 +1651,38 @@ int main() {
             "RPE streaming retains complete random particle samples");
       }
     }
+  }
+
+  {
+    const std::string source = R"json({"META":{"RPEVersion":240},"BPMList":[{"bpm":120,"startTime":[0,0,1]}],
+      "noiseAreas":[{"Name":"alias","bottomLeft":{"x":0,"y":0},"topRight":{"x":100,"y":100},
+        "appearTime":[0,0,1],"disappearTime":[4,0,1]}],
+      "blockAreaList":[],"judgeLineList":[{}]})json";
+    const auto small = rechigros::chart::RpeChartParser::parse(std::string_view(source));
+    auto padded = source; padded.append(1U << 20, ' ');
+    const auto large = rechigros::chart::RpeChartParser::parse(std::string_view(padded));
+    require(small.rpeNoiseAreas.empty() && large.rpeNoiseAreas.empty(),
+        "streamed noise arrays preserve key priority regardless of textual order");
+    std::string invalid = R"({"BPMList":[{"bpm":120,"startTime":[0,0,1]}],"judgeLineList":[{}],"blockAreaList":[{}, ]})";
+    invalid.append(1U << 20, ' ');
+    bool rejected = false;
+    try { (void)rechigros::chart::RpeChartParser::parse(std::string_view(invalid)); }
+    catch (const std::exception&) { rejected = true; }
+    require(rejected, "streaming rejects a trailing comma in a sliced noise array");
+    const std::string fallback = R"({"META":{"RPEVersion":240},"judgeLineList":[
+      {"eventLayers":[{}],"moveXEvents":[{"trajectory":{"version":2}}]}]})";
+    auto paddedFallback = fallback; paddedFallback.append(1U << 20, ' ');
+    const auto first = rechigros::chart::RpeChartParser::parse(std::string_view(fallback));
+    const auto second = rechigros::chart::RpeChartParser::parse(std::string_view(paddedFallback));
+    require(first.judgeLineList.size() == 1 && second.judgeLineList.size() == 1,
+        "an authored event layer masks top-level legacy tracks in both parser paths");
+    const std::string duplicate = R"({"judgeLineList":[{}],"blockAreaList":[
+      {"bottomLeft":{"x":0,"y":0},"topRight":{"x":100,"y":100},"appearTime":[0,0,1],"disappearTime":[4,0,1]}],
+      "blockAreaList":[]})";
+    auto paddedDuplicate = duplicate; paddedDuplicate.append(1U << 20, ' ');
+    require(rechigros::chart::RpeChartParser::parse(std::string_view(duplicate)).rpeNoiseAreas.empty()
+        && rechigros::chart::RpeChartParser::parse(std::string_view(paddedDuplicate)).rpeNoiseAreas.empty(),
+        "duplicate noise keys retain the JSON parser's last-value selection");
   }
 
   std::cout << "All ReChigros chart parser tests passed\n";

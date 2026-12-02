@@ -6,6 +6,7 @@
 #include "rechigros/render/fx/FullscreenPass.hpp"
 
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -28,6 +29,9 @@ public:
   ~PrprChain();
   PrprChain(const PrprChain&) = delete;
   PrprChain& operator=(const PrprChain&) = delete;
+
+  void prefetchAuxTextures(const std::filesystem::path& assetRoot,
+      const std::vector<game::PrprEffect>& effects);
 
   // Registers the presets used by a chart. Custom sources win over presets.
   void prepare(const std::filesystem::path& assetRoot,
@@ -53,7 +57,7 @@ public:
       const struct StageRect& rect, double chartTimeSec);
 
   // Binds the auxiliary textures the official presets expect.
-  void setAuxTextures(gl::Texture* glitchMap, gl::Texture* glitchDogMap, gl::Texture* wireNoise,
+  void setAuxTextures(gl::Texture* glitchMap, gl::Texture* glitchDogMap,
       gl::Texture* displaceMap) noexcept;
   void setFrozenNoiseClock(bool frozen) noexcept { frozenNoiseClock_ = frozen; }
   void setStageSize(float width, float height) noexcept {
@@ -67,7 +71,14 @@ private:
     bool valid{};
   };
 
+  struct WireNoiseData {
+    int size{};
+    std::vector<unsigned char> pixels;
+  };
+
   Program* resolve(const game::PrprEffect& effect);
+  static WireNoiseData decodeWireNoise(const std::filesystem::path& assetRoot);
+  void prepareWireNoise();
   // Runs the multi-stage bloom chain for one `official_bloom` effect. Returns the
   // texture holding the result, or nullptr when the chain could not run.
   gl::Texture* applyBloom(const game::PrprEffect& effect, gl::Texture* input,
@@ -101,7 +112,10 @@ private:
   float stageLogicalWidth_{1350.0F};
   gl::Texture* glitchMap_{};
   gl::Texture* glitchDogMap_{};
-  gl::Texture* wireNoise_{};
+  unsigned int wireNoiseArray_{};
+  int wireNoiseSize_{};
+  std::filesystem::path wireNoiseSource_;
+  std::future<WireNoiseData> wireNoiseLoad_;
   gl::Texture* displaceMap_{};
 };
 

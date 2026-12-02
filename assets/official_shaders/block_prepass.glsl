@@ -1,8 +1,7 @@
 #version 100
-// Block pre-passes: compose (both layers), edge and glow dilation.
-//   mode 0  compose -> (enabled, disabled) in R/G at screen/8, Point
+// Block pre-passes: compose (both layers) and edge dilation.
+//   mode 0  compose -> enabled, disabled, ready, subtract fade at screen/8, Point
 //   mode 2  edge    -> effectRT.R at screen/4 (one dilate iteration)
-//   mode 3  glow    -> ping-pong, y accumulates weighted rings outside compose
 // Precision follows the shipped shaders: the displacement path is mediump.
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -14,15 +13,12 @@ varying vec2 uv;
 
 uniform sampler2D displaceMap;   // BlockNoise1
 uniform sampler2D maskA;         // R active-normal | G active-subtract
-                                 // B disabled/ready-normal | A unused
+                                 // B disabled/ready-normal | A disabled/ready-subtract fade
 uniform sampler2D maskB;         // R disabled/ready-subtract | G ready-normal
                                  // B ready-subtract | A touch-hover
-uniform sampler2D composeRT;     // edge/glow input
-uniform sampler2D pingTex;       // glow input (x running max, y accumulation)
-
+uniform sampler2D readyMask;     // R ready-subtract count | G ready-subtract fade
+uniform sampler2D composeRT;     // edge input
 uniform int   passMode;
-uniform float passWeight;
-uniform float glowFirstPass;
 uniform vec2  dilateTexel;       // 1 / effectRT size
 
 uniform float time;              // t / 20
@@ -42,12 +38,15 @@ vec2 composeOffset(vec2 p) {
 // Unlit/SubtractBlockBlender pass 0 (SubtractBlockBlender.mat _ClampThresholdLow
 // 0.09 / _ClampThresholdHigh 0.12, applied to the subtract camera RT by
 // SubtractBlockPostProcessor.OnRenderImage): (v>=low?1:0) + (v>=high?-1:0).
-// One sprite writes 0.1 -> +1; two overlapping sprites write 0.2 -> -1 (the hole
-// cancels instead of being dropped).
+// One sprite writes 0.1 -> 1; overlapping sprites reach the high threshold -> 0.
 float gate(float v) {
-    if (v >= 0.12) return -1.0;
-    if (v >= 0.09) return 1.0;
-    return 0.0;
+    return step(0.09, v) - step(0.12, v);
+}
+
+vec2 disabledSubtract(vec2 value) {
+    float p = clamp((0.2 - value.y) * 10.0, 0.0, 1.0);
+    float coverage = gate(value.x) + p * p * (3.0 - 2.0 * p);
+    return clamp(vec2(coverage, value.y * coverage * 10.0), 0.0, 1.0);
 }
 
 /** max of the 8 neighbours of p (the caller already holds the center texel). */
@@ -68,27 +67,18 @@ void main() {
     if (passMode == 0) {
         vec2 p = uv + composeOffset(uv) * composeParams.w;
         vec4 maP = texture2D(maskA, p);
-        float mbP = texture2D(maskB, p).r;
         float enabled = abs(maP.r - gate(maP.g));
-        // The disabled (pre-warning) silhouette is NOT displaced: ActiveBlock
-        // samples the disabled pair at the plain screen uv, the effect chain
-        // never touches it, and the warning has to show the true hit area.
+        // Disabled and ready layers use the undisplaced sprite coverage.
         vec4 ma = texture2D(maskA, uv);
-        float mb = texture2D(maskB, uv).r;
-        float disabled = abs(ma.b - gate(mb));
-        gl_FragColor = vec4(enabled, disabled, 0.0, 1.0);
+        vec4 mb = texture2D(maskB, uv);
+        vec2 subtract = disabledSubtract(vec2(mb.r, ma.a));
+        float disabled = abs(ma.b - subtract.x * subtract.y);
+        vec2 readySubtract = disabledSubtract(texture2D(readyMask, uv).rg);
+        float ready = abs(readySubtract.x * readySubtract.y - mb.g);
+        gl_FragColor = vec4(enabled, disabled, ready, subtract.y);
         return;
     }
-    if (passMode == 2) {
-        float c = texture2D(composeRT, uv).r;
-        float m = max(c, max8(uv, composeRT));
-        gl_FragColor = vec4(clamp(m - c, 0.0, 1.0), 0.0, 0.0, 1.0);
-        return;
-    }
-    vec2 cxy = texture2D(pingTex, uv).xy;
-    float m = max(cxy.x, max8(uv, pingTex));
-    float band = clamp(m - cxy.x, 0.0, 1.0);
-    float prev = glowFirstPass > 0.5 ? 0.0 : cxy.y;
-    float y = clamp(prev + band * (1.0 - texture2D(composeRT, uv).r) * passWeight, 0.0, 1.0);
-    gl_FragColor = vec4(m, y, 0.0, 1.0);
+    float c = texture2D(composeRT, uv).r;
+    float m = max(c, max8(uv, composeRT));
+    gl_FragColor = vec4(clamp(m - c, 0.0, 1.0), 0.0, 0.0, 1.0);
 }

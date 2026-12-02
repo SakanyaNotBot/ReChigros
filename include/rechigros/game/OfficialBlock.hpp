@@ -15,7 +15,6 @@ namespace rechigros::game {
 class OfficialBlock final {
 public:
   static constexpr float TOUCH_INSET_SCREEN_HEIGHT_RATIO = 0.05F;
-  static constexpr float MAX_TOUCH_INSET_LOCAL = 0.25F;
   static constexpr float DISABLED_SHOW_DURATION = 0.5F;
   static constexpr float READY_LEAD_DURATION = 0.5F;
 

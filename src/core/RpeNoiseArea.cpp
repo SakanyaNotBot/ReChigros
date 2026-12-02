@@ -70,10 +70,9 @@ struct TrackValue {
 
 TrackValue trackValue(const RpeNoiseTrack& track, double seconds, double fallback) {
   const RpeNoiseEvent* selected = nullptr;
-  for (const auto& event : track.events) {
-    if (seconds + EPSILON < event.startTime) break;
-    selected = &event;
-  }
+  const auto next = std::upper_bound(track.events.begin(), track.events.end(), seconds + EPSILON,
+      [](double time, const RpeNoiseEvent& event) { return time < event.startTime; });
+  if (next != track.events.begin()) selected = &*std::prev(next);
   if (selected == nullptr) return {fallback, nullptr};
   const double duration = selected->endTime - selected->startTime;
   const double progress = duration <= EPSILON ? 1.0
@@ -174,6 +173,26 @@ RpeNoiseSample RpeNoiseRuntime::sample(double seconds) const noexcept {
       transform({area_->right, area_->top}), transform({area_->left, area_->top})};
   sample.center = transform(center_);
   return sample;
+}
+
+RpeNoiseSample rpeNoiseDisplaySample(const RpeNoiseSample& sample, double aspect) noexcept {
+  auto result = sample;
+  const double sx = std::min(1.0, aspect / 1.5);
+  const double sy = std::min(1.0, 1.5 / aspect);
+  const double c = std::cos(sample.rotation), s = std::sin(sample.rotation);
+  const double xx = c * c * sx + s * s * sy;
+  const double xy = c * s * (sy - sx);
+  const double yy = s * s * sx + c * c * sy;
+  result.center = {sample.center.x * sx, sample.center.y * sy};
+  result.scaleX *= sx;
+  result.scaleY *= sy;
+  for (std::size_t index = 0; index < sample.points.size(); ++index) {
+    const double dx = sample.points[index].x - sample.center.x;
+    const double dy = sample.points[index].y - sample.center.y;
+    result.points[index] = {result.center.x + xx * dx + xy * dy,
+        result.center.y + xy * dx + yy * dy};
+  }
+  return result;
 }
 
 } // namespace rechigros::game

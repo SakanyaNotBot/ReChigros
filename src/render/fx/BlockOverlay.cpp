@@ -32,9 +32,8 @@ void emitRect(batch::SpriteBatch& target, float x, float y, float width, float h
   target.addQuadTopLeft(x, y, width, height, red, green, blue, alpha, 0.0F, 0.0F, 1.0F, 1.0F);
 }
 
-// Appends one zone rectangle to a mask list. Zone coverage lives in the colour channels, so
-// alpha stays zero for every zone quad and the mask can accumulate several zones per texel.
-// The second mask's alpha channel is reserved for the touch hover and is written separately.
+// Appends one zone rectangle to a mask list. Coverage and fade channels accumulate
+// independently; the second mask reserves alpha for the touch hover.
 void appendMaskQuad(std::vector<BlockMaskQuad>& out, const game::OfficialBlock& block,
     float red, float green, float blue, float alpha = 0.0F) {
   BlockMaskQuad quad;
@@ -91,13 +90,17 @@ void BlockOverlay::rebuildWindow(const std::vector<game::OfficialBlock>& blocks,
   window_.active.clear();
   window_.released.clear();
   window_.cursor = 0;
-  // A jump in time can leave arbitrary runtime state behind, so the whole list returns to
-  // its reset state and the live entries below start their animation again.
+  // A rebuilt window restores the colour at the seek point rather than replaying the
+  // show animation of a sprite that appeared earlier in the chart.
   auto& mutableBlocks = const_cast<std::vector<game::OfficialBlock>&>(blocks);
   for (auto& block : mutableBlocks) block.resetRuntime();
   while (window_.cursor < window_.order.size()
       && blocks[window_.order[window_.cursor]].appearTime <= chartTimeSec) {
-    window_.active.push_back(window_.order[window_.cursor]);
+    const auto index = window_.order[window_.cursor];
+    if (chartTimeSec > blocks[index].appearTime) {
+      mutableBlocks[index].syncToChartTime(chartTimeSec);
+    }
+    window_.active.push_back(index);
     ++window_.cursor;
   }
   std::sort(window_.active.begin(), window_.active.end());
@@ -152,11 +155,9 @@ void BlockOverlay::updateAll(std::vector<game::OfficialBlock>& blocks, float cha
 void BlockOverlay::collectMaskQuads(const std::vector<game::OfficialBlock>& blocks,
     float chartTimeSec, std::vector<BlockMaskQuad>& maskA,
     std::vector<BlockMaskQuad>& maskB) const {
-  // The mask layout the shipped material expects: the first mask holds the active layer
-  // (R normal, G subtract) plus the warning silhouette in B with its fade as the value;
-  // the second holds the subtract layer (R, and B while the zone is ready) plus the ready
-  // highlight in G. Overlapping subtract zones add, and the composite's gate then turns a
-  // doubly written texel into a hole instead of a visible zone.
+  // The first mask holds active normal/subtract coverage in RG and disabled normal/subtract
+  // fades in BA. The second holds disabled subtract counts, ready normal coverage and hover.
+  // Ready subtract counts and fades have their own target so inactive overlaps stay separate.
   advanceWindow(blocks, chartTimeSec);
   for (const std::size_t index : window_.active) {
     const auto& block = blocks[index];
@@ -182,8 +183,13 @@ void BlockOverlay::collectMaskQuads(const std::vector<game::OfficialBlock>& bloc
       continue;
     }
     // Subtract zones that are not active are collected in the second mask.
-    const float ready = phase == 1 ? block.showProgress() : 0.0F;
-    appendMaskQuad(maskB, block, BlockCompositePass::MASK_WRITE_ALPHA, 0.0F, BlockCompositePass::MASK_WRITE_ALPHA * ready);
+    const float fade = BlockCompositePass::MASK_WRITE_ALPHA * block.showProgress();
+    appendMaskQuad(maskA, block, 0.0F, 0.0F, 0.0F, fade);
+    appendMaskQuad(maskB, block, BlockCompositePass::MASK_WRITE_ALPHA, 0.0F, 0.0F);
+    if (phase == 1) {
+      maskB.back().readyRed = BlockCompositePass::MASK_WRITE_ALPHA;
+      maskB.back().readyGreen = fade;
+    }
   }
 }
 
@@ -193,7 +199,7 @@ void BlockOverlay::appendHoverQuads(const std::vector<HoverPoint>& points,
   // union over the points, so each point only has to mark where it is: the alpha value is a
   // coverage constant and the shape comes from the shader's distance field. Writing the
   // coverage here, rather than drawing the sprite, keeps the two paths from drifting.
-  constexpr float kHoverCoverage = 0.7F;
+  constexpr float kHoverCoverage = 1.0F;
   for (const auto& point : points) {
     if (!(point.radius > 0.0F)) continue;
     BlockMaskQuad quad;

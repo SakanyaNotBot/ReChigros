@@ -245,8 +245,8 @@ struct GameRenderer::Impl {
     hitFx = nullptr;
     hudArtwork.pause = hudArtwork.timerLine = hudArtwork.noteRing = nullptr;
     hudArtwork.hitOffsetArrow = nullptr;
-    effectGlitchMap = effectGlitchDogMap = effectWireNoise = effectDisplaceMap = nullptr;
-    blockDisplaceMap = blockSparkMap = blockNoiseMap = nullptr;
+    effectGlitchMap = effectGlitchDogMap = effectDisplaceMap = nullptr;
+    blockDisplaceMap = blockSparkMap = blockNoiseMap = officialBlockNoiseMap = nullptr;
     headTextureList.clear();
   }
 
@@ -365,12 +365,12 @@ struct GameRenderer::Impl {
   gl::Texture* hitFx{};
   gl::Texture* effectGlitchMap{};
   gl::Texture* effectGlitchDogMap{};
-  gl::Texture* effectWireNoise{};
   gl::Texture* effectDisplaceMap{};
   // Noise maps the screen-space composite samples while it distorts a zone.
   gl::Texture* blockDisplaceMap{};
   gl::Texture* blockSparkMap{};
   gl::Texture* blockNoiseMap{};
+  gl::Texture* officialBlockNoiseMap{};
 
   // HUD artwork, grouped so the HUD pass receives it as one value.
   struct HudArtwork {
@@ -502,41 +502,6 @@ void GameRenderer::Impl::loadGameplayTextures() {
   pauseHudBlur.prepare();
   dsGrid.prepare(assets);
   kaleido.prepare(assets);
-
-  // Chapter-9 effect samplers; a missing file simply disables its preset.
-  effectGlitchMap = textures.loadAssetFlipped("official_textures/Glitch4in1.png");
-  effectGlitchDogMap = textures.loadAssetFlipped("official_textures/GlitchMap.png");
-  effectWireNoise = textures.loadAssetFlipped("official_textures/WireNoise.png");
-  effectDisplaceMap = textures.loadAssetFlipped("official_textures/DisplaceMap.png");
-  if (effectGlitchMap != nullptr) {
-    effectGlitchMap->setFilter(false);
-    effectGlitchMap->setWrapRepeat(true, true);
-  }
-  if (effectGlitchDogMap != nullptr) {
-    effectGlitchDogMap->setFilter(false);
-    effectGlitchDogMap->setWrapRepeat(true, true);
-  }
-  if (effectDisplaceMap != nullptr) effectDisplaceMap->setFilter(true);
-  if (effectWireNoise != nullptr) effectWireNoise->setWrapRepeat(true, true);
-
-  // Red-zone composite samplers. Background pixels inside a zone are resampled through
-  // the displacement and noise maps, so they have to tile and stay point sampled: a
-  // filtered displacement map would smooth the staircase edge the material depends on.
-  blockDisplaceMap = textures.loadAssetFlipped("official_textures/BlockNoise1.png");
-  blockSparkMap = textures.loadAssetFlipped("official_textures/PointNoise.png");
-  blockNoiseMap = textures.loadAssetFlipped("official_textures/FD_Noise_00000.png");
-  if (blockDisplaceMap != nullptr) {
-    blockDisplaceMap->setFilter(false);
-    blockDisplaceMap->setWrapMirrored(true, true);
-  }
-  if (blockSparkMap != nullptr) {
-    blockSparkMap->setFilter(false);
-    blockSparkMap->setWrapRepeat(true, true);
-  }
-  if (blockNoiseMap != nullptr) {
-    blockNoiseMap->setFilter(false);
-    blockNoiseMap->setWrapMirrored(true, true);
-  }
 
   for (int highlight = 0; highlight < 2; ++highlight) {
     if (holdTextures[highlight] != nullptr) {
@@ -749,12 +714,41 @@ void GameRenderer::Impl::prepareForChart(game::Chart* chart) {
   ametrineLastSec = -1.0;
   blockUpdateLastSec = 0.0;
   if (chart->levelEffects != nullptr) chart->levelEffects->resetChallenge();
+  const bool officialEffects = chart->levelEffects != nullptr || std::any_of(
+      chart->prprEffects.begin(), chart->prprEffects.end(),
+      [](const auto& effect) { return effect.shader.starts_with("official_"); });
+  if (officialEffects) {
+    effectGlitchMap = textures.loadAssetFlipped("official_textures/Glitch4in1.png");
+    effectGlitchDogMap = textures.loadAssetFlipped("official_textures/GlitchMap.png");
+    effectDisplaceMap = textures.loadAssetFlipped("official_textures/DisplaceMap.png");
+    for (auto* texture : {effectGlitchMap, effectGlitchDogMap}) {
+      if (texture == nullptr) continue;
+      texture->setFilter(false);
+      texture->setWrapRepeat(true, true);
+    }
+    if (effectDisplaceMap != nullptr) effectDisplaceMap->setFilter(true);
+  }
+  if (!chart->blockAreaList.empty() && !blockComposite.ready()) {
+    blockDisplaceMap = textures.loadAssetFlipped("official_textures/BlockNoise1.png");
+    blockSparkMap = textures.loadAssetFlipped("official_textures/PointNoise.png");
+    officialBlockNoiseMap = textures.loadAssetFlipped("official_textures/BlockTouchNoise.png");
+    for (auto* texture : {blockDisplaceMap, officialBlockNoiseMap}) {
+      if (texture == nullptr) continue;
+      texture->setFilter(false);
+      texture->setWrapMirrored(true, true);
+    }
+    if (blockSparkMap != nullptr) {
+      blockSparkMap->setFilter(false);
+      blockSparkMap->setWrapRepeat(true, true);
+    }
+    (void)blockComposite.prepare(assets, blockDisplaceMap, blockSparkMap, officialBlockNoiseMap);
+  }
   // The chart-shader setting skips loading the storyboard chain entirely, like the
   // reference does for the shader path.
   if (!disableChartShaderSetting) {
     chain.prepare(assets, chart->prprShaderSources, chart->prprEffects);
   }
-  chain.setAuxTextures(effectGlitchMap, effectGlitchDogMap, effectWireNoise, effectDisplaceMap);
+  chain.setAuxTextures(effectGlitchMap, effectGlitchDogMap, effectDisplaceMap);
   if (!chart->rpeNoiseAreas.empty()) {
     rpeNoise.prepare(chart->packDir, chart->rpeNoiseLayers, assets, blockDisplaceMap,
         blockSparkMap, blockNoiseMap);
@@ -1016,9 +1010,6 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
         reveal.hiddenObjects, reveal.hiddenFloorAlpha) * backdropAlpha;
     if (alpha <= 0.0F) continue;
 
-    const float halfLength = official
-        ? layout.stage.height * scene::LINE_LENGTH_OFFICIAL * std::abs(frame.scaleX)
-        : layout.stage.width * scene::LINE_LENGTH_EDITOR * std::abs(frame.scaleX);
     // The judge-line-width setting scales only plain judge lines, like the reference;
     // storyboard textures and text lines keep their own size.
     const float lineWidth = official
@@ -1087,6 +1078,7 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     // A line that owns text events draws nothing once its text is empty.
     if (frame.hasTextEvents) continue;
 
+    const float halfLength = scene::plainLineHalfLength(layout, frame, official);
     scene::drawPlainLine(batch, frame.x, frame.y, halfLength * outroScale, lineWidth,
         frame.rotateDeg, tint, alpha);
   }
@@ -1558,8 +1550,6 @@ bool GameRenderer::initializeFinish(bool initializeText) {
   if (!impl_->initialized) {
     impl_->textures.awaitPrefetchAssets();
     impl_->loadGameplayTextures();
-    (void)impl_->blockComposite.prepare(impl_->assets, impl_->blockDisplaceMap,
-        impl_->blockSparkMap, impl_->blockNoiseMap);
     const double texturesMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - impl_->initStart).count();
     bindDefaultBlend();
@@ -1982,19 +1972,6 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       batch.setScissor(true, layout.stage.x, layout.stage.y,
           layout.stage.x + layout.stage.width, layout.stage.y + layout.stage.height);
     }
-    if (useRpeNoise) {
-      gl::Texture* underlay = rpeNoise.draw(sceneFbo.color(), chart->rpeNoiseAreas,
-          chart->rpeNoiseLayers, input.chartTimeSec, maskLayout.stage.x, maskLayout.stage.y,
-          maskLayout.stage.width, maskLayout.stage.height, chart->rpeNoiseIgnoreTripleInversion, {},
-          camera.active ? &cameraFrame : nullptr, camera.viewScale, 1);
-      if (underlay != nullptr && underlay->id() != sceneFbo.color().id()) {
-        sceneFbo.bind();
-        glViewport(0, 0, width, height);
-        glDisable(GL_BLEND);
-        fx::BlitPass::instance().draw(*underlay, 1.0F, 1.0F, 1.0F, 1.0F, false);
-        bindDefaultBlend();
-      }
-    }
     // The native ClickBad copies live on the Background sorting layer, under the judge line
     // and under every note sprite, so they are submitted before the line pass.
     if (!blockNotes) drawBadEffects(sceneLayout, input, chart);
@@ -2101,19 +2078,9 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
     maskB.clear();
     blockOverlay.collectMaskQuads(chart->blockAreaList, static_cast<float>(input.chartTimeSec),
         maskA, maskB);
-    if (reveal.active) {
-      const float centerX = layout.centerX();
-      const float centerY = layout.centerY();
-      const auto transform = [centerX, centerY, scale = reveal.scale](fx::BlockMaskQuad& quad) {
-        quad.centerX = centerX + (quad.centerX - centerX) * scale;
-        quad.centerY = centerY + (quad.centerY - centerY) * scale;
-        quad.width *= scale;
-        quad.height *= scale;
-      };
-      std::for_each(maskA.begin(), maskA.end(), transform);
-      std::for_each(maskB.begin(), maskB.end(), transform);
-    }
-    blockComposite.setGeometryScale(reveal.active ? reveal.scale : 1.0F);
+    const fx::BlockRevealTransform blockTransform{
+        layout.centerX(), layout.centerY(), reveal.active ? reveal.scale : 1.0F};
+    blockComposite.setRevealTransform(blockTransform);
     // Held points write the composite's hover channel: the touched spot is rasterised into the
     // second mask's alpha with the shipped sprite, and the composite reads it back as a soft
     // union. Without this quads list the hover term can never be non-zero, however many fingers
@@ -2126,8 +2093,9 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
         const auto& point = input.touches.points[index];
         if (!(point.scale > 0.0F)) continue;
         fx::BlockOverlay::HoverPoint hover;
-        hover.centerX = point.x;
-        hover.centerY = point.y;
+        const auto position = blockTransform.toEffectPoint(point.x, point.y);
+        hover.centerX = position[0];
+        hover.centerY = position[1];
         hover.radius = hoverSize * point.scale * 0.5F;
         hoverPoints.push_back(hover);
       }
@@ -2209,9 +2177,10 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
     const auto compositeRpeNoise = [&](gl::Texture* source) {
       if (!useRpeNoise || source == nullptr) return source;
       gl::Texture* composited = rpeNoise.draw(*source, chart->rpeNoiseAreas,
-          chart->rpeNoiseLayers, input.chartTimeSec, maskLayout.stage.x, maskLayout.stage.y,
-          maskLayout.stage.width, maskLayout.stage.height, chart->rpeNoiseIgnoreTripleInversion,
-          rpeNoiseTouches, camera.active ? &cameraFrame : nullptr, camera.viewScale, 2);
+          chart->rpeNoiseLayers, input.chartTimeSec, layout.stage.x, layout.stage.y,
+          layout.stage.width, layout.stage.height, chart->rpeNoiseIgnoreTripleInversion,
+          rpeNoiseTouches, camera.active ? &cameraFrame : nullptr, camera.viewScale, 2,
+          reveal.active ? reveal.scale : 1.0F, chart->offset);
       if (composited == nullptr || composited->id() == source->id()) return source;
       glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo());
       glViewport(0, 0, width, height);
@@ -2397,8 +2366,19 @@ void GameRenderer::resetJudgementEffects(game::Chart* chart) {
   impl_->clickEffects.reset(*chart);
 }
 
-void GameRenderer::prefetchChartTextures(const game::Chart& chart) {
-  if (impl_ != nullptr) impl_->prefetchLineTextures(chart);
+void GameRenderer::prefetchChartTextures(const game::Chart& chart, bool disableChartShader) {
+  if (impl_ == nullptr) return;
+  impl_->prefetchLineTextures(chart);
+  if (!disableChartShader) impl_->chain.prefetchAuxTextures(impl_->assets, chart.prprEffects);
+  std::vector<std::string> assets;
+  if (!chart.blockAreaList.empty()) assets = {"official_textures/BlockNoise1.png",
+      "official_textures/PointNoise.png", "official_textures/BlockTouchNoise.png"};
+  if (chart.levelEffects != nullptr || std::any_of(chart.prprEffects.begin(), chart.prprEffects.end(),
+      [](const auto& effect) { return effect.shader.starts_with("official_"); })) {
+    assets.insert(assets.end(), {"official_textures/Glitch4in1.png", "official_textures/GlitchMap.png",
+        "official_textures/DisplaceMap.png", "official_textures/KaleidoNormal.png", "official_textures/KaleidoCol.png"});
+  }
+  if (!assets.empty()) impl_->textures.beginPrefetchAssets(assets);
 }
 
 void GameRenderer::retryFailedTextures() {
@@ -2411,12 +2391,7 @@ void GameRenderer::prefetchGameplayTextures(const std::filesystem::path& skinDir
   impl_->prefetchStarted = true;
   impl_->prefetchSkinKey_ = skinDirectory;
   std::vector<std::string> assets = {
-      "res/pause.png", "res/timerLine.png", "res/NoteRing.png", "res/arrow.png",
-      "official_textures/Glitch4in1.png", "official_textures/GlitchMap.png",
-      "official_textures/WireNoise.png", "official_textures/DisplaceMap.png",
-      "official_textures/BlockNoise1.png", "official_textures/PointNoise.png",
-      "official_textures/FD_Noise_00000.png", "official_textures/KaleidoNormal.png",
-      "official_textures/KaleidoCol.png"};
+      "res/pause.png", "res/timerLine.png", "res/NoteRing.png", "res/arrow.png"};
   std::vector<std::filesystem::path> files;
   const auto resolve = [&](const char* name, const char* fallback) {
     if (!skinDirectory.empty()) {

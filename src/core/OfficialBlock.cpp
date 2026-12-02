@@ -75,10 +75,11 @@ void OfficialBlock::update(float t, float stageX, float stageY, float screenW, f
   visible = t >= appearTime && t < disappearTime;
   active = t >= enableTime && t < disableTime;
 
-  // The disabled-fade coroutine starts on the invisible -> visible edge while inactive.
-  if (visible && !wasVisible_ && !active) {
+  // An initially active sprite keeps its white colour when it later becomes disabled.
+  // Only a sprite first shown while inactive starts the disabled-fade coroutine.
+  if (visible && !wasVisible_) {
     showStarted = true;
-    showElapsedSec_ = 0.0F;
+    showElapsedSec_ = active ? DISABLED_SHOW_DURATION : 0.0F;
   } else if (!visible) {
     showStarted = false;
     showElapsedSec_ = 0.0F;
@@ -218,20 +219,18 @@ void OfficialBlock::toLocal(float x, float y, std::array<float, 2>& out) const n
 }
 
 bool OfficialBlock::containsOriginal(float x, float y) const noexcept {
-  if (halfW < MIN_SCALE || halfH < MIN_SCALE) return false;
+  if (halfW * 2.0F < MIN_SCALE || halfH * 2.0F < MIN_SCALE) return false;
   std::array<float, 2> local{};
   toLocal(x, y, local);
   return std::abs(local[0]) <= 0.5F && std::abs(local[1]) <= 0.5F;
 }
 
 bool OfficialBlock::containsInset(float x, float y, float screenHeight) const noexcept {
-  if (halfW < MIN_SCALE || halfH < MIN_SCALE) return false;
+  if (halfW * 2.0F < MIN_SCALE || halfH * 2.0F < MIN_SCALE) return false;
   const auto insetPx = TOUCH_INSET_SCREEN_HEIGHT_RATIO * std::max(screenHeight, 0.0F);
-  const auto insetX = std::min(insetPx / (2.0F * halfW), MAX_TOUCH_INSET_LOCAL);
-  const auto insetY = std::min(insetPx / (2.0F * halfH), MAX_TOUCH_INSET_LOCAL);
   const auto sign = isSubtract ? 1.0F : -1.0F;
-  const auto halfX = 0.5F + insetX * sign;
-  const auto halfY = 0.5F + insetY * sign;
+  const auto halfX = std::max(0.0F, 0.5F + insetPx / (2.0F * halfW) * sign);
+  const auto halfY = std::max(0.0F, 0.5F + insetPx / (2.0F * halfH) * sign);
   std::array<float, 2> local{};
   toLocal(x, y, local);
   return std::abs(local[0]) <= halfX && std::abs(local[1]) <= halfY;
@@ -282,7 +281,7 @@ void OfficialBlock::syncToChartTime(float t) {
   wasVisible_ = visible;
   if (visible) {
     showStarted = true;
-    auto elapsed = t - appearTime;
+    auto elapsed = enableTime <= appearTime ? DISABLED_SHOW_DURATION : t - appearTime;
     if (elapsed < 0.0F) elapsed = 0.0F;
     if (elapsed > DISABLED_SHOW_DURATION) elapsed = DISABLED_SHOW_DURATION;
     showElapsedSec_ = elapsed;

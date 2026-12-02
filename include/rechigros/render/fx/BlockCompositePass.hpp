@@ -3,6 +3,7 @@
 #include "rechigros/render/fx/FullscreenPass.hpp"
 #include "rechigros/render/gl/Framebuffer.hpp"
 
+#include <array>
 #include <filesystem>
 #include <vector>
 
@@ -21,12 +22,23 @@ struct BlockMaskQuad {
   float green{};
   float blue{};
   float alpha{};
+  float readyRed{};
+  float readyGreen{};
+};
+
+struct BlockRevealTransform {
+  float centerX{};
+  float centerY{};
+  float scale{1.0F};
+
+  [[nodiscard]] std::array<float, 2> toEffectPoint(float x, float y) const noexcept;
+  [[nodiscard]] std::array<float, 2> toScenePoint(float x, float y) const noexcept;
 };
 
 // The screen-space composite that makes the picture look torn inside a red zone.
 //
-// The caller rasterises the visible zones into two mask targets, and two pre-passes turn
-// those masks into a coverage target and an edge/glow target at reduced resolution. The
+  // The caller rasterises the visible zones into mask targets, and two pre-passes turn
+// those masks into a coverage target and an edge target at reduced resolution. The
 // composite then replaces the scene inside the covered area with a displaced, tinted and
 // spark-overlaid resample of it, and leaves everything else untouched. The scene being
 // resampled is a colour copy of the finished frame, so it must be a texture rather than
@@ -36,15 +48,13 @@ struct BlockMaskQuad {
 // unchanged and the shader program rewrites the legacy spellings for the active context.
 class BlockCompositePass final {
 public:
-  // Number of ping-pong dilation steps that build the outer glow.
-  static constexpr int GLOW_PASSES = 5;
   // Coverage gate applied to the subtract mask, as the shipped material thresholds it.
   static constexpr float GATE_LOW = 0.09F;
   static constexpr float GATE_HIGH = 0.12F;
   // One sprite writes 0.1 into a mask; two overlapping sprites write 0.2.
   static constexpr float MASK_WRITE_ALPHA = 0.1F;
   // Reduced resolution of every intermediate target: the masks and the coverage target
-  // are sampled point-wise, the edge/glow target bilinearly.
+  // are sampled point-wise, the edge target bilinearly.
   static constexpr int MASK_DIVISOR = 8;
   static constexpr int COMPOSE_DIVISOR = 8;
   static constexpr int EFFECT_DIVISOR = 4;
@@ -53,16 +63,11 @@ public:
   // Diagonal direction of the noise displacement.
   static constexpr float DISPLACE_DIRECTION = 0.70710678F;
 
-  // Weight of one glow ring; ring 0 is the outermost and carries the least weight.
-  [[nodiscard]] static float glowRingWeight(int pass) noexcept;
-  // Coverage gate: 1 where the mask is at least GATE_LOW, -1 where it reaches GATE_HIGH,
-  // 0 between. A hole written twice therefore cancels instead of being dropped.
+  // A subtract write is enabled only between the low and high thresholds.
   [[nodiscard]] static float gate(float value) noexcept;
+  [[nodiscard]] static std::array<float, 2> disabledSubtract(float count, float fade) noexcept;
   // Size of a reduced target for a screen dimension, never below one texel.
   [[nodiscard]] static int reducedSize(int screenPixels, int divisor) noexcept;
-  // Size after adapting a reduced target to a scaled play field, quantized to avoid
-  // reallocating every frame during a transition.
-  [[nodiscard]] static int reducedSizeForScale(int screenPixels, int divisor, float scale) noexcept;
 
   // Loads both shaders. The three noise textures are owned by the caller's texture cache.
   [[nodiscard]] bool prepare(
@@ -78,27 +83,25 @@ public:
 
   // Allocates the masks and the reduced targets for a viewport of this size.
   void resize(int width, int height) noexcept;
-  // Reallocates reduced targets when the play field changes scale, so a smaller field keeps
-  // more texels per displayed zone instead of magnifying a coarse mask.
-  void setGeometryScale(float scale) noexcept;
+  // The effects stay in full-size coordinates and are transformed only at composition.
+  void setRevealTransform(BlockRevealTransform transform) noexcept;
 
   // Rows the composite may treat as the play field, in screen pixels. Pixels outside it
   // are left untouched, which keeps the composite from distorting a letterbox. Defaults
   // to the whole viewport.
   void setStageRect(float left, float top, float right, float bottom) noexcept;
 
-  // Mask targets the caller rasterises the zones into: 0 accumulates the visible layer,
-  // 1 accumulates the subtract and ready layers. Both are cleared by rasteriseMasks().
+  // Mask targets: 0 holds active coverage and disabled fades, 1 holds disabled subtract
+  // counts, ready normals and hover, 2 holds ready subtract counts and fades.
   [[nodiscard]] gl::Framebuffer& mask(int index) noexcept { return maskFbo_[index]; }
   void clearMasks() noexcept;
 
-  // Rasterises both masks in one call. `maskA` quads accumulate into the R, G and B
-  // channels of the first mask, `maskB` quads into the R, G and B channels of the
-  // second; the caller decides which channel each zone writes by filling the colour.
+  // Rasterises the packed masks in one call. `maskA` uses RGBA; `maskB` uses RG and
+  // hover alpha, with readyRed/readyGreen routed to the third target.
   void rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQuads,
       const std::vector<BlockMaskQuad>& maskBQuads) noexcept;
 
-  // Runs the compose, edge and glow pre-passes for this frame. Kept separate from the
+  // Runs the compose and edge pre-passes for this frame. Kept separate from the
   // composite draw so a diagnostic caller can inspect the intermediate targets.
   void runPrepasses(float chartTimeSec);
 
@@ -130,7 +133,6 @@ public:
   // Intermediate targets, exposed so a standalone probe can dump each stage.
   [[nodiscard]] gl::Framebuffer& composeTarget() noexcept { return compose_; }
   [[nodiscard]] gl::Framebuffer& effectTarget() noexcept { return effect_; }
-  [[nodiscard]] gl::Framebuffer& pingTarget(int index) noexcept { return ping_[index]; }
 
 private:
   void uploadMaterials() const;
@@ -150,9 +152,8 @@ private:
   // Reused between frames: a chapter-level chart can hand over dozens of quads per frame
   // and allocating the vertex staging buffer each time would churn the heap mid-frame.
   std::vector<float> maskVertices_;
-  gl::Framebuffer maskFbo_[2];
+  gl::Framebuffer maskFbo_[3];
   gl::Framebuffer compose_;
-  gl::Framebuffer ping_[2];
   gl::Framebuffer effect_;
   gl::Texture* displaceMap_{};
   gl::Texture* sparkMap_{};
@@ -167,7 +168,7 @@ private:
   unsigned int hoverVao_{};
   int width_{};
   int height_{};
-  float geometryScale_{1.0F};
+  BlockRevealTransform revealTransform_;
   float stageLeft_{};
   float stageTop_{};
   float stageRight_{};

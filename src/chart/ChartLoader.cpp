@@ -792,8 +792,10 @@ void applyPrprExtra(game::Chart& chart, const std::filesystem::path& chartDirect
   const auto bpmIt = root.find("bpm");
   const auto segments = bpmIt != root.end() ? parseBpmSegments(*bpmIt) : std::vector<BpmSegment>{};
 
+  // An embedded array, including an empty one, owns the shader timeline. Sidecar videos
+  // and resources remain available without running the same effects a second time.
   if (const auto effectsIt = root.find("effects");
-      effectsIt != root.end() && effectsIt->is_array()) {
+      !chart.hasEmbeddedEffects && effectsIt != root.end() && effectsIt->is_array()) {
     for (const auto& item : *effectsIt) {
       if (!item.is_object()) continue;
       const auto shaderIt = item.find("shader");

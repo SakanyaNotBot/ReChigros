@@ -24,6 +24,7 @@ public:
   std::shared_ptr<BpmTimeline> bpmTimeline;
   std::filesystem::path packDir;
   std::vector<PrprEffect> prprEffects;
+  bool hasEmbeddedEffects{};
   std::vector<PrprVideo> prprVideos;
   std::array<int, 8> attachUiLineIndex{-1,-1,-1,-1,-1,-1,-1,-8};
   bool useAttachUiFix{true};

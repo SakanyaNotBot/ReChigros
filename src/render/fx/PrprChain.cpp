@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <sstream>
+#include <stb_image.h>
 
 namespace rechigros::render::fx {
 namespace {
@@ -383,6 +384,12 @@ void PrprChain::release() noexcept {
   noiseTarget_.reset();
   noiseClockBaseSec_ = 0.0;
   frozenNoiseClock_ = false;
+  if (wireNoiseArray_ != 0) glDeleteTextures(1, &wireNoiseArray_);
+  wireNoiseArray_ = 0;
+  wireNoiseSize_ = 0;
+  if (wireNoiseLoad_.valid()) wireNoiseLoad_.wait();
+  wireNoiseLoad_ = {};
+  wireNoiseSource_.clear();
 }
 
 gl::Texture* PrprChain::prepareVignetteNoise(const game::PrprEffect& effect, int screenWidth,
@@ -480,16 +487,89 @@ gl::Texture* PrprChain::applyBloom(const game::PrprEffect& effect, gl::Texture* 
 }
 
 void PrprChain::setAuxTextures(gl::Texture* glitchMap, gl::Texture* glitchDogMap,
-    gl::Texture* wireNoise, gl::Texture* displaceMap) noexcept {
+    gl::Texture* displaceMap) noexcept {
   glitchMap_ = glitchMap;
   glitchDogMap_ = glitchDogMap;
-  wireNoise_ = wireNoise;
   displaceMap_ = displaceMap;
+}
+
+void PrprChain::prefetchAuxTextures(const std::filesystem::path& assetRoot,
+    const std::vector<game::PrprEffect>& effects) {
+  if (std::none_of(effects.begin(), effects.end(), [](const game::PrprEffect& effect) {
+        return effect.shader == "official_glitch_dog";
+      })) return;
+  if (wireNoiseSource_ == assetRoot && (wireNoiseArray_ != 0 || wireNoiseLoad_.valid())) return;
+  wireNoiseSource_ = assetRoot;
+  wireNoiseLoad_ = std::async(std::launch::async, [assetRoot] {
+    return decodeWireNoise(assetRoot);
+  });
+}
+
+PrprChain::WireNoiseData PrprChain::decodeWireNoise(const std::filesystem::path& assetRoot) {
+  WireNoiseData result;
+  const auto bytes = platform::AssetManager::readBinary(assetRoot,
+      "official_textures/WireNoise.png");
+  int width = 0;
+  int height = 0;
+  int channels = 0;
+  unsigned char* pixels = bytes.empty() ? nullptr : stbi_load_from_memory(bytes.data(),
+      static_cast<int>(bytes.size()), &width, &height, &channels, 1);
+  constexpr int kLayers = 11;
+  if (pixels == nullptr) return result;
+  if (width <= 0 || height != width * kLayers) {
+    stbi_image_free(pixels);
+    return result;
+  }
+  // Each image is flipped independently: array layer zero must remain layer zero.
+  const auto layerBytes = static_cast<std::size_t>(width) * width;
+  result.size = width;
+  result.pixels.resize(layerBytes * kLayers);
+  for (int layer = 0; layer < kLayers; ++layer) {
+    for (int row = 0; row < width; ++row) {
+      std::copy_n(pixels + layerBytes * layer + static_cast<std::size_t>(width - 1 - row) * width,
+          width, result.pixels.data() + layerBytes * layer + static_cast<std::size_t>(row) * width);
+    }
+  }
+  stbi_image_free(pixels);
+  return result;
+}
+
+void PrprChain::prepareWireNoise() {
+  if (wireNoiseArray_ != 0) return;
+  auto data = wireNoiseSource_ == assetRoot_ && wireNoiseLoad_.valid()
+      ? wireNoiseLoad_.get() : decodeWireNoise(assetRoot_);
+  if (data.pixels.empty()) return;
+  const int width = data.size;
+  constexpr int kLayers = 11;
+  glGenTextures(1, &wireNoiseArray_);
+  if (wireNoiseArray_ == 0) return;
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D_ARRAY, wireNoiseArray_);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+  glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_R8, width, width, kLayers, 0,
+      GL_RED, GL_UNSIGNED_BYTE, data.pixels.data());
+  glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+  wireNoiseSize_ = width;
+  wireNoiseSource_ = assetRoot_;
 }
 
 void PrprChain::prepare(const std::filesystem::path& assetRoot,
     const std::unordered_map<std::string, std::string>& chartSources,
     const std::vector<game::PrprEffect>& effects) {
+  if (assetRoot_ != assetRoot) {
+    if (wireNoiseArray_ != 0) glDeleteTextures(1, &wireNoiseArray_);
+    wireNoiseArray_ = 0;
+    wireNoiseSize_ = 0;
+    if (wireNoiseSource_ != assetRoot) {
+      if (wireNoiseLoad_.valid()) wireNoiseLoad_.wait();
+      wireNoiseLoad_ = {};
+      wireNoiseSource_.clear();
+    }
+  }
   assetRoot_ = assetRoot;
   programs_.clear();
 
@@ -504,6 +584,10 @@ void PrprChain::prepare(const std::filesystem::path& assetRoot,
     presetNames[key] = effect.shader;
     portableNames[key] = portablePrSource(effect);
     if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+  }
+
+  if (std::find(keys.begin(), keys.end(), "official_glitch_dog") != keys.end()) {
+    prepareWireNoise();
   }
 
   // Live playback starts the noise phase here; offscreen capture derives it from chart time.
@@ -651,12 +735,17 @@ void PrprChain::applyPass(const game::PrprEffect& effect, Program& program, gl::
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, glitchMap_->id());
     shader.set1i("glitchMap", 1);
-    shader.set1i("glitchDogMap", 1);
   }
-  if (wireNoise_ != nullptr) {
+  if (glitchDogMap_ != nullptr) {
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, glitchDogMap_->id());
+    shader.set1i("glitchDogMap", 5);
+  }
+  if (wireNoiseArray_ != 0) {
     glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, wireNoise_->id());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, wireNoiseArray_);
     shader.set1i("wireNoise", 2);
+    shader.set2f("wireNoiseTexelSize", 1.0F / wireNoiseSize_, 1.0F / wireNoiseSize_);
   }
   if (displaceMap_ != nullptr) {
     glActiveTexture(GL_TEXTURE3);
@@ -738,12 +827,17 @@ void PrprChain::applyPassScissored(const game::PrprEffect& effect, Program& prog
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, glitchMap_->id());
     shader.set1i("glitchMap", 1);
-    shader.set1i("glitchDogMap", 1);
   }
-  if (wireNoise_ != nullptr) {
+  if (glitchDogMap_ != nullptr) {
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, glitchDogMap_->id());
+    shader.set1i("glitchDogMap", 5);
+  }
+  if (wireNoiseArray_ != 0) {
     glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, wireNoise_->id());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, wireNoiseArray_);
     shader.set1i("wireNoise", 2);
+    shader.set2f("wireNoiseTexelSize", 1.0F / wireNoiseSize_, 1.0F / wireNoiseSize_);
   }
   if (displaceMap_ != nullptr) {
     glActiveTexture(GL_TEXTURE3);

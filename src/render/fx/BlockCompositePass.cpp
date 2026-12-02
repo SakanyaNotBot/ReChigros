@@ -20,7 +20,7 @@ const char* const kCompositeShader = "official_shaders/block_composite.glsl";
 // order the shader declares them in: compose transform and strength, then the active and
 // disabled looks, then the spark and shine controls.
 constexpr float kMatParams[8][4] = {
-    {0.8F, 0.667F, 0.667F, 0.8F},
+    {0.8F, 0.667F, 0.667F, 0.0F},
     {5.69F, 0.2F, 2.39F, 0.411F},
     {1.5F, 0.15F, 6.0F, 37.9F},
     {0.12F, 0.0F, 0.5F, 0.47F},
@@ -35,7 +35,7 @@ constexpr float kMatColors[7][4] = {
     {0.7132075F, 0.235493F, 0.235493F, 1.0F},
     {1.0F, 0.1792452F, 0.1792452F, 1.0F},
     {1.0F, 0.2849057F, 0.2849057F, 1.0F},
-    {0.497F, 0.138F, 0.138F, 0.4F},
+    {0.497F, 0.13766898F, 0.13766898F, 0.4F},
     {1.0F, 0.0F, 0.0F, 1.0F},
     {1.0F, 1.0F, 1.0F, 1.0F},
 };
@@ -145,22 +145,15 @@ void appendQuad(std::vector<float>& out, const BlockMaskQuad& quad, int width, i
 
 } // namespace
 
-float BlockCompositePass::glowRingWeight(int pass) noexcept {
-  if (pass < 0 || pass >= GLOW_PASSES) return 0.0F;
-  // The chain weights each ring by its remaining reach over the sum of the reach values,
-  // so the innermost ring carries the most weight.
-  float sum = 0.0F;
-  for (int ring = 1; ring <= GLOW_PASSES; ++ring) {
-    sum += static_cast<float>(ring);
-  }
-  if (!(sum > 0.0F)) return 0.0F;
-  return static_cast<float>(GLOW_PASSES - pass) / sum;
+float BlockCompositePass::gate(float value) noexcept {
+  return value >= GATE_LOW && value < GATE_HIGH ? 1.0F : 0.0F;
 }
 
-float BlockCompositePass::gate(float value) noexcept {
-  if (value >= GATE_HIGH) return -1.0F;
-  if (value >= GATE_LOW) return 1.0F;
-  return 0.0F;
+std::array<float, 2> BlockCompositePass::disabledSubtract(float count, float fade) noexcept {
+  const float progress = std::clamp((0.2F - fade) * 10.0F, 0.0F, 1.0F);
+  const float coverage = gate(count) + progress * progress * (3.0F - 2.0F * progress);
+  return {std::clamp(coverage, 0.0F, 1.0F),
+      std::clamp(fade * coverage * 10.0F, 0.0F, 1.0F)};
 }
 
 int BlockCompositePass::reducedSize(int screenPixels, int divisor) noexcept {
@@ -168,11 +161,14 @@ int BlockCompositePass::reducedSize(int screenPixels, int divisor) noexcept {
   return std::max(1, screenPixels / divisor);
 }
 
-int BlockCompositePass::reducedSizeForScale(int screenPixels, int divisor, float scale) noexcept {
-  const float clamped = std::clamp(std::isfinite(scale) ? scale : 1.0F, 0.05F, 1.0F);
-  const float quantized = std::max(0.05F, std::round(clamped * 20.0F) / 20.0F);
-  const int effectiveDivisor = std::max(1, static_cast<int>(std::lround(divisor * quantized)));
-  return reducedSize(screenPixels, effectiveDivisor);
+std::array<float, 2> BlockRevealTransform::toEffectPoint(float x, float y) const noexcept {
+  if (scale == 1.0F) return {x, y};
+  return {centerX + (x - centerX) / scale, centerY + (y - centerY) / scale};
+}
+
+std::array<float, 2> BlockRevealTransform::toScenePoint(float x, float y) const noexcept {
+  if (scale == 1.0F) return {x, y};
+  return {centerX + (x - centerX) * scale, centerY + (y - centerY) * scale};
 }
 
 bool BlockCompositePass::prepare(
@@ -211,8 +207,12 @@ void BlockCompositePass::release() noexcept {
   maskVbo_ = 0;
   for (auto& target : maskFbo_) target.reset();
   compose_.reset();
-  for (auto& target : ping_) target.reset();
   effect_.reset();
+  hoverProgram_.reset();
+  hoverTexture_.reset();
+  if (hoverVao_ != 0) glDeleteVertexArrays(1, &hoverVao_);
+  hoverVao_ = 0;
+  hoverReady_ = false;
   width_ = 0;
   height_ = 0;
   stageLeft_ = stageTop_ = stageRight_ = stageBottom_ = 0.0F;
@@ -253,22 +253,16 @@ void BlockCompositePass::resize(int width, int height) noexcept {
   height_ = std::max(1, height);
   // Every mask and the coverage target are screen/8 with point filtering: that reduced
   // resolution is what turns the zone outline into the staircase the material shows.
-  const int maskWidth = reducedSizeForScale(width_, MASK_DIVISOR, geometryScale_);
-  const int maskHeight = reducedSizeForScale(height_, MASK_DIVISOR, geometryScale_);
+  const int maskWidth = reducedSize(width_, MASK_DIVISOR);
+  const int maskHeight = reducedSize(height_, MASK_DIVISOR);
   for (auto& target : maskFbo_) {
     target.resize(maskWidth, maskHeight);
     target.color().setFilter(false);
   }
-  compose_.resize(reducedSizeForScale(width_, COMPOSE_DIVISOR, geometryScale_),
-      reducedSizeForScale(height_, COMPOSE_DIVISOR, geometryScale_));
+  compose_.resize(reducedSize(width_, COMPOSE_DIVISOR),
+      reducedSize(height_, COMPOSE_DIVISOR));
   compose_.color().setFilter(false);
-  for (auto& target : ping_) {
-    target.resize(reducedSizeForScale(width_, EFFECT_DIVISOR, geometryScale_),
-        reducedSizeForScale(height_, EFFECT_DIVISOR, geometryScale_));
-    target.color().setFilter(false);
-  }
-  effect_.resize(reducedSizeForScale(width_, EFFECT_DIVISOR, geometryScale_),
-      reducedSizeForScale(height_, EFFECT_DIVISOR, geometryScale_));
+  effect_.resize(maskWidth * 2, maskHeight * 2);
   effect_.color().setFilter(true);
   setStageRect(0.0F, 0.0F, static_cast<float>(width_), static_cast<float>(height_));
   glBindFramebuffer(GL_FRAMEBUFFER, static_cast<unsigned int>(previousFbo));
@@ -276,12 +270,10 @@ void BlockCompositePass::resize(int width, int height) noexcept {
       previousViewport[3]);
 }
 
-void BlockCompositePass::setGeometryScale(float scale) noexcept {
-  const float clamped = std::clamp(std::isfinite(scale) ? scale : 1.0F, 0.05F, 1.0F);
-  const float quantized = std::max(0.05F, std::round(clamped * 20.0F) / 20.0F);
-  if (std::abs(quantized - geometryScale_) < 1.0e-5F) return;
-  geometryScale_ = quantized;
-  if (width_ > 0 && height_ > 0) resize(width_, height_);
+void BlockCompositePass::setRevealTransform(BlockRevealTransform transform) noexcept {
+  transform.scale = std::clamp(std::isfinite(transform.scale) ? transform.scale : 1.0F,
+      0.05F, 1.0F);
+  revealTransform_ = transform;
 }
 
 void BlockCompositePass::setStageRect(float left, float top, float right, float bottom) noexcept {
@@ -335,7 +327,7 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
 
   auto& vertices = maskVertices_;
   vertices.clear();
-  vertices.reserve(maskAQuads.size() * 6U * 6U + maskBQuads.size() * 6U * 6U);
+  vertices.reserve((maskAQuads.size() + maskBQuads.size() * 2U) * 6U * 6U);
   // These are float indices into the interleaved buffer; glDrawArrays takes vertex indices,
   // and every vertex is kFloatsPerVertex floats. Using the float index directly skipped the
   // first two thirds of the second mask's geometry, so any quad whose range started past the
@@ -352,14 +344,25 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
     if (quad.alpha > 0.0F) continue;
     appendQuad(vertices, quad, width_, height_);
   }
+  const std::size_t firstReadyFloat = vertices.size();
+  for (const auto& quad : maskBQuads) {
+    if (!(quad.readyRed > 0.0F)) continue;
+    auto ready = quad;
+    ready.red = quad.readyRed;
+    ready.green = quad.readyGreen;
+    ready.blue = ready.alpha = 0.0F;
+    appendQuad(vertices, ready, width_, height_);
+  }
   const std::size_t firstA = firstAFloat / kFloatsPerVertex;
   const std::size_t firstB = firstBFloat / kFloatsPerVertex;
+  const std::size_t firstReady = firstReadyFloat / kFloatsPerVertex;
   const std::size_t vertexCountA = firstB - firstA;
-  const std::size_t vertexCountB = vertices.size() / kFloatsPerVertex - firstB;
+  const std::size_t vertexCountB = firstReady - firstB;
+  const std::size_t vertexCountReady = vertices.size() / kFloatsPerVertex - firstReady;
 
   // Hover quads carry a non-zero alpha in the second mask. They are emitted separately with
-  // UVs so the shipped sprite supplies the coverage picture; the zone quads keep alpha zero
-  // and never enter this path.
+  // UVs so the shipped sprite supplies the coverage picture; second-mask zone quads keep
+  // alpha zero and never enter this path.
   hoverVertices_.clear();
   for (const auto& quad : maskBQuads) {
     if (quad.alpha <= 0.0F) continue;
@@ -394,7 +397,7 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
         vertices.data(), GL_STREAM_DRAW);
   }
-  // Every target is cleared even when it receives no geometry: the composite samples both.
+  // Every target is cleared even when it receives no geometry: the prepasses sample all three.
   for (auto& target : maskFbo_) {
     if (!target.valid()) continue;
     target.bind();
@@ -409,6 +412,7 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
   };
   drawMask(0, firstA, vertexCountA);
   drawMask(1, firstB, vertexCountB);
+  drawMask(2, firstReady, vertexCountReady);
 
   // The hover channel is drawn into the second mask after the zone quads, using the shipped
   // sprite's alpha rather than a constant. Quads that carry a hover coverage are emitted by
@@ -492,22 +496,9 @@ bool BlockCompositePass::ensureHoverProgram(const std::filesystem::path& assetRo
 void BlockCompositePass::uploadMaterials() const {
   auto& program = const_cast<gl::ShaderProgram&>(composite_.program());
   program.use();
-  // Displacement amplitudes are in screen UV space. When the reveal camera shrinks the
-  // stage, those offsets must shrink with it or a small zone is warped far past its own
-  // boundary instead of merely wobbling at its edge.
-  float params[8][4];
-  std::memcpy(params, kMatParams, sizeof(params));
-  params[1][2] *= geometryScale_;  // sparkDisplace
-  params[4][3] *= geometryScale_;  // noiseDispStr
-  float extra[5][4];
-  std::memcpy(extra, kMatExtra, sizeof(extra));
-  extra[0][3] *= geometryScale_;   // compose displacement strength
-  extra[1][3] *= geometryScale_;   // active scene displacement
-  extra[3][1] *= geometryScale_;   // disabled-zone displacement
-  extra[4][1] *= geometryScale_;   // touch-hover displacement
-  glUniform4fv(program.uniform("matParams[0]"), 8, &params[0][0]);
+  glUniform4fv(program.uniform("matParams[0]"), 8, &kMatParams[0][0]);
   glUniform4fv(program.uniform("matColors[0]"), 7, &kMatColors[0][0]);
-  glUniform4fv(program.uniform("matExtra[0]"), 5, &extra[0][0]);
+  glUniform4fv(program.uniform("matExtra[0]"), 5, &kMatExtra[0][0]);
 }
 
 void BlockCompositePass::runPrepasses(float chartTimeSec) {
@@ -540,6 +531,7 @@ void BlockCompositePass::runPrepasses(float chartTimeSec) {
   bindTexture(1, "maskA", &maskFbo_[0].color(), program);
   bindTexture(2, "maskB", &maskFbo_[1].color(), program);
   bindTexture(3, "composeRT", &compose_.color(), program);
+  bindTexture(4, "readyMask", &maskFbo_[2].color(), program);
   FullscreenQuad::instance().draw();
 
   // One dilation step produces the outline of the covered area.
@@ -549,25 +541,6 @@ void BlockCompositePass::runPrepasses(float chartTimeSec) {
   glClear(GL_COLOR_BUFFER_BIT);
   program.set1i("passMode", 2);
   FullscreenQuad::instance().draw();
-
-  // The glow accumulates weighted rings outside the covered area. The chain ping-pongs
-  // between two targets and the last step writes only the accumulated channel into the
-  // effect target, so the outline in R survives.
-  const int last = GLOW_PASSES - 1;
-  for (int pass = 0; pass < GLOW_PASSES; ++pass) {
-    gl::Framebuffer& source = pass == 0 ? compose_ : ping_[(pass % 2) == 1 ? 0 : 1];
-    gl::Framebuffer& destination = pass < last ? ping_[pass % 2 == 0 ? 0 : 1] : effect_;
-    destination.bind();
-    glViewport(0, 0, destination.width(), destination.height());
-    program.set1i("passMode", 3);
-    program.set1f("passWeight", glowRingWeight(pass));
-    program.set1f("glowFirstPass", pass == 0 ? 1.0F : 0.0F);
-    bindTexture(4, "pingTex", &source.color(), program);
-    bindTexture(3, "composeRT", &compose_.color(), program);
-    if (pass == last) glColorMask(GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
-    FullscreenQuad::instance().draw();
-    if (pass == last) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  }
 
   glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFbo));
   glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
@@ -594,8 +567,7 @@ void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const Touc
   const GLboolean scissorWasOn = glIsEnabled(GL_SCISSOR_TEST);
   const GLboolean depthWasOn = glIsEnabled(GL_DEPTH_TEST);
   GLboolean colorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
-  // GL_COLOR_WRITEMASK is the query name for the glColorMask state on both the desktop
-  // and the ES flavour; the write mask is restored because the glow chain toggles it.
+  // Preserve the frame's channel write mask alongside its other GL state.
   glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
 
   // The pre-passes change the bound target; they restore it themselves, and the composite
@@ -613,7 +585,13 @@ void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const Touc
   program.set1f("time", chartTimeSec / TIME_DIVISOR);
   program.set1f("timeY", chartTimeSec);
   program.set2f("screenSize", static_cast<float>(width_), static_cast<float>(height_));
+  program.set2f("maskSize", static_cast<float>(maskFbo_[1].width()),
+      static_cast<float>(maskFbo_[1].height()));
+  program.set2f("effectSize", static_cast<float>(effect_.width()),
+      static_cast<float>(effect_.height()));
   program.set4f("stageRect", stageLeft_, stageTop_, stageRight_, stageBottom_);
+  program.set3f("revealTransform", revealTransform_.centerX / static_cast<float>(width_),
+      1.0F - revealTransform_.centerY / static_cast<float>(height_), revealTransform_.scale);
   program.set2f("displaceDirection", DISPLACE_DIRECTION, DISPLACE_DIRECTION);
   // Touch hover state. The reference uploads the live held points, and a shine that runs on
   // real time rather than the chart clock so a paused chart does not freeze the glow.
@@ -622,8 +600,12 @@ void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const Touc
   if (touchCount > 0) {
     float positions[20]{};
     for (int index = 0; index < touchCount; ++index) {
-      positions[index * 2] = touch.points[index].x;
-      positions[index * 2 + 1] = touch.points[index].y;
+      const auto point = revealTransform_.toEffectPoint(touch.points[index].x * width_,
+          (1.0F - touch.points[index].y) * height_);
+      positions[index * 2] = revealTransform_.scale == 1.0F ? touch.points[index].x
+          : point[0] / static_cast<float>(width_);
+      positions[index * 2 + 1] = revealTransform_.scale == 1.0F ? touch.points[index].y
+          : 1.0F - point[1] / static_cast<float>(height_);
     }
     program.set2fv("touchPos", touchCount, positions);
   }

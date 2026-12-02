@@ -43,6 +43,13 @@ void GameplaySession::setChart(Chart* chart, bool challengeMode) {
   if (chart_) chart_->resetRuntime();
   blocks_ = chart_ ? chart_->blockAreaList : std::vector<OfficialBlock>{};
   for (auto& block : blocks_) block.resetRuntime();
+  rpeNoiseRuntimes_.clear();
+  rpeNoiseSamples_.clear();
+  if (chart_ != nullptr) {
+    rpeNoiseRuntimes_.reserve(chart_->rpeNoiseAreas.size());
+    for (const auto& area : chart_->rpeNoiseAreas) rpeNoiseRuntimes_.emplace_back(area);
+    rpeNoiseSamples_.resize(rpeNoiseRuntimes_.size());
+  }
   blockedTouchIds_.clear();
   blockedTouches_.clear();
   blockedTouchPulseSec_ = -1.0;
@@ -401,6 +408,11 @@ void GameplaySession::updateBlocks(double time, float frameDeltaSec) {
     block.update(static_cast<float>(time), view.left, view.top, view.width, view.height,
         frameDeltaSec);
   }
+  if (std::any_of(touches_.begin(), touches_.end(), [&](const auto& touch) {
+      return !blockedTouchIds_.contains(touch.first);
+    })) {
+    for (std::size_t i = 0; i < rpeNoiseRuntimes_.size(); ++i) rpeNoiseSamples_[i] = rpeNoiseRuntimes_[i].sample(time);
+  }
   // Re-test only the fingers that are not latched yet: once a zone has swallowed a finger the
   // reference keeps it swallowed for the rest of the press, so dragging out does not restore
   // judging. The position list, in contrast, is rebuilt every frame from the latched ids, which
@@ -417,11 +429,11 @@ void GameplaySession::updateBlocks(double time, float frameDeltaSec) {
           const auto camera = chart_->rpeCamera.sample(time);
           const auto projected = camera.planeAt(touch->x, touch->y, viewport_.width,
               viewport_.height, view.height / 900.0F);
-          if (projected) point = {(*projected)[0], (*projected)[1]};
+          if (projected) point = {(*projected)[0] * 1.5 / view.aspect, (*projected)[1]};
           else continue;
         }
         blocked = game::rpeNoiseTouchBlocked(chart_->rpeNoiseAreas, time, point,
-            view.height, chart_->rpeNoiseIgnoreTripleInversion, view.aspect);
+            view.height, chart_->rpeNoiseIgnoreTripleInversion, view.aspect, &rpeNoiseSamples_);
       }
       if (!blocked) continue;
       blockedTouchIds_.insert(id);

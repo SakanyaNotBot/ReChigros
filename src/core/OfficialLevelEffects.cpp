@@ -782,6 +782,27 @@ std::vector<PrprEffect> OfficialLevelEffects::buildPrprEffects() const {
     for (const auto& constant : spec.constants) {
       effect.variables[constant.name] = PrprVariable{constant.values, {}};
     }
+    if (effectName_ == "DesultorySignalsLevelEffects" &&
+        spec.shader == "official_glitch_dog") {
+      const double freeze = scalar("freezeTime", std::numeric_limits<float>::max());
+      const auto freezeValue = [&](const char* name, float value) {
+        auto& variable = effect.variables.at(name);
+        LineEvent before;
+        before.startTime = 0.0;
+        before.endTime = freeze;
+        before.start = before.end = variable.values.front();
+        before.type = 1;
+        LineEvent after;
+        after.startTime = freeze;
+        after.endTime = std::numeric_limits<double>::infinity();
+        after.start = after.end = value;
+        after.type = 1;
+        variable.events = {before, after};
+      };
+      freezeValue("noiseMoveSpeed", 0.0F);
+      freezeValue("noiseEvolveSpeed", 0.0F);
+      freezeValue("displaceSpeed", 0.0F);
+    }
     if (spec.slashGeometry) {
       for (int index = 1; index <= 5; ++index) {
         const auto keys = slashes_.find(slashTrackName(index, "Info"));

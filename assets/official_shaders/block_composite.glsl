@@ -1,5 +1,5 @@
 #version 100
-// Full-screen block composite: zone fill, edge, glow, ready shine, disabled
+// Full-screen block composite: zone fill, edge, ready shine, disabled
 // fill and touch effect over the pre-pass outputs of block_prepass.glsl.
 // Zone pixels are REPLACED by the fill (a displaced, hue-shifted, spark-overlaid
 // resample of the scene); everywhere else the scene passes through untouched.
@@ -7,12 +7,12 @@
 // Samplers (8 max - a real-device GLES limit):
 //   screenTexture  scene colour copy
 //   displaceMap    BlockNoise1    sparkMap PointNoise    noiseMap FD_Noise_00000
-//   composeRT      (enabled, disabled) displaced composes at screen/8 Point
-//   effectRT       x = edge ring, y = glow accumulation (screen/4 Bilinear)
+//   composeRT      enabled, disabled, ready, subtract fade at screen/8 Point
+//   effectRT       x = edge ring (screen/4 Bilinear)
 //   maskA  R active-normal | G active-subtract
-//          B disabled/ready-normal (DisabledBlockShow fade accumulated)
+//          B disabled/ready-normal | A disabled/ready-subtract fade
 //   maskB  R disabled/ready-subtract | G ready-normal
-//          B ready-subtract fade | A touch-hover camera (screen/8 Point)
+//          A touch-hover camera (screen/8 Point)
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
@@ -33,6 +33,9 @@ uniform sampler2D maskB;
 uniform float time;                // t / 20
 uniform float timeY;               // t
 uniform vec2 screenSize;
+uniform vec2 maskSize;
+uniform vec2 effectSize;
+uniform vec3 revealTransform;       // normalized centre xy, uniform scale z
 // Actual stage rect in screen pixels, y-down (x0, y0, x1, y1). The zone
 // effect is gated to this rect instead of a hard-coded 16:9 window, so the
 // noise field can cover the whole stage on non-16:9 stages (and shrinks with
@@ -59,8 +62,7 @@ vec2 perp(vec2 d) { return vec2(-d.y, d.x); }
 
 /** Centres of ps x ps screen-pixel cells. */
 vec2 snapPx(vec2 p, float ps) {
-    vec2 s = screenSize / ps;
-    return (floor(p * s) + 0.5) / s;
+    return (floor(p * screenSize / ps) * ps + ps * 0.5) / screenSize;
 }
 
 vec3 rgb2hsv(vec3 c) {
@@ -82,11 +84,11 @@ vec2 hash2Scalar(vec2 t) {
     vec3 s = p.yxx + vec3(33.3300018);
     float d = dot(p.xyx, s);
     vec2 e = vec2(d) + p.xy;
-    float h1 = fract(d * (e.x + e.y));
+    float h1 = fract(e.x * (e.x + e.y));
     s = p.wzz + vec3(33.3300018);
     d = dot(p.zwz, s);
     e = vec2(d) + p.zw;
-    float h2 = fract(d * (e.x + e.y));
+    float h2 = fract(e.x * (e.x + e.y));
     return vec2(h1, h2) * 2.0 - 1.0;
 }
 
@@ -95,7 +97,7 @@ float gridHash1(vec2 c) {
     vec3 s = p.yxx + vec3(33.3300018);
     float d = dot(p.xyx, s);
     vec2 e = vec2(d) + p;
-    return fract(d * (e.x + e.y));
+    return fract(e.x * (e.x + e.y));
 }
 
 float smoothstep01(float t) {
@@ -115,11 +117,15 @@ float sdfMin(float dmin, vec2 tpos, vec2 touch, float aspect, float smoothness) 
     return d - w * w * smoothness * 0.25;
 }
 
+vec2 toSceneUv(vec2 point) {
+    if (revealTransform.z >= 1.0) return point;
+    return revealTransform.xy + (point - revealTransform.xy) * revealTransform.z;
+}
+
 void main() {
     float edgeOpacity    = matParams[0].x;
     float fillStrength   = matParams[0].y;
     float fillOpacity    = matParams[0].z;
-    float glowIntensity  = matParams[0].w;
     float sparkOpacity   = matParams[1].x;
     float sparkHueShift  = matParams[1].y;
     float sparkDisplace  = matParams[1].z;
@@ -152,7 +158,6 @@ void main() {
 
     vec3 edgeColor  = matColors[0].rgb;
     vec3 fillColor  = matColors[1].rgb;
-    vec3 glowColor  = matColors[2].rgb;
     vec3 sparkTint  = matColors[3].rgb;
     vec3 disabledFill = matColors[4].rgb;
     float disabledFillOp = matColors[4].w;
@@ -175,9 +180,13 @@ void main() {
         return;
     }
 
-    mediump vec2 composeRG = texture2D(composeRT, uv).rg;
-    mediump float compose = composeRG.r;
-    mediump float disabled = composeRG.g;
+    vec2 effectUv = uv;
+    if (revealTransform.z < 1.0) {
+        effectUv = revealTransform.xy + (uv - revealTransform.xy) / revealTransform.z;
+    }
+    mediump vec4 composed = texture2D(composeRT, effectUv);
+    mediump float compose = composed.r;
+    mediump float disabled = composed.g;
 
     // Unlit/DisabledBlock is its own full-screen pass in the official renderer, drawn over the
     // scene colour *before* Unlit/ActiveBlock composites the warped zone onto the result
@@ -192,45 +201,38 @@ void main() {
     vec3 zoneUnder = scene;
     if (disabled > 9.99999975e-05) {
         highp float ds = time * disabledSpeed;
-        vec2 dst = uv * disabledST;
+        vec2 dst = effectUv * disabledST;
         mediump float dn1 = texture2D(displaceMap, dst + displaceDir * ds).r;
         mediump float dn2 = texture2D(displaceMap, dst + displacePerp * ds).r;
         mediump float davg = (dn1 + dn2) * 0.5;
         mediump vec2 doff = displaceDir * (dn1 - 0.5) + displacePerp * (dn2 - 0.5);
-        mediump float dspark = texture2D(sparkMap, uv * sparkST + doff * disabledSparkDisp).r;
+        mediump float dspark = texture2D(sparkMap, effectUv * sparkST + doff * disabledSparkDisp).r;
         vec3 dRgb = disabled
                 * (disabledFill * disabledFillOp
                    + davg * dspark * vec3(0.3113208, 0.0778302, 0.0778302) * 3.5);
         zoneUnder = zoneUnder + dRgb;
     }
 
-    vec4 mB = texture2D(maskB, uv);
-    // Ready shine gate: |readySubtract.g - readyNormal|, readyCompose = |sub.x*sub.g - n|.
-    float rdyX = (mB.b > 0.0) ? 0.1 : 0.0;
-    mediump float ready18 = abs(rdyX * mB.b - mB.g) * abs(mB.b - mB.g);
+    mediump float ready18 = composed.b * abs(texture2D(maskA, effectUv).b - composed.a);
 
-    vec2 eRes = screenSize * 0.25;
-    vec2 eUv = (floor(uv * eRes) + 0.5) / eRes;
+    vec2 eUv = (floor(effectUv * effectSize) + 0.5) / effectSize;
     mediump float edge = texture2D(effectRT, eUv).r;
-    mediump float glowAcc = texture2D(effectRT, uv).g;
 
     // Hover camera output is point-filtered at screen/8.
-    vec2 hRes = screenSize / 8.0;
-    vec2 hUv = (floor(uv * hRes) + 0.5) / hRes;
+    vec2 hRes = maskSize;
+    vec2 hUv = (floor(effectUv * hRes) + 0.5) / hRes;
     mediump float hover = texture2D(maskB, hUv).a;
 
-    float u34 = edge + compose;
-    float u50 = glowAcc + u34;
+    float coverage = edge + compose;
 
     vec3 body = vec3(0.0);
     float alphaOut = 0.0;
-    bool bodyOn = 9.99999975e-05 < u50;
+    bool bodyOn = 9.99999975e-05 < coverage;
     if (bodyOn) {
         float edgeTerm = edge * edgeOpacity;
-        float glowTerm = glowAcc * (1.0 - clamp(u34, 0.0, 1.0)) * glowIntensity;
 
         highp float s = time * activeSpeed;
-        vec2 stA = uv * activeST;
+        vec2 stA = effectUv * activeST;
         mediump float n1 = texture2D(displaceMap, snapPx(stA + displaceDir * s, bgPixelScale)).r;
         mediump float n2 = texture2D(displaceMap, snapPx(stA + displacePerp * s, bgPixelScale)).r;
         mediump float avg = (n1 + n2) * 0.5;
@@ -241,13 +243,14 @@ void main() {
         // copy the camera target into it). Sampling our full-res copy at the centre of the
         // /6 cell reproduces that point-sampled /6 texel exactly, so the spark overlay's
         // hue-shifted scene tint stays as blocky as the shipped one.
-        vec2 sceneUv = snapPx(uv, bgPixelScale) + off * activeStr;
-        vec3 refr = texture2D(screenTexture, snapPx(sceneUv, bgPixelScale)).rgb;
-        mediump float spark = texture2D(sparkMap, uv * sparkST + off * sparkDisplace).r;
+        vec2 sceneUv = snapPx(effectUv, bgPixelScale) + off * activeStr;
+        vec2 sceneRes = max(floor(screenSize / 6.0), vec2(1.0));
+        vec3 refr = texture2D(screenTexture, toSceneUv((floor(sceneUv * sceneRes) + 0.5) / sceneRes)).rgb;
+        mediump float spark = texture2D(sparkMap, effectUv * sparkST + off * sparkDisplace).r;
 
         float touchShine = 0.0;
         if (0 < touchCount) {
-            vec2 tpos = (uv + off * activeStr) * screenSize / screenSize.y;
+            vec2 tpos = (effectUv + off * activeStr) * screenSize / screenSize.y;
             float aspect = screenSize.x / screenSize.y;
             float dmin = sdfMin(1.0, tpos, touchPos[0], aspect, touchSmooth);
             if (1 < touchCount) dmin = sdfMin(dmin, tpos, touchPos[1], aspect, touchSmooth);
@@ -260,46 +263,48 @@ void main() {
             if (8 < touchCount) dmin = sdfMin(dmin, tpos, touchPos[8], aspect, touchSmooth);
             if (9 < touchCount) dmin = sdfMin(dmin, tpos, touchPos[9], aspect, touchSmooth);
             float t = smoothstep01((dmin - touchRadius) / (-touchRadius));
-            touchShine = pow(max(t, 1.0e-6), touchFalloff);
+            touchShine = t > 0.0 ? exp2(log2(t) * touchFalloff) : 0.0;
         }
 
         vec3 blend1 = avg * spark * sparkTint * sparkOpacity;
         vec3 hsv = rgb2hsv(refr) + blend1 * sparkHueShift;
         vec3 base = hsv2rgb(hsv);
-        vec3 ov = mix(2.0 * base * blend1,
+        vec3 ov = clamp(mix(2.0 * base * blend1,
                       1.0 - 2.0 * (1.0 - base) * (1.0 - blend1),
-                      step(vec3(0.5), base));
+                      step(vec3(0.5), base)), 0.0, 1.0);
         vec3 fill = mix(fillColor - avg * displaceBlend, ov, fillStrength);
-        body = fill * compose + edgeColor * edgeTerm + glowColor * glowTerm;
+        body = fill * compose + edgeColor * edgeTerm;
         body *= touchShine * touchShineValue + 1.0;
-        alphaOut = clamp(glowTerm + compose * fillOpacity + edgeTerm, 0.0, 1.0);
+        alphaOut = clamp(compose * fillOpacity + edgeTerm, 0.0, 1.0);
     }
 
     vec3 shine = vec3(0.0);
     if (9.99999975e-05 < ready18) {
-        shine = ready18 * ((sin(timeY * shineSpeed) * 0.5 + 1.0) * shineBrightness * shineColor);
+        shine = ready18 * ready18 *
+                ((sin(timeY * shineSpeed) * 0.5 + 1.0) * shineBrightness * shineColor);
     }
 
     vec3 touchCol = vec3(0.0);
     if (9.99999975e-05 < hover) {
         highp float ts = time * touchSpeed;
-        vec2 tst = uv * vec2(0.55, 0.3);
+        vec2 tst = effectUv * vec2(0.55, 0.3);
         mediump float tn1 = texture2D(displaceMap, snapPx(tst + displaceDir * ts, 8.0)).r;
         mediump float tn2 = texture2D(displaceMap, snapPx(tst + displacePerp * ts, 8.0)).r;
         mediump vec2 toff = displaceDir * (tn1 - 0.5) + displacePerp * (tn2 - 0.5);
         mediump float h = texture2D(maskB,
-                (floor((uv + toff * touchStr) * hRes) + 0.5) / hRes).a;
+                (floor((effectUv + toff * touchStr) * hRes) + 0.5) / hRes).a;
 
         float nt = timeY * noiseDirChange;
         float ni = floor(nt);
         float nf = smoothstep01(fract(nt));
-        vec2 nd = mix(hash2Scalar(vec2(ni)), hash2Scalar(vec2(ni + 1.0)), nf);
-        vec2 nm = texture2D(noiseMap, uv * vec2(1.5, 1.46) + nd * noiseEvoSpeed).xy - 0.5;
+        vec2 nd = hash2Scalar(vec2(ni));
+        nd += nf * (hash2Scalar(vec2(ni + 1.0)) - nd);
+        vec2 nm = texture2D(noiseMap, effectUv * vec2(1.5, 1.46) + nd * noiseEvoSpeed).xy - 0.5;
 
         float q = smoothstep01((h - (noiseRadius - noiseSmooth)) / (2.0 * noiseSmooth));
 
         float cellPx = screenSize.y * sdfCellSize;
-        vec2 gp = (uv + nm * 2.0 * noiseDispStr * cellPx / screenSize) * screenSize / cellPx;
+        vec2 gp = (effectUv + nm * 2.0 * noiseDispStr * cellPx / screenSize) * screenSize / cellPx;
         vec2 gcell = floor(gp);
         vec2 gf = fract(gp);
         float mt = timeY * sdfMoveSpeed;
@@ -308,8 +313,8 @@ void main() {
         vec2 ca = gcell + vec2(mi);
         vec2 pa = vec2(gridHash1(ca), gridHash1(ca + vec2(17.1700001)));
         vec2 pb = vec2(gridHash1(ca + vec2(1.0)), gridHash1(ca + vec2(18.1700001)));
-        vec2 pt = mix(pa, pb, mf);
-        float s2 = smoothstep01((length(gf - pt) - sdfFalloff) / sdfSmooth);
+        vec2 pt = mf * (pb - pa) + pa;
+        float s2 = smoothstep01((length(gf - pt) - sdfFalloff) * (1.0 / sdfSmooth));
         vec3 dotCol = clamp(s2 * touchGlow + s2, 0.0, 1.0);
 
         vec3 tGlow = smoothstep01(clamp(h, 0.0, 1.0)) * touchGlow;
@@ -317,7 +322,7 @@ void main() {
         vec3 c13 = a9 * tGlow;
         vec3 c14 = 2.0 * c13;
         vec3 c8 = 1.0 - 2.0 * (1.0 - a9) * (1.0 - tGlow);
-        vec3 pick = clamp(mix(c8 - 2.0 * c13, c14, step(vec3(0.5), a9)), 0.0, 1.0);
+        vec3 pick = clamp(mix(c14, c8, step(vec3(0.5), a9)), 0.0, 1.0);
         touchCol = tGlow * 0.5 + pick;
     }
 

@@ -1506,6 +1506,39 @@ int main(){
       return chart;
     };
 
+    // Touch insets are five percent of the stage height, even for very thin zones.
+    {
+      auto zone = centralZone();
+      zone.update(1.0F, 0.0F, 0.0F, 1600.0F, 900.0F, 0.0F);
+      require(zone.containsInset(800.0F, 406.0F, 900.0F),
+          "the inset retains points inside its 45 pixel border");
+      require(!zone.containsInset(800.0F, 404.0F, 900.0F),
+          "the scene's five-percent border excludes points outside the touch area");
+      zone.bottomLeftY = 0.48F;
+      zone.topRightY = 0.52F;
+      zone.update(1.0F, 0.0F, 0.0F, 1600.0F, 900.0F, 0.0F);
+      require(zone.containsInset(800.0F, zone.centerY, 900.0F),
+          "a collapsed touch half-height retains the exact centre");
+      require(!zone.containsInset(800.0F, zone.centerY + 0.1F, 900.0F),
+          "a thin normal zone has no artificial minimum touch band");
+      zone.isSubtract = true;
+      require(zone.containsInset(800.0F, zone.centerY + 62.0F, 900.0F),
+          "a thin subtract zone expands by the full screen-height inset");
+      require(!zone.containsInset(800.0F, zone.centerY + 64.0F, 900.0F),
+          "the expanded subtract border remains bounded by its pixel inset");
+      zone.rotateEvents.push_back({0.5F, 0.5F, 0.0F, 0, 90.0F});
+      zone.isSubtract = false;
+      zone.update(1.0F, 0.0F, 0.0F, 1600.0F, 900.0F, 0.0F);
+      require(!zone.containsInset(zone.centerX + 0.1F, zone.centerY, 900.0F),
+          "a rotated collapsed touch axis follows the zone rotation");
+      zone.halfW = zone.halfH = 0.000075F;
+      require(zone.containsOriginal(zone.centerX, zone.centerY),
+          "the minimum geometry check uses the full transform scale");
+      zone.halfW = 0.00004F;
+      require(!zone.containsOriginal(zone.centerX, zone.centerY),
+          "a full transform scale below the official threshold is ignored");
+    }
+
     // A press inside the zone judges nothing and is reported as a swallowed point.
     {
       auto chart = zonedChart({centralZone()});

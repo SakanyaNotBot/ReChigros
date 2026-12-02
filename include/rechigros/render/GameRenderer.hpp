@@ -215,7 +215,7 @@ public:
   void prefetchBackgroundImage(const std::filesystem::path& image);
   // Starts decoding every storyboard line texture on a worker thread. A chart that walks a
   // sequence of images would otherwise decode each one on the frame it first appears.
-  void prefetchChartTextures(const game::Chart& chart);
+  void prefetchChartTextures(const game::Chart& chart, bool disableChartShader = false);
   void retryFailedTextures();
   // True once all texture decodes started by prefetchGameplayTextures have finished.
   [[nodiscard]] bool gameplayTexturesReady() const;

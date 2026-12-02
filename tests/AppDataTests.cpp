@@ -2,6 +2,7 @@
 // clamping and replay serialisation. These units are deliberately free of any interface
 // or GPU dependency, so they run headless like the rest of the suites.
 
+#include "rechigros/app/BlockTouchFeedback.hpp"
 #include "rechigros/app/ChartLibrary.hpp"
 #include "rechigros/app/InfoFile.hpp"
 #include "rechigros/app/FrameRateCounter.hpp"
@@ -1311,6 +1312,45 @@ void testTouchPointer() {
   require(!pointer.active(), "interruption resets touch ownership");
 }
 
+void testBlockTouchFeedback() {
+  using rechigros::app::BlockTouchFeedback;
+  using Touch = rechigros::game::GameplaySession::BlockedTouch;
+  BlockTouchFeedback feedback;
+  std::vector<Touch> touches{{-1, 240.0F, 360.0F}};
+  require(feedback.update(touches, 1.0).empty(), "a mouse hover starts at zero scale");
+  auto points = feedback.update(touches, 1.05);
+  require(points.size() == 1 && std::abs(points[0].scale - 0.5F) < 1e-5F,
+      "mouse id minus one owns a growing hover disc");
+  touches[0].x = 600.0F;
+  points = feedback.update(touches, 1.11);
+  require(points.size() == 1 && points[0].x == 600.0F && points[0].scale == 1.0F,
+      "the held mouse disc follows its pointer and reaches full size");
+  touches.clear();
+  feedback.update(touches, 1.12);
+  points = feedback.update(touches, 1.17);
+  require(points.size() == 1 && std::abs(points[0].scale - 0.5F) < 1e-5F &&
+          points[0].x == 600.0F,
+      "a released mouse disc shrinks at its last position");
+  touches.push_back({-1, 700.0F, 300.0F});
+  feedback.update(touches, 1.17);
+  points = feedback.update(touches, 1.22);
+  require(points.size() == 1 && std::abs(points[0].scale - 0.5F) < 1e-5F,
+      "a reused pointer id starts a fresh show animation");
+  feedback.reset();
+  for (int index = 0; index < 12; ++index) touches.push_back({index, 0.0F, 0.0F});
+  feedback.update(touches, 2.0);
+  require(feedback.update(touches, 2.11).size() == 10,
+      "hover allocation stays within its ten-slot capacity");
+  feedback.update({}, 2.12);
+  touches = {{99, 100.0F, 200.0F}};
+  feedback.update(touches, 2.13);
+  points = feedback.update(touches, 2.24);
+  require(points.size() == 1 && points[0].x == 100.0F && points[0].scale == 1.0F,
+      "a fresh press can reuse a slot before its old disc finishes shrinking");
+  feedback.reset();
+  require(feedback.update({}, 2.2).empty(), "a new run clears all hover discs");
+}
+
 void testFrameRateCounter() {
   using rechigros::app::FrameRateCounter;
   for (const double rate : {60.0, 120.0, 240.0}) {
@@ -1517,6 +1557,7 @@ int main() {
   testGameplayPresentation();
   testImmediateManualFeedback();
   testTouchPointer();
+  testBlockTouchFeedback();
   testFrameRateCounter();
   testSmoothingClock();
   if (g_failures != 0) {

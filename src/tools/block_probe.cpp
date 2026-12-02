@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
     textures.setAssetRoot(options.assetRoot);
     gl::Texture* displaceMap = textures.loadAssetFlipped("official_textures/BlockNoise1.png");
     gl::Texture* sparkMap = textures.loadAssetFlipped("official_textures/PointNoise.png");
-    gl::Texture* noiseMap = textures.loadAssetFlipped("official_textures/FD_Noise_00000.png");
+    gl::Texture* noiseMap = textures.loadAssetFlipped("official_textures/BlockTouchNoise.png");
     if (displaceMap == nullptr || sparkMap == nullptr || noiseMap == nullptr) {
       std::cerr << "Missing block noise textures under " << options.assetRoot.string() << '\n';
       exitCode = 5;
@@ -466,18 +466,30 @@ int main(int argc, char** argv) {
         pass.rasteriseMasks(maskA, maskB);
         dumpTarget(pass.mask(0), options.outputDirectory / "02_mask_active.png", true);
         dumpTarget(pass.mask(1), options.outputDirectory / "03_mask_subtract.png", true);
+        dumpTarget(pass.mask(2), options.outputDirectory / "03b_mask_ready_subtract.png", true);
 
-        // 3) Compose / edge / glow pre-passes.
+        // 3) Compose and edge pre-passes.
         std::cout << "Stage 3: pre-passes\n";
         pass.runPrepasses(options.chartTimeSec);
         dumpTarget(pass.composeTarget(), options.outputDirectory / "04_compose.png");
-        dumpTarget(pass.effectTarget(), options.outputDirectory / "05_effect_edge_glow.png");
-        dumpTarget(pass.pingTarget(0), options.outputDirectory / "06_ping0.png");
-        dumpTarget(pass.pingTarget(1), options.outputDirectory / "07_ping1.png");
+        dumpTarget(pass.effectTarget(), options.outputDirectory / "05_effect_edge.png");
         const FrameState prepassState = captureState();
         std::cout << "  prepass blend restored off: "
                   << (prepassState.blend ? "FAIL" : "PASS") << std::endl;
         if (prepassState.blend) exitCode = 11;
+
+        pass.setRevealTransform({width * 0.5F, height * 0.5F, 0.3F});
+        pass.runPrepasses(options.chartTimeSec);
+        dumpTarget(pass.composeTarget(), options.outputDirectory / "04_reveal_compose.png");
+        dumpTarget(pass.effectTarget(), options.outputDirectory / "05_reveal_edge.png");
+        if (frameDifference(options.outputDirectory / "04_compose.png",
+                options.outputDirectory / "04_reveal_compose.png") != 0.0 ||
+            frameDifference(options.outputDirectory / "05_effect_edge.png",
+                options.outputDirectory / "05_reveal_edge.png") != 0.0) {
+          std::cerr << "  FAIL: reveal altered the full-size block prepasses\n";
+          exitCode = 11;
+        }
+        pass.setRevealTransform({width * 0.5F, height * 0.5F, 1.0F});
 
         if (!options.prepassOnly) {
           // 4) The composite over the scene, into an off-screen target.

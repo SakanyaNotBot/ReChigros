@@ -12,7 +12,9 @@
 #include "rechigros/render/scene/NoteBatch.hpp"
 #include "rechigros/render/fx/PrprChain.hpp"
 #include "rechigros/render/fx/RpeNoisePass.hpp"
+#include "../src/render/fx/RpeNoiseMaterial.hpp"
 #include "rechigros/render/scene/HudPass.hpp"
+#include "rechigros/render/scene/LinePass.hpp"
 #include "rechigros/render/scene/PauseBackdrop.hpp"
 #include "rechigros/render/scene/RevealCamera.hpp"
 #include "rechigros/render/scene/RpeCameraProjection.hpp"
@@ -405,6 +407,91 @@ int main() {
     }
   }
 
+  {
+    using namespace rechigros::render::fx;
+    const auto bindings = noiseTextureBindings(R"(
+      uniform sampler2D screenTexture;
+      uniform highp sampler2D first; // @texture tex/first.png wrap=mirror filter=nearest colorspace=linear alphaMode=straight
+      uniform mediump sampler2D second;
+      // @texture tex/second.png wrap=repeat filter=linear colorspace=srgb alphaMode=premult
+      uniform sampler2D blockMask;
+    )");
+    require(bindings.size() == 2, "texture annotations bind on the declaration or following line");
+    if (bindings.size() == 2) {
+      require(bindings[0].name == "first" && bindings[0].path == "tex/first.png"
+              && bindings[0].mirror && !bindings[0].linear && !bindings[0].srgb,
+          "mirror wrapping and nearest filtering are retained");
+      require(bindings[1].name == "second" && bindings[1].repeat && bindings[1].linear
+              && bindings[1].srgb && bindings[1].premultiply,
+          "texture color space and alpha conversion are retained");
+    }
+    const auto frame = noiseTargetFrame(1281, 721, 0.125F, 0.25F, 123, 84);
+    require(frame.width == 160 && frame.height == 180 && frame.paddingX == 16
+            && frame.paddingY == 21 && frame.physicalWidth() == 192 && frame.physicalHeight() == 222,
+        "logical target sizes use floor while each guard band rounds upward");
+    const auto minimum = noiseTargetFrame(1, 1, 0.125F, 0.125F, 0, 0);
+    require(minimum.width == 1 && minimum.height == 1,
+        "subpixel render targets retain one logical pixel");
+
+    rechigros::game::RpeNoiseArea area;
+    area.left = -350.0; area.right = 280.0;
+    area.bottom = -150.0; area.top = 170.0;
+    area.appear = -1.0; area.disappear = 10.0;
+    area.intervals.push_back({0.0, 10.0, 0.5});
+    rechigros::game::RpeNoiseEvent rotation;
+    rotation.start = rotation.end = 31.0;
+    area.rotate.events.push_back(rotation);
+    const std::vector<rechigros::game::RpeNoiseArea> areas{area};
+    const auto full = buildRpeNoiseCoverage(321, 181, areas, "default", 1.0,
+        0, 0, 321, 181, true, nullptr, 1.0F);
+    const RpeNoiseRasterGrid grid{40, 22, 0, 0};
+    const auto reduced = buildRpeNoiseCoverage(40, 22, areas, "default", 1.0,
+        0, 0, 321, 181, true, nullptr, 1.0F, nullptr, 321, 181, &grid);
+    bool same = true;
+    for (int y = 0; y < 22; ++y) {
+      const int sourceY = 180 - static_cast<int>(std::floor((21.5F - y) / 22.0F * 181.0F));
+      for (int x = 0; x < 40; ++x) {
+        const int sourceX = static_cast<int>(std::floor((x + 0.5F) / 40.0F * 321.0F));
+        same = same && reduced.skin[(y * 40 + x) * 4] == full.skin[(sourceY * 321 + sourceX) * 4];
+      }
+    }
+    require(same, "packed masks sample the same full-resolution texels at odd target sizes");
+    const auto paddedFrame = noiseTargetFrame(321, 181, 0.125F, 0.125F, 42, 37);
+    const RpeNoiseRasterGrid paddedGrid{paddedFrame.width, paddedFrame.height,
+        paddedFrame.paddingX, paddedFrame.paddingY};
+    const float padX = paddedFrame.paddingX * 321.0F / paddedFrame.width;
+    const float padY = paddedFrame.paddingY * 181.0F / paddedFrame.height;
+    const auto padded = buildRpeNoiseCoverage(paddedFrame.physicalWidth(), paddedFrame.physicalHeight(),
+        areas, "default", 1.0, padX, padY, 321, 181, true, nullptr, 181.0F / 900.0F,
+        nullptr, 321 + padX * 2, 181 + padY * 2, &paddedGrid);
+    rechigros::game::RpeCameraFrame camera;
+    camera.active = true;
+    const auto projected = buildRpeNoiseCoverage(paddedFrame.physicalWidth(), paddedFrame.physicalHeight(),
+        areas, "default", 1.0, padX, padY, 321, 181, true, &camera, 181.0F / 900.0F,
+        nullptr, 321 + padX * 2, 181 + padY * 2, &paddedGrid);
+    require(padded.skin == projected.skin,
+        "a neutral spatial camera preserves the padded mask geometry and sampling grid");
+
+    RpeNoiseTouchTimeline timeline;
+    const std::vector<RpeNoiseTouch> mouse{{-1, 100.0F, 200.0F}};
+    require(timeline.update(mouse, 1.0, 0.1).size() == 1,
+        "a negative desktop pointer id owns a touch slot");
+    const auto held = timeline.update(mouse, 1.1, 0.1);
+    require(held.size() == 1 && held[0].held && close(held[0].scale, 1.0F),
+        "a desktop pointer grows through the complete touch animation");
+    const auto released = timeline.update({}, 1.12, 0.1);
+    require(released.size() == 1 && !released[0].held,
+        "a released desktop pointer keeps its fading sample");
+    const auto repressed = timeline.update(mouse, 1.15, 0.1);
+    require(repressed.size() == 1 && repressed[0].held && repressed[0].scale > 0.0F,
+        "repressing a fading pointer continues from its current scale");
+    timeline.update({}, 1.2, 0.1);
+    require(timeline.update({}, 1.31, 0.1).empty(), "released touch slots expire");
+    require(timeline.update(mouse, 0.5, 0.1).size() == 1
+            && close(timeline.update(mouse, 0.5, 0.1)[0].scale, 0.0F),
+        "seeking resets the touch timeline without dropping the desktop pointer");
+  }
+
   // --- RPE camera projection ---------------------------------------------------
   {
     const auto layout = computeStageLayout(1920.0F, 1080.0F, 16.0F / 9.0F, false);
@@ -581,6 +668,43 @@ int main() {
         "byte alpha normalizes before the floor comparison");
     require(close(revealLineAlpha(0.0F,true,false,0.20F),0.0F),
         "hidden line stays transparent without reveal");
+
+    LineFrame line;
+    line.x = layout.stage.right();
+    line.y = layout.centerY();
+    line.alphaRaw = 1.0F;
+    const float ordinaryLength = plainLineHalfLength(layout, line, true);
+    require(close(ordinaryLength, layout.stage.height * LINE_LENGTH_OFFICIAL),
+        "ordinary line length retains the authored format geometry");
+    require(close(plainLineHalfLength(layout, line, false),
+                layout.stage.width * LINE_LENGTH_EDITOR),
+        "ordinary editor line length remains unchanged");
+    const float revealedLength = plainLineHalfLength(projectedLayout, line, true);
+    require(close(revealedLength, ordinaryLength),
+        "reveal retains the true line length before projection");
+    const float left = layout.centerX() +
+        (line.x - revealedLength - layout.centerX()) * settled.scale;
+    require(close(left, 209.92F, 0.001F),
+        "a revealed line retains its real endpoint instead of extending to the screen edge");
+    line.alphaRaw = 0.0F;
+    line.hideLine = true;
+    require(close(plainLineHalfLength(projectedLayout, line, true), revealedLength),
+        "visible and revealed hidden lines share their geometric extent");
+    line.scaleX = 0.5F;
+    require(close(plainLineHalfLength(projectedLayout, line, true), revealedLength * 0.5F),
+        "reveal retains authored line-length scaling");
+    line.scaleX = -1.0F;
+    require(close(plainLineHalfLength(projectedLayout, line, true), revealedLength),
+        "negative line-length scaling retains the same extent");
+    line.scaleX = 0.0F;
+    require(plainLineHalfLength(projectedLayout, line, true) == 0.0F,
+        "a zero-length authored line stays absent in reveal");
+    line.scaleX = 1.0F;
+    for (float degrees : {0.0F, 35.0F, 90.0F, 145.0F}) {
+      line.rotateDeg = degrees;
+      require(close(plainLineHalfLength(projectedLayout, line, true), ordinaryLength),
+          "line rotation does not change its true length");
+    }
   }
 
   // --- hold geometry: negative length, negative speed and the cover rule ------
@@ -705,7 +829,7 @@ int main() {
     require(monotone, "the bad effect fade never brightens");
   }
 
-  // --- block composite coverage and glow --------------------------------------
+  // --- block composite coverage -----------------------------------------------
   {
     using rechigros::render::fx::BlockCompositePass;
     // The material blanks the zone above the high threshold, fills it above the low one
@@ -713,36 +837,23 @@ int main() {
     require(close(BlockCompositePass::gate(0.0F), 0.0F), "an empty mask is not covered");
     require(close(BlockCompositePass::gate(0.05F), 0.0F), "a faint mask is not covered");
     require(close(BlockCompositePass::gate(0.1F), 1.0F), "one sprite covers the zone");
-    require(close(BlockCompositePass::gate(0.12F), -1.0F),
+    require(close(BlockCompositePass::gate(0.12F), 0.0F),
         "two overlapping sprites cancel the zone instead of covering it");
-    require(close(BlockCompositePass::gate(0.5F), -1.0F), "a saturated mask cancels the zone");
+    require(close(BlockCompositePass::gate(0.5F), 0.0F), "a saturated subtract mask is cleared");
     require(BlockCompositePass::gate(BlockCompositePass::GATE_LOW) > 0.0F,
         "the low threshold is the first covered value");
-    require(BlockCompositePass::gate(BlockCompositePass::GATE_HIGH) < 0.0F,
+    require(BlockCompositePass::gate(BlockCompositePass::GATE_HIGH) == 0.0F,
         "the high threshold is the first cancelled value");
-
-    // The glow rings fade outwards and the weights form a partition.
-    require(close(BlockCompositePass::glowRingWeight(0), 5.0F / 15.0F),
-        "the outermost glow ring carries its remaining reach over the total");
-    require(close(BlockCompositePass::glowRingWeight(4), 1.0F / 15.0F),
-        "the innermost glow ring carries the least weight");
-    require(close(BlockCompositePass::glowRingWeight(-1), 0.0F),
-        "a ring outside the chain carries no weight");
-    require(close(BlockCompositePass::glowRingWeight(BlockCompositePass::GLOW_PASSES), 0.0F),
-        "a ring past the chain carries no weight");
-    float total = 0.0F;
-    for (int pass = 0; pass < BlockCompositePass::GLOW_PASSES; ++pass) {
-      total += BlockCompositePass::glowRingWeight(pass);
-    }
-    require(close(total, 1.0F), "the glow ring weights sum to one");
-    bool decreasing = true;
-    for (int pass = 1; pass < BlockCompositePass::GLOW_PASSES; ++pass) {
-      if (BlockCompositePass::glowRingWeight(pass) >=
-          BlockCompositePass::glowRingWeight(pass - 1)) {
-        decreasing = false;
-      }
-    }
-    require(decreasing, "each glow ring is lighter than the one outside it");
+    const auto hidden = BlockCompositePass::disabledSubtract(0.1F, 0.0F);
+    const auto fading = BlockCompositePass::disabledSubtract(0.1F, 0.025F);
+    const auto full = BlockCompositePass::disabledSubtract(0.1F, 0.1F);
+    const auto overlap = BlockCompositePass::disabledSubtract(0.2F, 0.2F);
+    require(close(hidden[0], 1.0F) && close(hidden[1], 0.0F),
+        "a disabled subtract starts with an empty fade channel");
+    require(close(fading[1], 0.5F), "the subtract fade survives its postprocessor");
+    require(close(full[0] * full[1], 1.0F), "one fully shown subtract opens a hole");
+    require(close(overlap[0] * overlap[1], 0.0F),
+        "two fully shown subtracts restore the normal coverage");
   }
 
   // --- zone mask rasterisation -------------------------------------------------
@@ -771,7 +882,7 @@ int main() {
     const BlockOverlay overlay;
 
     // The reduced targets follow the shipped material: masks and coverage at screen/8,
-    // the edge/glow target at screen/4, never below one texel.
+    // the edge target at screen/4, never below one texel.
     require(BlockCompositePass::reducedSize(1920, BlockCompositePass::MASK_DIVISOR) == 240,
         "a 1920-wide mask is 240 texels wide");
     require(BlockCompositePass::reducedSize(1080, BlockCompositePass::MASK_DIVISOR) == 135,
@@ -780,17 +891,23 @@ int main() {
         "the edge and glow target is a quarter of the screen");
     require(BlockCompositePass::reducedSize(4, BlockCompositePass::MASK_DIVISOR) == 1,
         "a reduced target never drops below one texel");
-    require(BlockCompositePass::reducedSizeForScale(1280, BlockCompositePass::MASK_DIVISOR, 0.3F) == 640,
-        "a thirty-percent field gets four times the mask texels");
-    require(BlockCompositePass::reducedSizeForScale(720, BlockCompositePass::MASK_DIVISOR, 0.3F) == 360,
-        "the mask height scales with the field too");
-    require(BlockCompositePass::reducedSizeForScale(1280, BlockCompositePass::MASK_DIVISOR, 1.0F) == 160,
-        "an unscaled field keeps the original mask resolution");
+    using rechigros::render::fx::BlockRevealTransform;
+    for (float scale : {1.0F, 0.65F, 0.30F}) {
+      const BlockRevealTransform transform{640.0F, 360.0F, scale};
+      const auto scenePoint = transform.toScenePoint(240.0F, 160.0F);
+      const auto effectPoint = transform.toEffectPoint(scenePoint[0], scenePoint[1]);
+      require(close(effectPoint[0], 240.0F) && close(effectPoint[1], 160.0F),
+          "reveal maps the full-size effect and scene samples through inverse transforms");
+    }
+    const BlockRevealTransform small{640.0F, 360.0F, 0.30F};
+    const auto shrunk = small.toScenePoint(240.0F, 160.0F);
+    require(close(shrunk[0], 520.0F) && close(shrunk[1], 300.0F),
+        "reveal scales geometry and material details around the same centre");
     require(BlockCompositePass::MASK_DIVISOR == BlockCompositePass::COMPOSE_DIVISOR,
         "the coverage target matches the mask resolution it samples");
     require(BlockCompositePass::gate(BlockCompositePass::MASK_WRITE_ALPHA) > 0.0F,
         "one subtract write covers the zone");
-    require(BlockCompositePass::gate(2.0F * BlockCompositePass::MASK_WRITE_ALPHA) < 0.0F,
+    require(BlockCompositePass::gate(2.0F * BlockCompositePass::MASK_WRITE_ALPHA) == 0.0F,
         "two overlapping subtract writes cancel the zone");
 
     std::vector<OfficialBlock> zones;
@@ -836,16 +953,52 @@ int main() {
     maskA.clear();
     maskB.clear();
     overlay.collectMaskQuads(readyZones, 4.75F, maskA, maskB);
-    require(maskA.size() == 1, "a ready normal zone still shows its warning silhouette");
+    require(maskA.size() == 2, "ready zones retain normal coverage and subtract fade");
     require(maskB.size() == 2, "ready normal and ready subtract zones land in the second mask");
-    if (maskA.size() == 1 && maskB.size() == 2) {
+    if (maskA.size() == 2 && maskB.size() == 2) {
       require(close(maskA[0].blue, 1.0F), "the warning silhouette reaches full fade");
       require(close(maskB[0].green, 1.0F), "the ready highlight reaches full fade");
       require(close(maskB[1].red, BlockCompositePass::MASK_WRITE_ALPHA),
           "a ready subtract zone keeps its constant subtract step");
-      require(close(maskB[1].blue, BlockCompositePass::MASK_WRITE_ALPHA),
-          "a ready subtract zone writes the ready step into its own channel");
+      require(close(maskA[1].alpha, BlockCompositePass::MASK_WRITE_ALPHA),
+          "a subtract zone retains its disabled fade channel");
+      require(close(maskB[1].readyRed, BlockCompositePass::MASK_WRITE_ALPHA) &&
+              close(maskB[1].readyGreen, BlockCompositePass::MASK_WRITE_ALPHA),
+          "a ready subtract zone keeps its count and fade independent");
     }
+
+    // An initially active zone retains full coverage after its enabled window closes.
+    std::vector<OfficialBlock> postActive;
+    auto stopped = makeZone(-0.1F, -0.1F, 1.0F, 0.1F, 11.881188F, false);
+    stopped.appearTime = 11.881188F;
+    stopped.disableTime = 12.178218F;
+    stopped.disappearTime = 13.366337F;
+    postActive.push_back(stopped);
+    BlockOverlay postOverlay;
+    postOverlay.updateAll(postActive, 11.881188F, 0.0F, 0.0F, 0.0F,
+        kScreenWidth, kScreenHeight);
+    postOverlay.updateAll(postActive, 13.0F, 0.016F, 0.0F, 0.0F,
+        kScreenWidth, kScreenHeight);
+    maskA.clear();
+    maskB.clear();
+    postOverlay.collectMaskQuads(postActive, 13.0F, maskA, maskB);
+    require(maskA.size() == 1 && close(maskA.front().blue, 1.0F),
+        "the stopped bottom zone remains visible at thirteen seconds");
+    require(maskB.empty(), "a stopped zone has no pre-enable ready highlight");
+    postOverlay.updateAll(postActive, 12.9F, 0.0F, 0.0F, 0.0F,
+        kScreenWidth, kScreenHeight);
+    require(close(postActive.front().showProgress(), 1.0F),
+        "a seek restores the colour of an initially active zone");
+
+    std::vector<OfficialBlock> seekWarning{
+        makeZone(0.1F, 0.2F, 0.4F, 0.5F, 5.0F, false)};
+    BlockOverlay seekOverlay;
+    seekOverlay.updateAll(seekWarning, 1.0F, 0.0F, 0.0F, 0.0F,
+        kScreenWidth, kScreenHeight);
+    seekOverlay.updateAll(seekWarning, 0.25F, 0.0F, 0.0F, 0.0F,
+        kScreenWidth, kScreenHeight);
+    require(close(seekWarning.front().showProgress(), 0.5F),
+        "a backward seek restores the partially grown warning");
 
     // A zone smaller than half a screen pixel in either direction cannot be rasterised.
     std::vector<OfficialBlock> tiny;

@@ -16,7 +16,7 @@
 namespace rechigros::game {
 namespace {
 constexpr double PI = 3.14159265358979323846;
-template<class T> void sortEvents(std::vector<T>& events){ std::stable_sort(events.begin(),events.end(),[](const T&a,const T&b){return a.startTime<b.startTime;}); }
+template<class T> void sortEvents(std::vector<T>& events){const auto earlier=[](const T&a,const T&b){return a.startTime<b.startTime;};if(!std::is_sorted(events.begin(),events.end(),earlier))std::stable_sort(events.begin(),events.end(),earlier);}
 }
 
 double JudgeLine::sec2beat(double second)const noexcept{return second/(PGR_BEAT/std::max(1e-9,bpm));}

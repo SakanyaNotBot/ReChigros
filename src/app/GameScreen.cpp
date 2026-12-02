@@ -1,3 +1,4 @@
+#include "rechigros/app/BlockTouchFeedback.hpp"
 #include "rechigros/app/ScreenCommon.hpp"
 #include "rechigros/app/Screens.hpp"
 #include "rechigros/app/UiLayout.hpp"
@@ -54,25 +55,7 @@ float gLastPauseTapY{};
 // under it only answer a press made after the menu was already on screen.
 double gPauseMenuOpenSec{-1.0};
 
-// Wall-clock length of the hover disc's grow and shrink. The disc is not toggled: it eases in
-// while the finger is swallowed and eases out once the press ends, so a fast tap does not flash.
-constexpr double kHoverEnterSec = 0.1;
-
-// One hover disc. A finger a zone has swallowed owns one until the press ends, which is what
-// keeps the glow alive while the finger drags out of the zone.
-struct HoverSlot {
-  std::int64_t id{-1};
-  // Last position the finger was seen at, in view pixels. Kept after the press ends so the
-  // disc can shrink where it was instead of jumping to the origin.
-  float x{};
-  float y{};
-  double startSec{};
-  double startScale{};
-  double endScale{};
-  double scale{};
-  bool held{};
-};
-std::array<HoverSlot, 10> gHoverSlots{};
+BlockTouchFeedback gBlockTouchFeedback;
 std::optional<render::RenderFrameInput> gCaptureFrameInput;
 
 // Whether the music is currently ducked by a zone. The audio filter and the level mod are only
@@ -1531,65 +1514,20 @@ void updateHoverSlots(const AppContext& context, double nowSec,
   const float scaleY = context.windowHeight > 0
       ? static_cast<float>(context.drawableHeight) / static_cast<float>(context.windowHeight)
       : 1.0F;
-  const auto& blocked = context.game.session.blockedTouches();
-  for (auto& slot : gHoverSlots) slot.held = false;
-  for (const auto& touch : blocked) {
-    HoverSlot* slot = nullptr;
-    for (auto& candidate : gHoverSlots) {
-      if (candidate.id == touch.id) {
-        slot = &candidate;
-        break;
-      }
-    }
-    if (slot == nullptr) {
-      for (auto& candidate : gHoverSlots) {
-        if (candidate.id != -1) continue;
-        slot = &candidate;
-        break;
-      }
-    }
-    if (slot == nullptr) continue;
-    if (slot->id != touch.id) {
-      // A fresh slot always grows in from nothing, whatever the previous owner left behind.
-      slot->id = touch.id;
-      slot->startSec = nowSec;
-      slot->startScale = 0.0;
-      slot->endScale = 1.0;
-      slot->scale = 0.0;
-    }
-    slot->held = true;
-    slot->x = touch.x;
-    slot->y = touch.y;
-  }
-
+  const auto points = gBlockTouchFeedback.update(context.game.session.blockedTouches(), nowSec);
   out.count = 0;
-  for (auto& slot : gHoverSlots) {
-    if (slot.id == -1) continue;
-    if (!slot.held && slot.endScale != 0.0) {
-      // Released: shrink from wherever the fade had got to instead of restarting at full size.
-      slot.startSec = nowSec;
-      slot.startScale = slot.scale;
-      slot.endScale = 0.0;
-    }
-    const double elapsed = nowSec - slot.startSec;
-    const double progress = std::clamp(elapsed / kHoverEnterSec, 0.0, 1.0);
-    slot.scale = slot.startScale + (slot.endScale - slot.startScale) * progress;
-    if (slot.endScale == 0.0 && progress >= 1.0) {
-      slot.id = -1;
-      continue;
-    }
-    if (!(slot.scale > 0.0) || out.count >= 10) continue;
-    auto& point = out.points[out.count++];
-    point.x = slot.x * scaleX;
-    point.y = slot.y * scaleY;
-    point.scale = static_cast<float>(std::clamp(slot.scale, 0.0, 1.0));
+  for (const auto& point : points) {
+    auto& target = out.points[out.count++];
+    target.x = point.x * scaleX;
+    target.y = point.y * scaleY;
+    target.scale = point.scale;
   }
 }
 
 // Drops the per-run feedback state: the hover discs of a previous run must not reappear on the
 // next one's first frame, and the audio duck and the challenge counters belong to one attempt.
 void resetRunFeedbackState(AppContext& context) {
-  gHoverSlots = {};
+  gBlockTouchFeedback.reset();
   gBlockAudioFilterOn = false;
   gLevelEffectBadMiss = 0;
   gLevelEffectMiss = 0;
@@ -1967,6 +1905,14 @@ static void pollChartLoadStep(AppContext& context) {
   } else if (context.ensureRenderer) {
     context.ensureRenderer();
   }
+  if (!game.pendingRun.has_value() && game.chartLoad.valid() &&
+      game.chartLoad.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    game.pendingRun = game.chartLoad.get();
+  }
+  if (game.pendingRun.has_value() && game.pendingRun->chart && context.renderer != nullptr) {
+    context.renderer->prefetchChartTextures(*game.pendingRun->chart,
+        context.settings.disableChartShader);
+  }
   const std::filesystem::path skinDirectory = installedSkinDirectory(context);
   // The effect bank is the other one-time decode of the first run; start it for this run's
   // skin and keep the panel animated until the worker has finished. beginRun then installs
@@ -2005,7 +1951,8 @@ static void pollChartLoadStep(AppContext& context) {
   // the complete set here, while the loading panel is still up, instead of decoding on the
   // render thread the first time each line appears.
   if (context.renderer != nullptr) {
-    context.renderer->prefetchChartTextures(*game.pendingRun->chart);
+    context.renderer->prefetchChartTextures(*game.pendingRun->chart,
+        context.settings.disableChartShader);
     if (!context.renderer->gameplayTexturesReady()) return;
   }
   context.textures.prefetchBlurredBackdrop(context.play.bgFile);

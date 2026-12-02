@@ -265,6 +265,23 @@ int main() {
         require(it->second.animated(), "the bloom brightness is an animated track");
       }
       require(sawBloom, "the Desultory Signals chain contains bloom");
+      for (const auto& pass : passes) {
+        if (pass.shader != "official_glitch_dog") continue;
+        for (const auto* name : {"noiseMoveSpeed", "noiseEvolveSpeed", "displaceSpeed"}) {
+          const auto& variable = pass.variables.at(name);
+          require(variable.evaluate(146.7).front() > 0.0F,
+              "the noise and displacement move before the freeze");
+          require(variable.evaluate(146.8).front() == 0.0F &&
+                  variable.evaluate(150.0).front() == 0.0F,
+              "the ending freezes the noise and displacement speeds");
+        }
+        require(close(pass.variables.at("colorBlend").evaluate(146.8).front(), 0.776F),
+            "the frozen glitch preserves its material colour blend");
+        require(close(pass.variables.at("glitchMapBrightness").evaluate(148.0).front(), 1.6F),
+            "the brightness track continues during the freeze");
+        require(close(pass.variables.at("glitchMapBrightness").evaluate(150.0).front(), 0.0F),
+            "the brightness track still closes after its last flash");
+      }
 
       // An unlisted digest selects nothing, even with a name that matches a table song.
       require(OfficialLevelEffects::forChart(*table, "00000000000000000000000000000000",

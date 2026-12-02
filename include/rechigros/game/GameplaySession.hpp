@@ -213,6 +213,8 @@ private:
   std::size_t frameTimeIndex_{}, frameTimeCount_{};
   std::size_t autoNoteIndex_{};
   std::vector<OfficialBlock> blocks_;
+  std::vector<RpeNoiseRuntime> rpeNoiseRuntimes_;
+  std::vector<RpeNoiseSample> rpeNoiseSamples_;
   // Fingers latched inside a red zone emit no judge candidates for the rest of the press.
   std::unordered_set<std::int64_t> blockedTouchIds_;
   // The same set as positions, refreshed every frame for the renderer and the audio duck.

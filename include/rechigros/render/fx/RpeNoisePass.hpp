@@ -19,8 +19,27 @@ namespace rechigros::render::fx {
 
 struct RpeNoiseTouch;
 struct RpeNoiseTouchSample;
-class RpeNoiseMaterial;
 
+struct NoiseTextureBinding {
+  std::string name;
+  std::string path;
+  bool linear{true};
+  bool repeat{};
+  bool mirror{};
+  bool srgb{};
+  bool premultiply{};
+};
+
+struct NoiseTargetFrame {
+  int width{1}, height{1};
+  int paddingX{}, paddingY{};
+  [[nodiscard]] int physicalWidth() const noexcept { return width + paddingX * 2; }
+  [[nodiscard]] int physicalHeight() const noexcept { return height + paddingY * 2; }
+};
+
+[[nodiscard]] std::vector<NoiseTextureBinding> noiseTextureBindings(const std::string& source);
+[[nodiscard]] NoiseTargetFrame noiseTargetFrame(int width, int height, float scaleX,
+    float scaleY, int paddingX, int paddingY) noexcept;
 [[nodiscard]] bool invertedNoiseCoveredForTest(int overlapCount, bool single = false) noexcept;
 
 class RpeNoisePass final {
@@ -42,42 +61,24 @@ public:
       float stageY, float stageWidth, float stageHeight, bool singleInversion,
       const std::vector<RpeNoiseTouch>& touches,
       const game::RpeCameraFrame* camera = nullptr, float cameraViewScale = 1.0F,
-      int layerMask = 3);
+      int layerMask = 3, float revealScale = 1.0F, double shaderTimeOffsetSec = 0.0);
 
-  // Advances every layer's touch timeline whether or not its zone is currently drawn. A
-  // release during a gap must be observed, otherwise the old hover survives unseen and pops
-  // back when the next zone opens.
   void updateTouches(const std::vector<RpeNoiseTouch>& touches, double chartTimeSec,
       const std::vector<game::RpeNoiseLayer>& layers);
 
 private:
   struct Resource;
-
-  [[nodiscard]] double touchReleaseSeconds(
-      const Resource& resource, const game::RpeNoiseLayer& layer) const;
-  [[nodiscard]] std::vector<RpeNoiseTouch> normalizedTouches(
-      const std::vector<RpeNoiseTouch>& touches) const;
-
+  struct TouchTimelines;
   struct TargetSpec {
-    float scaleX{1.0F};
-    float scaleY{1.0F};
+    float scaleX{1.0F}, scaleY{1.0F};
     int channels{4};
     bool linear{};
     bool noClear{};
   };
   struct Target {
     TargetSpec spec;
-    gl::Framebuffer front;
-    gl::Framebuffer back;
-  };
-  struct ImageSpec {
-    std::string name;
-    std::filesystem::path path;
-    bool linear{true};
-    bool repeat{};
-    bool mirror{};
-    bool srgb{};
-    bool premultiply{};
+    NoiseTargetFrame frame;
+    gl::Framebuffer front, back;
   };
   struct Pass {
     gl::ShaderProgram* program{};
@@ -85,52 +86,60 @@ private:
     char component{};
     std::unordered_map<std::string, std::string> inputs;
     std::unordered_map<std::string, std::vector<float>> constants;
-    std::vector<ImageSpec> images;
-    std::vector<std::string> parameters;
+    std::vector<NoiseTextureBinding> images;
   };
   struct Channel {
-    float blockMaskScaleX{1.0F};
-    float blockMaskScaleY{1.0F};
+    float blockMaskScaleX{1.0F}, blockMaskScaleY{1.0F};
+    float paddingPixels{32.0F}, paddingWidth{}, paddingHeight{};
+    bool paddingScreen{true};
+    bool geometryOnly{};
     std::unordered_map<std::string, TargetSpec> targets;
     std::vector<Pass> passes;
   };
   struct Resource {
-    std::string layerId;
-    std::string skin;
-    Channel normal;
-    Channel low;
+    ~Resource();
+    std::string layerId, skin;
+    Channel normal, low;
     bool hasLow{};
     std::unordered_map<std::string, std::unique_ptr<gl::ShaderProgram>> programs;
     std::unordered_map<std::string, gl::Texture> images;
+    std::unordered_map<std::string, std::vector<NoiseTextureBinding>> imageBindings;
     std::unordered_map<std::string, std::vector<float>> parameterDefaults;
     std::unordered_map<std::string, std::unique_ptr<Target>> targets;
     std::unordered_map<std::string, std::unique_ptr<gl::Framebuffer>> history;
     std::unordered_map<std::string, std::vector<float>> lastParameters;
     gl::Framebuffer screens[2];
-    std::unique_ptr<RpeNoiseMaterial> material;
+    NoiseTargetFrame screenFrame, maskFrame;
+    gl::Framebuffer mask, fullMask;
+    unsigned stencil{};
     double lastSeconds{-1.0e300};
-    gl::Texture* lastOutput{};
+    int width{}, height{};
+    unsigned guardSides{15};
+    std::string channel;
   };
-  struct TouchTimelines;
 
   std::unique_ptr<Resource> loadResource(const game::RpeNoiseLayer& layer);
   bool loadChannel(const std::filesystem::path& root, const std::string& mainSource,
-      const nlohmann::json* channel, Channel& result,
-      std::unordered_map<std::string, std::unique_ptr<gl::ShaderProgram>>& programs,
-      std::unordered_map<std::string, gl::Texture>& images);
+      const nlohmann::json* channel, Resource& resource, Channel& result);
   gl::Texture* run(Resource& resource, const Channel& channel, gl::Texture& input,
       const game::RpeNoiseLayer& layer, double seconds,
-      const std::vector<RpeNoiseTouchSample>& touches);
+      const std::vector<RpeNoiseTouchSample>& touches, const float* sourceRect);
+  double touchReleaseSeconds(const Resource& resource, const game::RpeNoiseLayer& layer) const;
   static void clearTarget(gl::Framebuffer& target, bool opaqueAlpha = false);
+  void copyRegion(gl::Texture& source, const float* sourceRect, const float* bounds = nullptr);
+  bool geometryMask(Resource& resource, const std::vector<game::RpeNoiseArea>& areas,
+      const std::string& layerId, double seconds, int paddingX, int paddingY,
+      bool singleInversion, const game::RpeCameraFrame* camera, float cameraViewScale);
 
-  std::filesystem::path packDirectory_;
-  int width_{};
-  int height_{};
+  std::filesystem::path packDirectory_, assetRoot_;
+  int width_{}, height_{}, fieldWidth_{}, fieldHeight_{};
   std::vector<std::unique_ptr<Resource>> resources_;
-  std::unique_ptr<RpeNoiseMaterial> material_;
   std::unique_ptr<TouchTimelines> timelines_;
-  std::unique_ptr<gl::Texture> maskPixels_;
-  std::vector<std::uint8_t> maskData_;
+  gl::ShaderProgram copy_, maskProgram_, downsample_;
+  unsigned maskVao_{}, maskVbo_{};
+  gl::Framebuffer result_[2];
+  const game::RpeNoiseArea* runtimeSource_{};
+  std::vector<game::RpeNoiseRuntime> runtimes_;
 };
 
 } // namespace rechigros::render::fx

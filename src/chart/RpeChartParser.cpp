@@ -208,6 +208,7 @@ void parseEasing(EasingSpec& target, const json& source, bool oneBasedType = fal
   target.left = static_cast<float>(number(source, {"easingLeft", "left", "clipStart"}, 0.0));
   target.right = static_cast<float>(number(source, {"easingRight", "right", "clipEnd"}, 1.0));
   target.bezier = boolean(source, {"bezier", "useBezier"}, false);
+  if (!target.bezier) return;
   target.bezierPoints = {0.0F, 0.0F, 1.0F, 1.0F};
   if (const auto* points = array(source, {"bezierPoints", "BezierPoints", "points"}); points && points->size() >= 4) {
     for (std::size_t i = 0; i < 4; ++i) {
@@ -222,8 +223,10 @@ void parseEasing(EasingSpec& target, const json& source, bool oneBasedType = fal
 
 template<class Event>
 void ensureCoverage(std::vector<Event>& events, double fallback, bool extrapolate = true) {
-  std::stable_sort(events.begin(), events.end(),
-      [](const auto& a, const auto& b) { return a.startTime < b.startTime; });
+  const auto earlier = [](const auto& a, const auto& b) { return a.startTime < b.startTime; };
+  if (!std::is_sorted(events.begin(), events.end(), earlier)) {
+    std::stable_sort(events.begin(), events.end(), earlier);
+  }
   if (events.empty()) {
     Event event; event.endTime = EVENT_END; event.start = fallback; event.end = fallback;
     events.push_back(std::move(event));
@@ -235,8 +238,10 @@ void ensureCoverage(std::vector<Event>& events, double fallback, bool extrapolat
 }
 
 void ensureMoveCoverage(std::vector<MoveEvent>& events, double x = 0.0, double y = 0.0) {
-  std::stable_sort(events.begin(), events.end(),
-      [](const auto& a, const auto& b) { return a.startTime < b.startTime; });
+  const auto earlier = [](const auto& a, const auto& b) { return a.startTime < b.startTime; };
+  if (!std::is_sorted(events.begin(), events.end(), earlier)) {
+    std::stable_sort(events.begin(), events.end(), earlier);
+  }
   if (events.empty()) {
     MoveEvent event; event.endTime = EVENT_END; event.start = event.end = x;
     event.start2 = event.end2 = y; events.push_back(std::move(event));
@@ -413,6 +418,7 @@ RpeNoiseTrack parseNoiseTrack(const json& source, const BpmConverter& bpm,
   RpeNoiseTrack track;
   const auto* events = array(source, keys);
   if (events == nullptr) return track;
+  track.events.reserve(events->size());
   for (const auto& item : *events) {
     if (!item.is_object()) continue;
     RpeNoiseEvent event;
@@ -706,8 +712,10 @@ std::vector<RpeNoiseArea> parseNoiseAreas(const json& root, const BpmConverter& 
 }
 
 void ensureSpeedCoverage(std::vector<SpeedEvent>& events) {
-  std::stable_sort(events.begin(), events.end(),
-      [](const auto& a, const auto& b) { return a.startTime < b.startTime; });
+  const auto earlier = [](const auto& a, const auto& b) { return a.startTime < b.startTime; };
+  if (!std::is_sorted(events.begin(), events.end(), earlier)) {
+    std::stable_sort(events.begin(), events.end(), earlier);
+  }
   if (events.empty()) {
     SpeedEvent event; event.endTime = EVENT_END; event.value = event.endValue = 1.0;
     events.push_back(std::move(event)); return;
@@ -1012,8 +1020,10 @@ std::vector<SpeedEvent> buildLegacySpeedHeightLayer(const std::vector<SpeedEvent
   if (!std::isfinite(maxTime) || maxTime <= 0.0) maxTime = 1e9;
 
   auto events = speedAnimation;
-  std::stable_sort(events.begin(), events.end(),
-      [](const auto& a, const auto& b) { return a.startTime < b.startTime; });
+  const auto earlier = [](const auto& a, const auto& b) { return a.startTime < b.startTime; };
+  if (!std::is_sorted(events.begin(), events.end(), earlier)) {
+    std::stable_sort(events.begin(), events.end(), earlier);
+  }
 
   std::vector<double> points{0.0, maxTime};
   for (const auto& event : events) {
@@ -1433,6 +1443,7 @@ Chart parseRoot(const json& root, const std::filesystem::path& baseDirectory,
   const auto* meta = object(root, {"META", "meta", "Meta"});
   chart.offset = number(meta ? *meta : root, {"offset", "Offset", "chartOffset"}, 0.0) / 1000.0;
   chart.rpeVersion = integer(meta ? *meta : root, {"RPEVersion", "rpeVersion", "version"}, 160);
+  chart.hasEmbeddedEffects = array(root, {"effects"}) != nullptr;
   const auto* lines = array(root, {"judgeLineList", "JudgeLineList", "judgeLines", "judgeLinesList", "lines"});
   if (lines) {
     chart.judgeLineList.reserve(lines->size());
@@ -1540,26 +1551,91 @@ Chart parseStreaming(std::string_view text, const std::filesystem::path& baseDir
     lineSkeletons[index] = json_slice::buildSkeleton(lineText, std::move(replacements));
   }
 
+  std::vector<std::size_t> eventLineElements;
   std::string skeleton;
   skeleton.reserve(text.size() / 32 + 4096);
   skeleton.append(text.substr(0, linesBegin));
   skeleton.push_back('[');
   for (std::size_t index = 0; index < lineSkeletons.size(); ++index) {
     if (index > 0) skeleton.push_back(',');
-    skeleton.append(lineSkeletons[index]);
+    std::size_t begin = 0, end = 0;
+    if (slices[index].object && json_slice::findTopLevelValue(lineSkeletons[index],
+            {"eventLayers", "EventLayers", "layers"}, begin, end) &&
+        begin < end && lineSkeletons[index][begin] == '[') {
+      auto metadata = json_slice::buildSkeleton(lineSkeletons[index], {{begin, end}});
+      metadata.insert(begin + 1, "{}");
+      skeleton.append(metadata);
+      eventLineElements.push_back(index);
+    } else skeleton.append(lineSkeletons[index]);
   }
   skeleton.push_back(']');
   skeleton.append(text.substr(linesEnd));
+  std::size_t noiseBegin = 0, noiseEnd = 0;
+  std::vector<Range> noiseElements;
+  if (json_slice::findTopLevelValue(skeleton, {"blockAreaList", "BlockAreaList", "noiseAreas"},
+          noiseBegin, noiseEnd, true) && noiseBegin < noiseEnd && skeleton[noiseBegin] == '[') {
+    std::size_t originalBegin = 0, originalEnd = 0;
+    if (!json_slice::findTopLevelValue(text, {"blockAreaList", "BlockAreaList", "noiseAreas"},
+            originalBegin, originalEnd) ||
+        !json_slice::splitArray(text, originalBegin, originalEnd, noiseElements)) {
+      return parseRoot(json::parse(text), baseDirectory);
+    }
+    skeleton = json_slice::buildSkeleton(skeleton, {{noiseBegin, noiseEnd}});
+  }
   const auto root = json::parse(skeleton, nullptr, false);
   if (root.is_discarded() || !root.is_object()) return parseRoot(json::parse(text), baseDirectory);
   const auto bpm = parseBpm(root);
   Chart chart = parseRoot(root, baseDirectory, bpm, false);
+  std::vector<std::unique_ptr<JudgeLine>> eventLines(lineElements.size());
+  std::vector<std::vector<RpeNoiseArea>> noiseAreas(noiseElements.size());
+  std::atomic<std::size_t> nextEventTask{0};
+  std::atomic<bool> eventFailure{false};
+  const auto eventWork = [&] {
+    try {
+      for (;;) {
+        const auto task = nextEventTask.fetch_add(1, std::memory_order_relaxed);
+        if (task >= eventLineElements.size() + noiseElements.size() || eventFailure.load(std::memory_order_relaxed)) return;
+        if (task < eventLineElements.size()) {
+          const auto index = eventLineElements[task];
+          const auto item = json::parse(lineSkeletons[index]);
+          auto line = parseJudgeLine(item, bpm, baseDirectory);
+          if (field(item, {"rotateWithFather", "rotWithFather", "rotateWithParent"}) == nullptr) {
+            line->rotateWithFather = chart.rpeVersion >= 163;
+          }
+          eventLines[index] = std::move(line);
+        } else {
+          const auto index = task - eventLineElements.size();
+          const auto [begin, end] = noiseElements[index];
+          json noiseRoot = {{"blockAreaList", json::array()}};
+          noiseRoot["blockAreaList"].push_back(json::parse(text.substr(begin, end - begin)));
+          noiseAreas[index] = parseNoiseAreas(noiseRoot, bpm);
+        }
+      }
+    } catch (...) { eventFailure.store(true, std::memory_order_relaxed); }
+  };
+  {
+    const auto count = std::min<std::size_t>(std::max(1U, std::min(8U, std::thread::hardware_concurrency())),
+        eventLineElements.size() + noiseElements.size());
+    std::vector<std::thread> threads;
+    threads.reserve(count);
+    try {
+      for (std::size_t worker = 0; worker < count; ++worker) threads.emplace_back(eventWork);
+    } catch (...) {
+      for (auto& thread : threads) thread.join();
+      throw;
+    }
+    for (auto& thread : threads) thread.join();
+  }
+  if (eventFailure.load(std::memory_order_relaxed)) return parseRoot(json::parse(text), baseDirectory);
+  for (auto& chunk : noiseAreas) for (auto& area : chunk) chart.rpeNoiseAreas.push_back(std::move(area));
+  std::vector<std::string>().swap(lineSkeletons);
 
   std::vector<JudgeLine*> lineByElement(lineElements.size(), nullptr);
   std::size_t compactIndex = 0;
   for (std::size_t index = 0; index < slices.size(); ++index) {
     if (!slices[index].object) continue;
     if (compactIndex >= chart.judgeLineList.size()) return parseRoot(json::parse(text), baseDirectory);
+    if (eventLines[index]) chart.judgeLineList[compactIndex] = std::move(eventLines[index]);
     lineByElement[index] = chart.judgeLineList[compactIndex++].get();
   }
   if (compactIndex != chart.judgeLineList.size()) return parseRoot(json::parse(text), baseDirectory);

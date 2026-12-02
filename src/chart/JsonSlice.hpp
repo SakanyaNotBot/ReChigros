@@ -70,9 +70,10 @@ inline bool skipValue(std::string_view text, std::size_t& index) {
 
 inline bool findTopLevelValue(std::string_view text,
     std::initializer_list<std::string_view> keys, std::size_t& valueBegin,
-    std::size_t& valueEnd) {
+    std::size_t& valueEnd, bool requireUnique = false) {
   std::size_t index = 0;
   int depth = 0;
+  bool found = false;
   while (index < text.size()) {
     const char character = text[index];
     if (character == '"') {
@@ -98,9 +99,11 @@ inline bool findTopLevelValue(std::string_view text,
             }
             std::size_t end = begin;
             if (!skipValue(text, end)) return false;
+            if (found) return false;
             valueBegin = begin;
             valueEnd = end;
-            return true;
+            if (!requireUnique) return true;
+            found = true;
           }
         }
       }
@@ -114,7 +117,7 @@ inline bool findTopLevelValue(std::string_view text,
     }
     ++index;
   }
-  return false;
+  return found;
 }
 
 inline bool splitArray(std::string_view text, std::size_t begin, std::size_t end,
@@ -140,6 +143,8 @@ inline bool splitArray(std::string_view text, std::size_t begin, std::size_t end
     }
     if (index < closing && text[index] == ',') {
       ++index;
+      while (index < closing && std::isspace(static_cast<unsigned char>(text[index])) != 0) ++index;
+      if (index >= closing) return false;
       continue;
     }
     if (index < closing) return false;

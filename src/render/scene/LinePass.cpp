@@ -82,6 +82,13 @@ void evaluateLines(const game::Chart& chart, const StageLayout& layout, double c
   }
 }
 
+float plainLineHalfLength(const StageLayout& layout, const LineFrame& frame,
+    bool officialFormat) noexcept {
+  const float halfLength = officialFormat ? layout.stage.height * LINE_LENGTH_OFFICIAL
+      : layout.stage.width * LINE_LENGTH_EDITOR;
+  return halfLength * std::abs(frame.scaleX);
+}
+
 bool lineSpriteVisible(const math::Rect& stage, float centerX, float centerY, float width,
     float height, float rotationDeg) noexcept {
   if (!(width > 0.0F) || !(height > 0.0F)) return false;

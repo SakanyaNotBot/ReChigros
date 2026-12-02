@@ -8,6 +8,14 @@ if(TARGET SDL3::SDL3main)
   target_link_libraries(rechigros_block_probe PRIVATE SDL3::SDL3main)
 endif()
 
+add_executable(rechigros_rpe_noise_probe rpe_noise_probe.cpp)
+target_include_directories(rechigros_rpe_noise_probe PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(rechigros_rpe_noise_probe PRIVATE
+  rechigros_render rechigros_chart rechigros_core rechigros_platform ${RECHIGROS_SDL_TARGET})
+if(TARGET SDL3::SDL3main)
+  target_link_libraries(rechigros_rpe_noise_probe PRIVATE SDL3::SDL3main)
+endif()
+
 # Frame-time profile: drives a chart through the real renderer and reports the per-frame
 # distribution, so performance work has a repeatable before/after gate.
 add_executable(rechigros_frame_profile frame_profile.cpp)

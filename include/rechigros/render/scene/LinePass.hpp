@@ -52,6 +52,10 @@ void evaluateLines(const game::Chart& chart, const StageLayout& layout, double c
 [[nodiscard]] bool lineSpriteVisible(const math::Rect& stage, float centerX, float centerY,
     float width, float height, float rotationDeg) noexcept;
 
+// Authored line length before the shared stage projection applies camera transforms.
+[[nodiscard]] float plainLineHalfLength(const StageLayout& layout, const LineFrame& frame,
+    bool officialFormat) noexcept;
+
 // Draws one plain judge line as a rotated quad.
 void drawPlainLine(batch::SpriteBatch& batch, float centerX, float centerY, float halfLength,
     float width, float rotationDeg, const LineTint& tint, float alpha) noexcept;

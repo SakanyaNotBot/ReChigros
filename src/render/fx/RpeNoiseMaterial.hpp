@@ -43,6 +43,7 @@ private:
     double start{}, release{}, lastSeen{};
     float startScale{}, endScale{}, scale{};
     bool held{};
+    bool occupied{};
   };
   std::array<Slot, 32> slots_;
   std::vector<RpeNoiseTouchSample> samples_;
@@ -52,16 +53,25 @@ private:
 struct RpeNoiseCoverage {
   int width{}, height{};
   bool empty{true};
+  unsigned guardSides{};
   std::vector<std::uint8_t> skin;
   std::vector<std::uint8_t> active;
   std::vector<std::uint8_t> base;
   std::vector<std::uint8_t> aux;
 };
 
+struct RpeNoiseRasterGrid {
+  int width{}, height{};
+  int paddingX{}, paddingY{};
+};
+
 RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
     const std::vector<game::RpeNoiseArea>& areas, const std::string& layerId, double seconds,
     float stageX, float stageY, float stageWidth, float stageHeight, bool singleInversion,
-    const game::RpeCameraFrame* camera, float cameraViewScale);
+    const game::RpeCameraFrame* camera, float cameraViewScale,
+    const std::vector<game::RpeNoiseRuntime>* runtimes = nullptr,
+    float viewportWidth = 0.0F, float viewportHeight = 0.0F,
+    const RpeNoiseRasterGrid* grid = nullptr);
 
 class RpeNoiseMaterial final {
 public:
