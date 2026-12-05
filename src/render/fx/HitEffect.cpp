@@ -43,6 +43,10 @@ void HitEffectField::clear() noexcept {
   tracked_.clear();
 }
 
+void HitEffectField::rescalePositions(float scaleX, float scaleY) noexcept {
+  for (auto& effect : effects_) { effect.x *= scaleX; effect.y *= scaleY; }
+}
+
 void HitEffectField::spawn(float x, float y, double startSec, float red, float green, float blue,
     float alpha, int parts, float lineRotDeg, bool customTint) {
   if (effects_.size() >= static_cast<std::size_t>(kMaxLiveEffects)) return;
@@ -180,7 +184,7 @@ void HitEffectField::spawnBurstForNote(const game::Note& note, int judgement,
 
 void HitEffectField::spawnHoldBody(game::Chart& chart, const game::HoldBodyBurst& burst,
     double chartTimeSec, double visualTimeSec, float stageX, float stageY, float stageWidth,
-    float stageHeight, float noteWidth) {
+    float stageHeight, float noteWidth, float musicSpeed) {
   noteWidth_ = noteWidth;
   if (burst.noteIndex < 0
       || static_cast<std::size_t>(burst.noteIndex) >= chart.allNotesSorted.size()) {
@@ -191,7 +195,8 @@ void HitEffectField::spawnHoldBody(game::Chart& chart, const game::HoldBodyBurst
   // A body burst is drawn exactly like a head burst of the same judgement, at the position
   // the hold occupies when the timer fires. Back-date it to the moment it happened so a
   // long frame does not restart the animation.
-  const double lag = std::max(0.0, chartTimeSec - burst.timeSec);
+  const double speed = std::max(0.001, static_cast<double>(musicSpeed));
+  const double lag = std::max(0.0, (chartTimeSec - burst.timeSec) / speed);
   spawnBurstForNote(*note, burst.perfect ? 0 : 1, chartTimeSec, visualTimeSec - lag, stageX,
       stageY, stageWidth, stageHeight);
 }

@@ -81,7 +81,8 @@ float smoothStep01(float progress) noexcept {
 
 float outroDimMix(bool inOutro, float elapsedSec) noexcept {
   if (!inOutro) return 0.0F;
-  return smoothStep01(elapsedSec / std::max(0.001F, UI_OUTRO_DURATION_SEC));
+  return smoothStep01((elapsedSec - OUTRO_SCENERY_START_SEC) /
+      std::max(0.001F, OUTRO_BACKDROP_DURATION_SEC));
 }
 
 float outroLineCollapseScale(bool inOutro, float elapsedSec) noexcept {
@@ -101,12 +102,11 @@ bool outroLinesVisible(bool inOutro, float elapsedSec) noexcept {
 
 float outroBackdropAlpha(bool inOutro, float elapsedSec) noexcept {
   if (!inOutro) return 1.0F;
-  const float progress = elapsedSec / std::max(0.001F, OUTRO_LINE_COLLAPSE_START_SEC);
-  return 1.0F - smoothStep01(progress);
+  return 1.0F - outroDimMix(true, elapsedSec);
 }
 
 bool storyboardVisibleDuringOutro(bool inOutro, float elapsedSec) noexcept {
-  return !inOutro || elapsedSec < OUTRO_LINE_COLLAPSE_START_SEC;
+  return !inOutro || elapsedSec < OUTRO_SCENERY_START_SEC + OUTRO_BACKDROP_DURATION_SEC;
 }
 
 float introDimProgress(float introLineScaleValue, bool officialFormat) noexcept {
@@ -124,9 +124,11 @@ float stageTextureAlpha(bool introStarted, float introLineScaleValue, float intr
   const float target = INTRO_START_BRIGHTNESS + (gameplayEnd - INTRO_START_BRIGHTNESS) * mix;
   const float overlay = 0.7F * dim * mix;
   const float introAlpha = clamp01(target / std::max(0.05F, 1.0F - overlay));
-  // The result page paints the artwork at full strength under its own dim.
-  const float outroAlpha = 1.0F;
-  return introAlpha + (outroAlpha - introAlpha) * outroDimMix(inOutro, outroElapsedSec);
+  if (!inOutro) return introAlpha;
+  const float progress = outroDimMix(true, outroElapsedSec);
+  const float transmission = target + (OUTRO_BG_TRANSMISSION - target) * progress;
+  const float dimNow = overlay + (1.0F - OUTRO_BG_TRANSMISSION - overlay) * progress;
+  return clamp01(transmission / std::max(0.05F, 1.0F - dimNow));
 }
 
 float sideArtworkAlpha(bool introStarted, float introDimMix) noexcept {

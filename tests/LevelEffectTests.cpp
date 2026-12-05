@@ -295,6 +295,14 @@ int main() {
                   "Desultory Signals", false) == nullptr,
           "story mode off suppresses a non-Message level effect");
 
+      for (const char* digest : {"12bead3b4e916404ad89eaa2d632561b", "cbbaaed13fbe0b84622a8696317b2786"}) {
+        const auto ds = OfficialLevelEffects::forChart(*table, digest, {}, true);
+        require(ds != nullptr && ds->effectName() == "DesultorySignalsLevelEffects",
+            "each Desultory Signals AT revision retains the story anomaly");
+        require(OfficialLevelEffects::forChart(*table, digest, {}, false) == nullptr,
+            "new chart revisions retain the story-mode gate");
+      }
+
       // Hate ships several chart revisions: one per difficulty, and an earlier and a later
       // revision of the IN and AT charts. Each is whitelisted separately, so every one is
       // checked on its own rather than trusting a single representative.

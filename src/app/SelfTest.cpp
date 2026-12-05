@@ -3,6 +3,7 @@
 #include "rechigros/app/ChartLibrary.hpp"
 #include "rechigros/app/InfoFile.hpp"
 #include "rechigros/app/Replay.hpp"
+#include "rechigros/app/ScreenCommon.hpp"
 #include "rechigros/app/Screens.hpp"
 #include "rechigros/app/UiStyle.hpp"
 #include "rechigros/app/UiLayout.hpp"
@@ -17,6 +18,7 @@
 #include "rechigros/platform/AssetManager.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 #include "rechigros/render/gl/Gl.hpp"
+#include "rechigros/render/scene/Transition.hpp"
 
 #include "rechigros/app/Ui.hpp"
 #include <miniz.h>
@@ -699,6 +701,47 @@ int runSelfTest() {
     report(sourcesChanged, "game start switches live effect sources", sourceDetail);
   }
 
+  if (chartLoaded) {
+    AppContext context(work / "practice-clocks");
+    audio::AudioEngine audio;
+    context.audio = &audio;
+    context.play.chartFile = chartPath;
+    context.play.autoplay = true;
+    context.play.musicSpeed = 1.0F;
+    context.screen = Screen::Game;
+    bool valid = gameEnter(context);
+    if (valid) {
+      valid = audio.installDecodedMusic(audio::AudioBuffer(std::vector<float>(48000 * 2 * 10), 48000));
+      context.game.musicLoaded = valid;
+      context.game.musicDurationSec = 10;
+      for (float speed : {0.1F, 1.0F, 2.0F}) {
+        context.game.musicSpeed = speed;
+        context.game.inIntro = true;
+        context.game.introElapsedSec = 100;
+        gameUpdate(context, 1.0F / 60.0F);
+        valid = std::abs(audio.playbackSpeed() - speed) < 1.0e-6F && valid;
+        audio.setPlaybackSpeed(1.0F);
+        context.game.pause = GameRuntime::Pause::Countdown;
+        context.game.pauseResumesFromZero = true;
+        context.game.countdown = 1;
+        context.game.countdownElapsedSec = 0.99;
+        gameUpdate(context, 1.0F / 60.0F);
+        valid = std::abs(audio.playbackSpeed() - speed) < 1.0e-6F && valid;
+        audio.setPlaybackSpeed(1.0F);
+        context.game.pause = GameRuntime::Pause::Countdown;
+        context.game.pauseResumesFromZero = false;
+        context.game.countdown = 1;
+        context.game.countdownElapsedSec = 0.99;
+        gameUpdate(context, 1.0F / 60.0F);
+        valid = std::abs(audio.playbackSpeed() - speed) < 1.0e-6F && valid;
+      }
+    }
+    report(valid, "intro, restart-from-zero and normal resume preserve the current audio speed");
+    gameLeave(context);
+    context.audio = nullptr;
+    audio.shutdown();
+  }
+
   // Drive the same pointer and update entry points as the running loop. The opening must stay
   // frozen while its menu is up, then resume the existing run after a manual Continue.
   for (const int density : {1, 2, 3}) {
@@ -815,6 +858,84 @@ int runSelfTest() {
   }
 
   testKeyboardInput(work);
+
+  if (chartLoaded) {
+    AppContext context(work / "ending-timeline");
+    context.play.chartFile = chartPath;
+    context.play.autoplay = true;
+    context.screen = Screen::Game;
+    const bool started = gameEnter(context);
+    bool waitedForMusic = false;
+    int exitFrames = 0;
+    if (started) {
+      auto& game = context.game;
+      game.inIntro = false;
+      const double chartEnd = game.chart->chartEndTimeSec;
+      game.musicDurationSec = chartEnd + 1.0;
+      constexpr float delta = 1.0F / 60.0F;
+      const auto step = [&] { context.nowSec += delta; gameUpdate(context, delta); };
+      for (int frame = 0; frame < 1000 && game.playheadSec < chartEnd; ++frame) step();
+      waitedForMusic = !game.inOutro;
+      for (int frame = 0; frame < 1000 && !game.inOutro; ++frame) step();
+      while (context.screen == Screen::Game && exitFrames < 200) {
+        step();
+        ++exitFrames;
+      }
+    }
+    const double elapsed = static_cast<double>(exitFrames) / 60.0;
+    report(started && waitedForMusic && context.screen == Screen::Result &&
+        std::abs(elapsed - render::scene::OUTRO_DURATION_SEC) <= 1.0 / 60.0 + 1.0e-6,
+        "the run keeps its music tail and hands off after HUD then scenery",
+        "exitFrames=" + std::to_string(exitFrames));
+    gameLeave(context);
+  }
+
+  {
+    const auto path = work / "ending-future-line.json";
+    const bool written = writeText(path, R"({"formatVersion":3,"judgeLineList":[{"bpm":120,
+      "notesAbove":[{"type":1,"time":16,"positionX":0}],"notesBelow":[],
+      "judgeLineDisappearEvents":[{"startTime":0,"endTime":72,"start":0,"end":0},
+        {"startTime":72,"endTime":10000,"start":1,"end":1}],
+      "judgeLineRotateEvents":[{"startTime":0,"endTime":10000,"start":90,"end":90}],
+      "judgeLineMoveEvents":[{"startTime":0,"endTime":10000,"start":0.5,"end":0.5,"start2":0.5,"end2":0.5}]}]})");
+    bool heldAtEnd = written;
+    for (bool musicLoaded : {false, true}) {
+      for (float speed : {0.1F, 1.0F, 2.0F}) {
+        AppContext context(work / "ending-future-line");
+        context.play.chartFile = path;
+        context.play.autoplay = true;
+        context.screen = Screen::Game;
+        if (!written || !gameEnter(context)) { heldAtEnd = false; continue; }
+        auto& game = context.game;
+        auto& line = *game.chart->judgeLineList.front();
+        const bool hasFutureEvent = line.fillState(1.2, 16.0F / 9.0F).alpha > 0.9F;
+        game.inIntro = false;
+        game.musicLoaded = musicLoaded;
+        game.musicDurationSec = 1.0;
+        game.musicSpeed = speed;
+        game.playheadSec = 1.0;
+        game.smoothedPlayheadSec = 1.2;
+        constexpr float delta = 1.0F / 60.0F;
+        const auto step = [&] {
+          context.nowSec += delta;
+          context.wallTimeSec += delta;
+          gameUpdate(context, delta);
+        };
+        step();
+        const double pose = game.chartTimeSec;
+        const double visual = game.visualTimeSec;
+        for (int frame = 0; frame < 60; ++frame) {
+          step();
+          heldAtEnd &= game.inOutro && std::abs(game.chartTimeSec - pose) < 1e-9 &&
+              std::abs(game.playheadSec - 1.0) < 1e-9 && std::abs(game.smoothedPlayheadSec - 1.0) < 1e-9 &&
+              line.fillState(game.smoothedPlayheadSec, 16.0F / 9.0F).alpha == 0.0F;
+        }
+        heldAtEnd &= hasFutureEvent && std::abs(pose - 1.0) < 1e-9 && game.visualTimeSec > visual + 0.99;
+        gameLeave(context);
+      }
+    }
+    report(heldAtEnd, "exit animation holds the final chart pose without activating future line events at any speed");
+  }
 
   // Headless gameplay: autoplay and a miss-only manual run.
   if (chartLoaded) {
@@ -1230,6 +1351,87 @@ int runSelfTest() {
       textures.reset();
       report(pendingRows && probe.images.empty() && !textures.textureReady(path),
           "reset releases a partial row upload without publishing it");
+    }
+    {
+      TextureUploadProbe probe;
+      AppContext context(work / "detail-cold-backdrops");
+      auto& textures = context.textures;
+      ChartRecord first, second, missing;
+      first.bgFile = context.library.packsRoot() / "cold-first" / "cover.png";
+      second.bgFile = context.library.packsRoot() / "cold-second" / "cover.png";
+      missing.bgFile = work / "detail-missing.png";
+      bool copied = true;
+      for (const auto& entry : {std::pair{"cold-first", first.bgFile}, std::pair{"cold-second", second.bgFile}}) {
+        const auto pack = context.library.packsRoot() / entry.first;
+        std::filesystem::create_directories(pack);
+        std::error_code copyError;
+        copied &= std::filesystem::copy_file(work / "upload-rows.tga", entry.second, copyError);
+        writeText(pack / "chart.json", kChartJson);
+        writeText(pack / "song.ogg", "OggS");
+        ChartInfo info;
+        info.name = entry.first;
+        info.chart = "chart.json";
+        info.music = "song.ogg";
+        info.illustration = "cover.png";
+        (void)writeInfoJson(pack / "info.json", info);
+      }
+      (void)context.library.records();
+      const auto load = [&](const std::filesystem::path& path, int size) {
+        std::uint64_t texture = 0;
+        for (int frame = 0; frame < 500 && texture == 0; ++frame) {
+          textures.pump();
+          texture = textures.textureFor(path, size);
+          if (texture == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return texture;
+      };
+      const auto firstThumb = load(first.bgFile, 320);
+      const auto secondThumb = copied ? load(second.bgFile, 320) : 0;
+      // Spend both completion slots so larger decodes cannot publish during the first detail frame.
+      textures.pump();
+      bool budgetSpent = true;
+      for (int slot = 0; slot < 2; ++slot) {
+        const auto path = work / ("detail-budget-" + std::to_string(slot) + ".png");
+        for (int attempt = 0; attempt < 200 && !textures.textureReady(path); ++attempt) {
+          (void)textures.textureFor(path);
+          if (!textures.textureReady(path)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        budgetSpent &= textures.textureReady(path);
+      }
+      context.screen = Screen::Library;
+      openChartDetail(context, "cold-first");
+      const auto firstRecord = context.library.find(context.activeChartId);
+      const auto firstBackdrop = firstRecord ? coverBackdropTexture(context, *firstRecord) : 0;
+      context.screen = Screen::Library;
+      openChartDetail(context, "cold-second");
+      const auto secondRecord = context.library.find(context.activeChartId);
+      const auto secondBackdrop = secondRecord ? coverBackdropTexture(context, *secondRecord) : 0;
+      report(context.screen == Screen::Detail && firstRecord && secondRecord &&
+          firstRecord->bgFile == first.bgFile && secondRecord->bgFile == second.bgFile,
+          "detail navigation selects each cold chart before requesting its backdrop");
+      report(copied && firstThumb != 0 && secondThumb != 0 && firstThumb != secondThumb && budgetSpent &&
+          firstBackdrop == firstThumb && secondBackdrop == secondThumb &&
+          coverBackdropTexture(context, first) == firstThumb && coverBackdropTexture(context, missing) == 0 &&
+          !textures.textureReady(first.bgFile, 1024) && !textures.textureReady(second.bgFile, 1024),
+          "uncached detail backgrounds reuse the matching visible card without waiting for larger uploads");
+      std::uint64_t firstLarge = 0, secondLarge = 0;
+      bool noCrossedArtwork = true;
+      for (int frame = 0; frame < 1000 && (firstLarge == 0 || secondLarge == 0); ++frame) {
+        textures.pump();
+        const auto a = coverBackdropTexture(context, first);
+        const auto b = coverBackdropTexture(context, second);
+        noCrossedArtwork &= a != secondThumb && b != firstThumb;
+        if (textures.textureReady(first.bgFile, 1024)) firstLarge = textures.textureFor(first.bgFile, 1024);
+        if (textures.textureReady(second.bgFile, 1024)) secondLarge = textures.textureFor(second.bgFile, 1024);
+        if (firstLarge == 0 || secondLarge == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      report(noCrossedArtwork && firstLarge != 0 && secondLarge != 0 &&
+          coverBackdropTexture(context, first) == firstLarge && coverBackdropTexture(context, second) == secondLarge &&
+          textures.width(firstLarge) > textures.width(firstThumb),
+          "detail backdrops upgrade to completed larger pixels while keeping fast chart switches isolated");
+      textures.reset();
+      report(coverBackdropTexture(context, first) == 0 && !textures.textureReady(first.bgFile, 320),
+          "a reset cannot reuse a stale detail backdrop handle");
     }
 #endif
 
@@ -2056,8 +2258,19 @@ int runSelfTest() {
     context.screen = Screen::Result;
     context.nowSec = 50.0;
     drawScreenHeadless(context, drawResultScreen);
-    // The entrance runs for 3.5 s and the cover holds for the first 2.4 s. Stepping the clock
-    // in small draws keeps the page inside one entrance instead of restarting it.
+    int opaqueBackdropCorners = 0;
+    for (const auto& vertex : ui::vertices()) {
+      const bool edgeX = std::abs(vertex.position.x) < 0.01F ||
+          std::abs(vertex.position.x - metrics.size.x) < 0.01F;
+      const bool edgeY = std::abs(vertex.position.y) < 0.01F ||
+          std::abs(vertex.position.y - metrics.size.y) < 0.01F;
+      if (edgeX && edgeY && vertex.color == ui::color(0, 0, 0, 255)) ++opaqueBackdropCorners;
+    }
+    report(opaqueBackdropCorners == 6, "the first result frame has no opaque black overlay above its backdrop");
+    context.nowSec += 0.25;
+    const int earlyResultVertices = drawScreenHeadless(context, drawResultScreen);
+    report(earlyResultVertices > 18, "settlement panels enter without a cover-only hold");
+    // Small clock steps keep the existing 3.5 s entrance inside one visit.
     const auto advanceSettlement = [&](float seconds) {
       while (seconds > 0.0F) {
         const float step = std::min(0.25F, seconds);

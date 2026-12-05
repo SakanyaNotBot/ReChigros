@@ -21,6 +21,13 @@ float BadEffectField::alphaAt(double elapsedSec) noexcept {
 
 void BadEffectField::clear() noexcept { effects_.clear(); }
 
+void BadEffectField::rescalePositions(float scaleX, float scaleY) noexcept {
+  for (auto& effect : effects_) {
+    effect.x *= scaleX; effect.y *= scaleY;
+    effect.width *= scaleX; effect.height *= scaleY;
+  }
+}
+
 void BadEffectField::spawn(double visualTimeSec, float x, float y, float width, float height,
     float rotationDeg, float u0, float v0, float u1, float v1, const gl::Texture* texture) {
   if (texture == nullptr || !texture->valid()) return;

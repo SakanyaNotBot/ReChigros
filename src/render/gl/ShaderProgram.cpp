@@ -120,7 +120,7 @@ std::pair<std::size_t, std::size_t> screenTextureDeclaration(std::string_view so
   return {std::string::npos, std::string::npos};
 }
 
-std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
+std::string adaptLegacyEffect(std::string body, bool rpeViewport, bool physicalPixels) {
   if (!rpeViewport && body.find("CC_Texture0") == std::string::npos &&
       body.find("v_texCoord") == std::string::npos) return body;
   const auto declaration = screenTextureDeclaration(body);
@@ -131,7 +131,8 @@ std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
   const std::string size = portable ? "vec2(1.0)" : "vec2(0.7031, 1.0 / 1.2)";
   body = replaceWord(body, "CC_Texture0", "u_texture");
   body = replaceWord(body, "screenTexture", "u_texture");
-  body = replaceWord(body, "screenSize", "resolution");
+  physicalPixels = physicalPixels && portable;
+  if (!physicalPixels) body = replaceWord(body, "screenSize", "resolution");
   replaceAllText(body, "uniform sampler2D u_texture;", "");
   if (!portable) {
     const auto replaceRectangle = [&body](const char* name, const std::string& value) {
@@ -147,7 +148,8 @@ std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
     replaceRectangle("rectMin", origin);
     replaceRectangle("rectMax", origin + " + " + size);
   }
-  replaceAllText(body, "gl_FragCoord.xy",
+  if (physicalPixels) body = replaceWord(body, "gl_FragCoord", "effectFragCoord");
+  else replaceAllText(body, "gl_FragCoord.xy",
       "((v_texCoord - rpeRectMin) / (rpeRectMax - rpeRectMin) * resolution)");
   for (const std::string declaration : {
       "varying vec2 " + coordinate + ";",
@@ -171,7 +173,8 @@ std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
   body = replaceWord(body, "texture", "u_texture_legacy");
   replaceAllText(body, "void main", "void rpeMain");
   replaceAllText(body, "uniform vec2 resolution;", "");
-  return "precision mediump float;\n"
+  return std::string(physicalPixels ? "precision highp float;\n" : "precision mediump float;\n") +
+      (physicalPixels ? "uniform highp vec2 effectSurfaceSize;\nhighp vec4 effectFragCoord;\n" : "") +
       "uniform sampler2D u_texture;\n"
       "varying vec2 v_texCoord;\n"
       "uniform vec2 rpeRectMin;\n"
@@ -192,6 +195,7 @@ std::string adaptLegacyEffect(std::string body, bool rpeViewport) {
       "  else {\n"
       "    rpeCoordinate = " + origin + " + (v_texCoord - rpeRectMin) / "
       "(rpeRectMax - rpeRectMin) * " + size + ";\n"
+      + (physicalPixels ? "    effectFragCoord = vec4(gl_FragCoord.xy - rpeRectMin * effectSurfaceSize, gl_FragCoord.zw);\n" : "") +
       "    rpeMain();\n"
       "  }\n"
       "}\n";
@@ -204,8 +208,8 @@ bool declaresRpeScreenTexture(std::string_view source) {
 }
 
 std::string prepareShaderSourceForLanguage(bool fragment, bool esProfile,
-    const std::string& source, bool rpeViewport) {
-  const std::string adapted = fragment ? adaptLegacyEffect(source, rpeViewport) : source;
+    const std::string& source, bool rpeViewport, bool physicalPixels) {
+  const std::string adapted = fragment ? adaptLegacyEffect(source, rpeViewport, physicalPixels) : source;
   std::string body = replaceWord(adapted, "attribute", "in");
   body = replaceWord(body, "varying", fragment ? "in" : "out");
   body = replaceWord(body, "texture2D", "texture");
@@ -245,11 +249,11 @@ std::string prepareShaderSourceForLanguage(bool fragment, bool esProfile,
   return out;
 }
 
-std::string prepareShaderSource(bool fragment, const std::string& source, bool rpeViewport) {
+std::string prepareShaderSource(bool fragment, const std::string& source, bool rpeViewport, bool physicalPixels) {
 #ifdef RECHIGROS_GLES
-  return prepareShaderSourceForLanguage(fragment, true, source, rpeViewport);
+  return prepareShaderSourceForLanguage(fragment, true, source, rpeViewport, physicalPixels);
 #else
-  return prepareShaderSourceForLanguage(fragment, false, source, rpeViewport);
+  return prepareShaderSourceForLanguage(fragment, false, source, rpeViewport, physicalPixels);
 #endif
 }
 
@@ -309,10 +313,10 @@ unsigned int compile(GLenum type, const std::string& source, std::string& log) {
 } // namespace
 
 bool ShaderProgram::build(const std::string& vertexSource, const std::string& fragmentSource,
-    bool rpeViewport) noexcept {
+    bool rpeViewport, bool physicalPixels) noexcept {
   reset();
   const std::string vertex = prepareShaderSource(false, vertexSource);
-  const std::string fragment = prepareShaderSource(true, fragmentSource, rpeViewport);
+  const std::string fragment = prepareShaderSource(true, fragmentSource, rpeViewport, physicalPixels);
   const unsigned int vertexShader = compile(GL_VERTEX_SHADER, vertex, log_);
   const unsigned int fragmentShader = compile(GL_FRAGMENT_SHADER, fragment, log_);
   if (vertexShader == 0 || fragmentShader == 0) {

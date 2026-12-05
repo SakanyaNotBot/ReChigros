@@ -16,6 +16,10 @@
 # include <glad/glad.h>
 #endif
 
+#ifndef GL_BLEND_COLOR
+#define GL_BLEND_COLOR 0x8005
+#endif
+
 namespace rechigros::render::gl {
 
 #ifdef RECHIGROS_GLES

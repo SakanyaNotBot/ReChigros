@@ -21,6 +21,8 @@ struct StageLayout {
   bool mirror{false};
   // Uniform reveal transform applied after chart geometry has been evaluated in stage space.
   float fieldScale{1.0F};
+  // Horizontal contraction of the authored field, applied before the shared view projection.
+  float fieldScaleX{1.0F};
   bool cameraActive{};
   bool cameraIncludesUi{};
   math::Mat4 cameraMatrix{};
@@ -37,6 +39,10 @@ struct StageLayout {
     if (std::isfinite(fieldScale) && fieldScale > 1.0e-6F && fieldScale < 0.999999F) {
       transform = transform * math::Mat4::translation(centerX(), centerY()) *
           math::Mat4::scaling(fieldScale, fieldScale) * math::Mat4::translation(-centerX(), -centerY());
+    }
+    if (std::isfinite(fieldScaleX) && fieldScaleX >= 0.0F && fieldScaleX < 1.0F) {
+      transform = transform * math::Mat4::translation(centerX(), centerY()) *
+          math::Mat4::scaling(fieldScaleX, 1.0F) * math::Mat4::translation(-centerX(), -centerY());
     }
     const auto base = cameraActive ? cameraMatrix : projection();
     return base * transform;

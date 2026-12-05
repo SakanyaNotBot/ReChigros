@@ -4,6 +4,8 @@
 #include "rechigros/app/UiLayout.hpp"
 #include "rechigros/app/UiStyle.hpp"
 #include "rechigros/app/UiWidgets.hpp"
+#include "rechigros/render/GameRenderer.hpp"
+#include "rechigros/render/scene/Transition.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -23,14 +25,8 @@ constexpr float kDesignHeight = 540.0F;
 // The settlement animation follows the reference's official timing: one linear 3.5 s pass that
 // drives the panel slides and the staged reveals.
 constexpr double kSettlementSeconds = 3.5;
-// The reference enters the settlement with its blurred cover alone. The outro capture measures
-// the cover fading in over ~0.55 s, holding an empty backdrop for ~1.85 s, and only then showing
-// the settlement content; the board/card animation still starts when the content appears.
-constexpr float kBackdropFadeSeconds = 0.55F;
-constexpr float kBackdropHoldSeconds = 1.85F;
-constexpr float kContentStartSeconds = kBackdropFadeSeconds + kBackdropHoldSeconds;
 constexpr float kSlideUnits = 1200.0F; // design canvas widths, as in the reference
-constexpr float kBackgroundDim = 0.4F;
+constexpr float kBackgroundDim = 1.0F - render::scene::OUTRO_BG_TRANSMISSION;
 // The corner layer margins in the reference are plain density pixels while the plates scale with
 // the canvas, so the margin in design units is smaller than its density value.
 constexpr float kReferenceDensity = 1.75F;
@@ -325,13 +321,19 @@ std::uint64_t resultCover(AppContext& context, int maxSize) {
       : context.textures.textureFor(context.play.bgFile, maxSize);
 }
 
-// The settlement shows the chart artwork as a heavily blurred backdrop. The backdrop texture
-// is pre-blurred by the texture cache with the reference blur (third-size copy, three box
-// passes of radius ~5% of the artwork width, bilinear upscale on draw), so it is a single
-// filtered image instead of a stack of shifted copies.
+// Gameplay and settlement share the prepared backdrop. Direct page captures use the
+// texture cache's pre-blurred artwork when no matching gameplay view is available.
 void drawBlurredBackdrop(AppContext& context, ui::Paint* drawList, ui::Point viewport) {
   const std::filesystem::path& path = context.play.bgFile;
   if (path.empty()) return;
+  if (context.renderer != nullptr) {
+    const auto view = context.renderer->backdropView(path);
+    if (view.texture != 0) {
+      drawList->image(view.texture, ui::Point(0, 0), viewport,
+          ui::Point(view.uv[0], view.uv[1]), ui::Point(view.uv[2], view.uv[3]));
+      return;
+    }
+  }
   const std::uint64_t texture = context.textures.blurredBackdropFor(path);
   if (texture == 0) return;
   const int textureWidth = static_cast<int>(context.textures.width(texture));
@@ -616,14 +618,7 @@ void drawResultScreen(AppContext& context) {
   const float sinceStart = staged
       ? std::max(0.0F, static_cast<float>(context.nowSec - page.animationStartSec))
       : static_cast<float>(kSettlementSeconds);
-  // The backdrop crossfades in first and holds on its own, exactly like the reference outro.
-  const float backdropFade = staged
-      ? ui::interpolate(ui::Interp::DecelerateQuad,
-            std::clamp(sinceStart / kBackdropFadeSeconds, 0.0F, 1.0F))
-      : 1.0F;
-  const bool contentVisible = !staged || sinceStart >= kContentStartSeconds;
-  // The reference settlement animators start with the result page itself and run while only the
-  // backdrop is on screen, so the content is already settled when the hold ends and it appears.
+  // The prepared backdrop stays visible while the panels and values enter.
   const float progress = staged
       ? std::clamp(sinceStart / static_cast<float>(kSettlementSeconds), 0.0F, 1.0F)
       : 1.0F;
@@ -634,19 +629,6 @@ void drawResultScreen(AppContext& context) {
   drawBlurredBackdrop(context, drawList, viewport);
   drawList->fillRect(ui::Point(0.0F, 0.0F), viewport,
       ui::color(0, 0, 0, static_cast<int>(std::lround(255.0F * kBackgroundDim))));
-  if (backdropFade < 1.0F) {
-    drawList->fillRect(ui::Point(0.0F, 0.0F), viewport,
-        ui::color(0, 0, 0, static_cast<int>(std::lround(255.0F * (1.0F - backdropFade)))));
-  }
-  // Until the hold ends only the blurred cover is on screen, as in the reference. The content
-  // below is still laid out and its controls are still submitted: the settlement actions are
-  // bound when the page is created, so the entrance is never a dead window. While the cover
-  // holds, the content is clipped out of the frame instead of the layout being skipped, which
-  // is what keeps the same hit areas live from the first frame.
-  const bool contentHidden = !contentVisible;
-  if (contentHidden) {
-    drawList->pushClip(ui::Point(0.0F, 0.0F), ui::Point(0.0F, 0.0F), false);
-  }
 
   // Everything below is authored in the 960 x 540 design space.
   ui::Canvas content = canvas;
@@ -944,7 +926,7 @@ void drawResultScreen(AppContext& context) {
   // The overlay belongs to the settlement content, so it is offered as soon as that content is
   // on screen instead of only after the slide has finished. Every target below is a complete
   // press of its own plate, so the release that ends an entrance gesture cannot toggle it.
-  if (contentVisible && context.settings.judgementDetailDistribution) {
+  if (context.settings.judgementDetailDistribution) {
     const ui::Box histogramBox = shifted(cardBox, settlement.cardDx);
     ui::PanelStyle hitStyle = ui::glassPanel(ui::argb(0x00000000U), ui::argb(0x00000000U));
     hitStyle.strokeWidthDp = 0.0F;
@@ -971,12 +953,6 @@ void drawResultScreen(AppContext& context) {
       }
     }
   }
-
-
-  // The settlement content keeps its own staged reveals; the backdrop crossfade above already
-  // handled the entrance, so no extra full-screen fade is drawn here.
-
-  if (contentHidden) drawList->popClip();
 
 
   // Leave straight to the chart's detail page; the settlement page already knows which chart

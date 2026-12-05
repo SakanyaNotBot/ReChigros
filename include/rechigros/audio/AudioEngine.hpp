@@ -107,6 +107,7 @@ public:
 
   /// Playback rate, clamped to `[0.05, 4]`. 1.0 is unmodified speed.
   void setPlaybackSpeed(float speed);
+  [[nodiscard]] float playbackSpeed() const;
   /// Restarts music playback at the end of the track instead of stopping.
   void setMusicLooping(bool looping);
   /// Enables the low-pass filter that muffles the music.

@@ -11,6 +11,7 @@
 #include <glad/glad.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -60,10 +61,95 @@ void cpuTests() {
   require(key == "55:54e8f51b:a60fc339", "skin fingerprints use compact numeric JSON and UTF-16 code units");
   require(!adaptRpeNoiseSkin(fingerprintConfig, sources), "unrecognized skins are not adapted based on their name");
   require(!rpeShaderPortable("// uniform sampler2D screenTexture;"), "comments do not declare a portable sampler");
+  rechigros::game::RpeNoiseArea warning;
+  warning.appear = 1; warning.disappear = 10;
+  warning.intervals.push_back({3, 4, 0.5});
+  const rechigros::game::RpeNoiseRuntime warningRuntime(warning);
+  require(close(warningRuntime.sample(1).showProgress, 0) &&
+      close(warningRuntime.sample(1.25).showProgress, 0.5) &&
+      close(warningRuntime.sample(1.5).showProgress, 1),
+      "an inactive area appears over half a second instead of starting opaque");
+  require(close(warningRuntime.sample(4.5).showProgress, 1) &&
+      close(warningRuntime.sample(1.25).showProgress, 0.5),
+      "disabled areas retain completed appearance and seeking restores the authored fade");
+  warning.intervals.front().start = 1;
+  const rechigros::game::RpeNoiseRuntime initiallyActive(warning);
+  require(close(initiallyActive.sample(1).showProgress, 1) && close(initiallyActive.sample(4.5).showProgress, 1),
+      "an area already active on appearance retains its full disabled weight afterwards");
+  warning.appear = 2;
+  warning.intervals = {{0, 1, 0}, {1.5, 2.1, 0}};
+  const rechigros::game::RpeNoiseRuntime laterActive(warning);
+  require(close(laterActive.sample(2).showProgress, 1) && close(laterActive.sample(2.2).showProgress, 1),
+      "appearance detects the current activation interval after earlier completed intervals");
+  const std::string custom = "precision highp float;uniform sampler2D screenTexture;uniform vec2 screenSize;"
+      "void main(){vec4 p=gl_FragCoord;gl_FragColor=texture2D(screenTexture,p.xy/screenSize);}";
+  const auto physical = rechigros::render::gl::prepareShaderSourceForLanguage(true, false, custom, true, true);
+  const auto legacy = rechigros::render::gl::prepareShaderSourceForLanguage(true, false, custom, true);
+  require(physical.find("p=effectFragCoord") != std::string::npos && physical.find("p.xy/screenSize") != std::string::npos &&
+      physical.find("gl_FragCoord.xy - rpeRectMin * effectSurfaceSize") != std::string::npos,
+      "custom pixel coordinates retain local physical dimensions independent of logical resolution");
+  require(legacy.find("p.xy/resolution") != std::string::npos,
+      "the legacy shader coordinate policy remains unchanged");
   rpeNoiseCoverageTests();
 }
 
-int glTests() {
+void lightKernelTests(const std::string& source) {
+  using namespace rechigros::render;
+  fx::FullscreenPass reference;
+  require(reference.build(fx::preparePresetSource(source).c_str()), "the original light source compiles");
+  rechigros::game::PrprEffect effect;
+  effect.shader = "light-kernel-test";
+  effect.startTime = 0;
+  effect.endTime = 10;
+  effect.global = true;
+  fx::PrprChain chain;
+  chain.prepare(std::filesystem::u8path(RECHIGROS_TEST_ASSET_ROOT), {{effect.shader, source}},
+      {effect}, rechigros::game::RpeDialect::Next);
+  gl::Framebuffer ping, pong, expected;
+  for (const auto size : {std::array{320, 180}, std::array{321, 181}, std::array{400, 180},
+      std::array{160, 90}, std::array{320, 240}, std::array{320, 180}}) {
+    const int width = size[0], height = size[1];
+    std::vector<std::uint8_t> input(static_cast<std::size_t>(width) * height * 4);
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+      const auto at = static_cast<std::size_t>(y * width + x) * 4;
+      input[at] = static_cast<std::uint8_t>(x * 17 + y * 31);
+      input[at + 1] = static_cast<std::uint8_t>(x * 53 + y * 11);
+      input[at + 2] = static_cast<std::uint8_t>(x * 7 + y * 47);
+      input[at + 3] = 255;
+    }
+    gl::Texture texture;
+    require(texture.uploadRgba(width, height, input.data()) && ping.resize(width, height) &&
+        pong.resize(width, height) && expected.resize(width, height), "light regression targets allocate");
+    for (const float bloom : {0.1F, 0.1F, 1.55F, 0.54F, 0.0F, 0.1F}) {
+      effect.variables["bloom"].values = {bloom};
+      effect.variables["softness"].values = {0.18F};
+      effect.variables["fade"].values = {1.0F};
+      chain.setStageSize(static_cast<float>(width), static_cast<float>(height));
+      auto* output = chain.apply({effect}, &texture, ping, pong, 1.0, true);
+      require(output != nullptr, "the optimized light pass returns an image");
+      ping.bind();
+      std::vector<std::uint8_t> actual(input.size()), baseline(input.size());
+      glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+      expected.bind();
+      glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+      auto& shader = reference.program();
+      shader.use();
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, texture.id());
+      shader.set1i("screenTexture", 0);
+      shader.set2f("screenSize", static_cast<float>(width), static_cast<float>(height));
+      shader.set1f("bloom", bloom); shader.set1f("softness", 0.18F); shader.set1f("fade", 1.0F);
+      fx::FullscreenQuad::instance().draw();
+      glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, baseline.data());
+      int maximum = 0;
+      for (std::size_t i = 0; i < actual.size(); ++i) maximum = std::max(maximum,
+          std::abs(static_cast<int>(actual[i]) - static_cast<int>(baseline[i])));
+      require(maximum <= 1, "cached light offsets preserve all taps across strength changes, resizing and repeated draws");
+    }
+  }
+  require(glGetError() == GL_NO_ERROR, "light regression leaves no GL error");
+}
+
+int glTests(const std::string& lightSource = {}) {
   using namespace rechigros::render;
   if (!SDL_Init(SDL_INIT_VIDEO)) { std::cerr << SDL_GetError() << '\n'; return 77; }
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
@@ -76,6 +162,18 @@ int glTests() {
 #ifndef RECHIGROS_GLES
   require(gladLoadGLLoader(reinterpret_cast<GLADloadproc>(SDL_GL_GetProcAddress)) != 0, "GL entry points load");
 #endif
+  {
+    gl::Framebuffer target;
+    for (int channels : {1, 2, 4}) {
+      require(target.resize(17, 13, channels), "odd-size channel-specific render targets allocate");
+      glBindTexture(GL_TEXTURE_2D, target.color().id());
+      GLint format = 0;
+      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+      require(format == (channels == 1 ? GL_R8 : channels == 2 ? GL_RG8 : GL_RGBA8),
+          "r8 and rg8 render targets use actual reduced-channel GPU storage");
+    }
+    require(!target.resize(17, 13, 3), "unsupported render-target formats are rejected");
+  }
   {
     const std::vector<std::string> fragments{
       "precision highp float; varying vec2 uv; uniform sampler2D t; void main(){gl_FragColor=texture2D(t,uv);}",
@@ -132,7 +230,30 @@ int glTests() {
     std::vector<std::uint8_t> portablePixels(pixels.size());
     glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, portablePixels.data());
     require(portablePixels == pixels, "a precision-qualified portable shader samples the complete logical image");
+    {
+      const std::string source = "precision highp float;uniform sampler2D screenTexture;uniform vec2 screenSize;"
+          "void main(){gl_FragColor=vec4(screenSize/1000.0,gl_FragCoord.x/screenSize.x,1.0);}";
+      rechigros::game::PrprEffect effect;
+      effect.shader = "custom-pixels";
+      effect.startTime = 0; effect.endTime = 10;
+      fx::PrprChain chain;
+      chain.prepare(std::filesystem::u8path(RECHIGROS_TEST_ASSET_ROOT), {{effect.shader, source}},
+          {effect}, rechigros::game::RpeDialect::Next);
+      chain.setStageSize(256, 144);
+      gl::Framebuffer scene, ping, pong;
+      require(scene.resize(320, 180) && ping.resize(320, 180) && pong.resize(320, 180),
+          "physical-uniform test targets allocate");
+      auto* result = chain.applyStageViewport({effect}, &scene.color(), ping, pong,
+          fx::StageRect{32, 18, 256, 144}, 1);
+      require(result != nullptr, "custom physical-pixel stage renders");
+      ping.bind();
+      std::array<std::uint8_t, 4> sample{};
+      glReadPixels(160, 90, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample.data());
+      require(std::abs(sample[0] - 65) <= 1 && std::abs(sample[1] - 37) <= 1 && std::abs(sample[2] - 128) <= 1,
+          "the actual shader receives rect-sized physical screenSize and origin-relative fragment coordinates");
+    }
     rpeNoiseIntegrationTests();
+    if (!lightSource.empty()) lightKernelTests(lightSource);
   }
   SDL_GL_DestroyContext(context);
   SDL_DestroyWindow(window); SDL_Quit();
@@ -181,7 +302,13 @@ int main(int argc, char** argv) try {
         "the pinned skin retains a geometry-bounded screen capture");
   }
   if (argc > 1 && std::string(argv[1]) == "--gl") {
-    const int result = glTests();
+    std::string lightSource;
+    if (argc > 2) {
+      std::ifstream input(std::filesystem::u8path(argv[2]), std::ios::binary);
+      require(static_cast<bool>(input), "the light regression source exists");
+      lightSource.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    const int result = glTests(lightSource);
     if (result != 0) return result;
   }
   std::cout << "All RPE effect tests passed\n";

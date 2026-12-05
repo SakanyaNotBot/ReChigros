@@ -97,6 +97,9 @@ RpeNoiseRuntime::RpeNoiseRuntime(const RpeNoiseArea& area) : area_(&area) {
   if (!allIntervalsActive_) {
     std::erase_if(activations_, [](const auto& interval) { return interval.end <= interval.start; });
   }
+  activeOnAppearance_ = std::any_of(activations_.begin(), activations_.end(), [&](const auto& interval) {
+    return interval.start <= area.appear + EPSILON && interval.end > area.appear + EPSILON;
+  });
   rotatePrefix_ = prefixes(area.rotate, Transform::Rotate, center_);
   scaleXPrefix_ = prefixes(area.scaleX, Transform::ScaleX, center_);
   scaleYPrefix_ = prefixes(area.scaleY, Transform::ScaleY, center_);
@@ -139,6 +142,7 @@ RpeNoiseSample RpeNoiseRuntime::sample(double seconds) const noexcept {
     sample.activationMix = (1.0 + std::cos(phase * PI * 6.0)) * 0.5;
   }
   sample.alpha = 0.4 + (0.667 - 0.4) * sample.activationMix;
+  sample.showProgress = activeOnAppearance_ ? 1.0 : std::clamp((seconds - area_->appear) / 0.5, 0.0, 1.0);
 
   const auto moveX = trackValue(area_->moveX, seconds, center_.x);
   const auto moveY = trackValue(area_->moveY, seconds, center_.y);

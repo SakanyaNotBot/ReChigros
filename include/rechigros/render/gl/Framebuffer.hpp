@@ -19,6 +19,7 @@ public:
   // Allocates (or reallocates) the colour texture. Reusing the object keeps the
   // texture identity stable across resizes.
   bool resize(int width, int height) noexcept;
+  bool resize(int width, int height, int channels) noexcept;
   // Allocates a multisampled colour renderbuffer. The requested sample count is
   // clamped to GL_MAX_SAMPLES; fewer than two samples reports failure.
   bool resizeMultisample(int width, int height, int samples) noexcept;
@@ -48,6 +49,7 @@ private:
   int width_{};
   int height_{};
   int samples_{};
+  int channels_{4};
 };
 
 } // namespace rechigros::render::gl

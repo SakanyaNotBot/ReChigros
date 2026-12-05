@@ -106,6 +106,38 @@ void bindDefaultBlend() {
   glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
 
+// Crossfade a finished layer without interpreting its texture alpha as an exit weight.
+void blendLayer(float opacity, const auto& draw) {
+  GLfloat previousColor[4]{};
+  glGetFloatv(GL_BLEND_COLOR, previousColor);
+  glEnable(GL_BLEND);
+  glBlendColor(0.0F, 0.0F, 0.0F, opacity);
+  glBlendFuncSeparate(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA, GL_ZERO, GL_ONE);
+  draw();
+  glBlendColor(previousColor[0], previousColor[1], previousColor[2], previousColor[3]);
+  bindDefaultBlend();
+}
+
+GameRenderer::BackdropView makeBackdropView(const gl::Texture* texture, int width, int height) {
+  if (texture == nullptr || !texture->valid() || width <= 0 || height <= 0) return {};
+  GameRenderer::BackdropView view;
+  view.texture = texture->id();
+  view.width = texture->width();
+  view.height = texture->height();
+  const float sourceAspect = texture->aspect();
+  const float targetAspect = static_cast<float>(width) / height;
+  if (sourceAspect > targetAspect) {
+    const float fraction = targetAspect / sourceAspect;
+    view.uv[0] = (1.0F - fraction) * 0.5F;
+    view.uv[2] = 1.0F - view.uv[0];
+  } else if (sourceAspect < targetAspect) {
+    const float fraction = sourceAspect / targetAspect;
+    view.uv[1] = (1.0F - fraction) * 0.5F;
+    view.uv[3] = 1.0F - view.uv[1];
+  }
+  return view;
+}
+
 void clearTarget(float red, float green, float blue, float alpha) {
   glClearColor(red, green, blue, alpha);
   glClear(GL_COLOR_BUFFER_BIT);
@@ -225,6 +257,9 @@ struct GameRenderer::Impl {
     aaFbo.reset();
     msaaFbo.reset();
     halfResFbo.reset();
+    renderWidth = renderHeight = 0;
+    feedbackWidth = feedbackHeight = 0;
+    pendingFeedbackChart = nullptr;
     batch.release();
     text.shutdown();
     textReady = false;
@@ -287,9 +322,15 @@ struct GameRenderer::Impl {
   gl::Framebuffer aaFbo;
   gl::Framebuffer msaaFbo;
   gl::Framebuffer halfResFbo;
+  int renderWidth{}, renderHeight{};
+  bool drawingLowResolution{};
+  RenderFrameInput reducedInput;
   fx::HitEffectField hitEffects;
   // Autoplay bursts, drawn from the chart's pre-rolled debris so the layout is stable.
   fx::ClickEffectField clickEffects;
+  game::Chart* pendingFeedbackChart{};
+  double pendingFeedbackTime{};
+  int feedbackWidth{}, feedbackHeight{};
   // Failure vignette of the Ametrine level mod; idle for every other level.
   fx::AmetrineVignette ametrineVignette;
   // Block field standing in for the combo readout once a challenge has failed.
@@ -411,6 +452,7 @@ struct GameRenderer::Impl {
   void prefetchLineTextures(const game::Chart& chart);
   void drawBackgroundPass(const scene::StageLayout& layout, float artworkAlpha, float dimAlpha,
       float sideArtworkAlpha, float sideDimAlpha, bool opening, bool deferSideColumns);
+  void drawSettlementBackdrop(const math::Mat4& projection);
   // The fixed side columns of a letterboxed stage. They are a separate pass because one level
   // draws a canvas larger than the play field: those columns have to end up above it, not
   // underneath, so they are painted after the level's own objects instead of with the backdrop.
@@ -449,6 +491,7 @@ struct GameRenderer::Impl {
       const math::Rect& stageRect, double chartTimeSec);
   // Draws one complete frame of the game into whatever target is bound, running the
   // storyboard chain first when the chart asks for it.
+  void prepareSceneTargets();
   void drawScene(const RenderFrameInput& input, game::Chart* chart,
       const game::JudgementEngine* judgement, unsigned int targetFbo, bool applyEffects = true);
   // True from the chart time the Message level lets its canvas cover the whole viewport. The
@@ -716,7 +759,9 @@ void GameRenderer::Impl::prepareForChart(game::Chart* chart) {
   badEffects.clear();
   badSpawned.assign(chart->allNotesSorted.size(), 0);
   hitEffects.clear();
-  clickEffects.reset(*chart);
+  clickEffects.reset(*chart, pendingFeedbackChart == chart ? pendingFeedbackTime :
+      -std::numeric_limits<double>::infinity());
+  pendingFeedbackChart = nullptr;
   // A new chart starts the readout from zero rather than from the previous chart's value.
   hudDisplayScore = std::numeric_limits<double>::quiet_NaN();
   hudDisplayAccuracy = std::numeric_limits<double>::quiet_NaN();
@@ -948,6 +993,16 @@ void GameRenderer::Impl::drawBackgroundPass(const scene::StageLayout& layout, fl
 
 }
 
+void GameRenderer::Impl::drawSettlementBackdrop(const math::Mat4& projection) {
+  const auto* texture = backgroundBlur.ensure(width, height, background);
+  const auto view = makeBackdropView(texture, width, height);
+  const float transmission = view.texture != 0 ? scene::OUTRO_BG_TRANSMISSION : 0.0F;
+  batch.begin();
+  batch.addQuadTopLeft(0, 0, static_cast<float>(width), static_cast<float>(height),
+      transmission, transmission, transmission, 1.0F, view.uv[0], view.uv[1], view.uv[2], view.uv[3]);
+  batch.flush(projection, view.texture != 0 ? *texture : textures.white(), nullptr);
+}
+
 void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart* chart,
     const game::JudgementEngine* judgement, const scene::StageLayout& layout,
     const scene::RevealCameraState& reveal, int minZ, int maxZ) {
@@ -965,19 +1020,11 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     return;
   }
 
-  // Outro: plain lines hold their full length until the collapse window, then contract
-  // towards the stage centre before the overlay takes over.
-  float outroScale = 1.0F;
-  if (input.transition.inOutro) {
-    if (!scene::outroLinesVisible(true, input.transition.outroElapsedSec)) {
-      batch.discard();
-      return;
-    }
-    if (input.transition.outroElapsedSec >= scene::OUTRO_LINE_COLLAPSE_START_SEC) {
-      // Inside the window the length is the collapse factor itself.
-      outroScale = std::max(0.001F,
-          scene::outroLineCollapseScale(true, input.transition.outroElapsedSec));
-    }
+  // The field projection contracts the complete chart canvas during the exit.
+  if (input.transition.inOutro &&
+      !scene::outroLinesVisible(true, input.transition.outroElapsedSec)) {
+    batch.discard();
+    return;
   }
 
   const float lineWidthScale = std::clamp(input.judgeLineWidth, 0.5F, 2.0F);
@@ -985,11 +1032,10 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     if (lineIndex < 0 || lineIndex >= static_cast<int>(chart->judgeLineList.size())) continue;
     const auto& line = *chart->judgeLineList[static_cast<std::size_t>(lineIndex)];
     if (line.attachUiElementId != 0 || line.zOrder < minZ || line.zOrder > maxZ) continue;
-    // Cover lines paint the stage backdrop (storyboard scenery, black plates and the like).
-    // The exit collapse belongs to the note canvas, so these lines leave with the backdrop
-    // instead of being squeezed with the judge-line canvas.
-    if (line.isCover && input.transition.inOutro &&
-        input.transition.outroElapsedSec >= scene::OUTRO_LINE_COLLAPSE_START_SEC) {
+    // On official charts, cover marks note clipping rather than backdrop artwork.
+    const bool coverScenery = !official && line.isCover;
+    if (coverScenery && !scene::storyboardVisibleDuringOutro(input.transition.inOutro,
+        input.transition.outroElapsedSec)) {
       continue;
     }
     const auto& frame = lineFrames[static_cast<std::size_t>(lineIndex)];
@@ -1008,11 +1054,10 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     // A missing or undecodable image uses the normal line material, including its tint and
     // exit animation. The authored path stays intact so a later load can retry a repaired file.
     const bool hasTexture = lineTexture != nullptr;
-    const bool backdropLine = line.isCover || hasTexture || frame.hasTextEvents;
-    // Backdrop lines leave with the stage scenery: they fade over the first second of the
-    // exit, then the note canvas collapses without carrying the artwork or black plates.
-    if (backdropLine && input.transition.inOutro &&
-        input.transition.outroElapsedSec >= scene::OUTRO_LINE_COLLAPSE_START_SEC) {
+    const bool backdropLine = coverScenery || hasTexture || frame.hasTextEvents;
+    // Scenery fades independently of the plain-line contraction.
+    if (backdropLine && !scene::storyboardVisibleDuringOutro(input.transition.inOutro,
+        input.transition.outroElapsedSec)) {
       continue;
     }
     const float backdropAlpha = backdropLine
@@ -1091,7 +1136,7 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
     if (frame.hasTextEvents) continue;
 
     const float halfLength = scene::plainLineHalfLength(layout, frame, official);
-    scene::drawPlainLine(batch, frame.x, frame.y, halfLength * outroScale, lineWidth,
+    scene::drawPlainLine(batch, frame.x, frame.y, halfLength, lineWidth,
         frame.rotateDeg, tint, alpha);
   }
   batch.flush(projection, textures.white(), nullptr);
@@ -1254,15 +1299,17 @@ void GameRenderer::Impl::drawHitEffects(const scene::StageLayout& layout,
   const float noteWidth =
       layout.stage.width * noteWidthRatio(layout.stage.width, layout.stage.height) * input.keyScale;
   const bool autoplayBursts = input.practice.autoPlay && !input.replayPlayback;
+  const bool activate = input.activateHitEffects && input.pause.mode == PauseMode::None;
   hitEffects.update(*chart, input.chartTimeSec, input.visualTimeSec, layout.stage.x,
       layout.stage.y, layout.stage.width, layout.stage.height, noteWidth,
-      input.practice.enabled ? input.practice.speed : 1.0F, autoplayBursts,
+      input.practice.enabled ? input.practice.speed : 1.0F, autoplayBursts || !activate,
       input.judgementEventsAuthoritative ? &input.judgementEvents : nullptr);
   // Hold bursts are timed by the gameplay session and arrive as events. A head burst is
   // placed where the head was when it was hit (above the line for an early hit, on the line
   // once the head has arrived); body bursts sit on the line contact point.
   const float musicSpeed = input.practice.enabled ? input.practice.speed : 1.0F;
   for (const auto& burst : input.holdHeadBursts) {
+    if (!activate) break;
     const game::Note* note = burst.noteIndex >= 0 &&
             static_cast<std::size_t>(burst.noteIndex) < chart->allNotesSorted.size()
         ? chart->allNotesSorted[static_cast<std::size_t>(burst.noteIndex)]
@@ -1280,8 +1327,9 @@ void GameRenderer::Impl::drawHitEffects(const scene::StageLayout& layout,
         pose.y, pose.rotationDeg, noteWidth, musicSpeed);
   }
   for (const auto& burst : input.holdBodyBursts) {
+    if (!activate) break;
     hitEffects.spawnHoldBody(*chart, burst, input.chartTimeSec, input.visualTimeSec,
-        layout.stage.x, layout.stage.y, layout.stage.width, layout.stage.height, noteWidth);
+        layout.stage.x, layout.stage.y, layout.stage.width, layout.stage.height, noteWidth, musicSpeed);
   }
   // Autoplay draws the bursts the chart rolled during preparation; a manual run and a
   // replay draw the ones their own judgements produce. The reference keeps the two apart,
@@ -1290,7 +1338,7 @@ void GameRenderer::Impl::drawHitEffects(const scene::StageLayout& layout,
     clickEffects.draw(*chart, batch, layout.stageProjection(), *hitFx, textures.white(),
         input.chartTimeSec, input.visualTimeSec, layout.stage.x, layout.stage.y,
         layout.stage.width, layout.stage.height, noteWidth, hitAtlas, hitStyle, hitSkin,
-        layout.mirror);
+        layout.mirror, activate);
   }
   hitEffects.draw(batch, layout.stageProjection(), *hitFx, textures.white(), input.visualTimeSec,
       layout.mirror);
@@ -1603,20 +1651,11 @@ void GameRenderer::resize(int width, int height) noexcept {
   }
   width = std::max(1, width);
   height = std::max(1, height);
-  if (impl_->width == width && impl_->height == height && impl_->sceneFbo.valid()
-      && impl_->sceneFbo.width() == width && impl_->sceneFbo.height() == height) return;
+  if (impl_->width == width && impl_->height == height && impl_->sceneFbo.valid()) return;
   impl_->width = width;
   impl_->height = height;
   glViewport(0, 0, impl_->width, impl_->height);
-  impl_->sceneFbo.resize(impl_->width, impl_->height);
-  impl_->blockResultFbo.resize(impl_->width, impl_->height);
-  impl_->pingFbo.resize(impl_->width, impl_->height);
-  impl_->pongFbo.resize(impl_->width, impl_->height);
-  impl_->aaFbo.resize(impl_->width, impl_->height);
-  impl_->msaaFbo.reset();
-  impl_->halfResFbo.resize(std::max(1, impl_->width / 2), std::max(1, impl_->height / 2));
-  impl_->blockComposite.resize(impl_->width, impl_->height);
-  impl_->rpeNoise.resize(impl_->width, impl_->height);
+  impl_->prepareSceneTargets();
   impl_->backgroundBlur.invalidate();
   // Allocate the pause backdrop's pyramid and its soft HUD target alongside the other frame
   // targets. Deferring them to the first pause makes that frame stall while the driver
@@ -1637,7 +1676,13 @@ void GameRenderer::prepareAntialias(bool enabled) noexcept {
 }
 
 void GameRenderer::prepareGameplayFrame(const RenderFrameInput& input) {
-  if (!impl_->initialized || !impl_->sceneFbo.valid()) return;
+  if (!impl_->initialized) return;
+  const int displayWidth = impl_->width, displayHeight = impl_->height;
+  if (input.lowResolutionMode) {
+    impl_->width = std::max(1, displayWidth / 2);
+    impl_->height = std::max(1, displayHeight / 2);
+  }
+  impl_->prepareSceneTargets();
   (void)impl_->backgroundBlur.ensure(impl_->width, impl_->height, impl_->background);
   impl_->sceneFbo.bind();
   glViewport(0, 0, impl_->width, impl_->height);
@@ -1648,6 +1693,8 @@ void GameRenderer::prepareGameplayFrame(const RenderFrameInput& input) {
       static_cast<float>(impl_->height), aspect, false);
   impl_->drawHudPass(input, layout, nullptr, nullptr, scene::RevealCameraState{});
   resetHudDisplay();
+  impl_->width = displayWidth;
+  impl_->height = displayHeight;
   gl::bindScreenFramebuffer();
   glViewport(0, 0, impl_->width, impl_->height);
 }
@@ -1806,8 +1853,69 @@ bool GameRenderer::Impl::messageFullscreenStage(const RenderFrameInput& input,
   return static_cast<float>(input.chartTimeSec) >= hideTime;
 }
 
+void GameRenderer::Impl::prepareSceneTargets() {
+  rpeNoise.resize(width, height);
+  if (renderWidth == width && renderHeight == height && sceneFbo.valid()) return;
+  renderWidth = width;
+  renderHeight = height;
+  sceneFbo.resize(width, height);
+  blockResultFbo.resize(width, height);
+  pingFbo.resize(width, height);
+  pongFbo.resize(width, height);
+  aaFbo.resize(width, height);
+  msaaFbo.reset();
+  blockComposite.resize(width, height);
+  rpeNoise.resize(width, height);
+  backgroundBlur.invalidate();
+  pauseBackdrop.warmUp(width, height);
+  pauseHudBlur.warmUp(width, height);
+  pauseBlurA.resize(width, height);
+}
+
 void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* chart,
     const game::JudgementEngine* judgement, unsigned int targetFbo, bool applyEffects) {
+  if (input.lowResolutionMode) {
+    const int displayWidth = width, displayHeight = height;
+    const int targetWidth = std::max(1, width / 2), targetHeight = std::max(1, height / 2);
+    reducedInput = input;
+    reducedInput.lowResolutionMode = false;
+    const float sx = static_cast<float>(targetWidth) / displayWidth;
+    const float sy = static_cast<float>(targetHeight) / displayHeight;
+    for (int i = 0; i < reducedInput.touches.count; ++i) {
+      reducedInput.touches.points[i].x *= sx;
+      reducedInput.touches.points[i].y *= sy;
+    }
+    for (int i = 0; i < reducedInput.noiseTouchCount; ++i) {
+      reducedInput.noiseTouches[i].x *= sx;
+      reducedInput.noiseTouches[i].y *= sy;
+    }
+    for (auto& point : reducedInput.blockedTouchPositions) { point[0] *= sx; point[1] *= sy; }
+    if (!halfResFbo.resize(targetWidth, targetHeight)) return;
+    width = targetWidth; height = targetHeight;
+    drawingLowResolution = true;
+    drawScene(reducedInput, chart, judgement, halfResFbo.fbo(), applyEffects);
+    drawingLowResolution = false;
+    width = displayWidth; height = displayHeight;
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND);
+    fx::BlitPass::instance().draw(halfResFbo.color(), 1, 1, 1, 1, false);
+    bindDefaultBlend();
+    return;
+  }
+  if (feedbackWidth != width || feedbackHeight != height) {
+    if (chart != nullptr) {
+      for (auto& effect : chart->clickEffectsSorted) effect.positionCached = false;
+    }
+    if (feedbackWidth > 0 && feedbackHeight > 0) {
+      const float sx = static_cast<float>(width) / feedbackWidth;
+      const float sy = static_cast<float>(height) / feedbackHeight;
+      hitEffects.rescalePositions(sx, sy);
+      badEffects.rescalePositions(sx, sy);
+    }
+    feedbackWidth = width; feedbackHeight = height;
+  }
+  prepareSceneTargets();
   // The play field keeps the reference aspect rule: a positive target aspect is honoured,
   // otherwise the official 16:9 stage is fitted into the viewport and clamped so it is
   // never wider than the window. The chart-reveal camera always uses the official stage.
@@ -1847,6 +1955,10 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
 
   scene::StageLayout sceneLayout = layout;
   sceneLayout.fieldScale = reveal.active ? reveal.scale : 1.0F;
+  if (input.transition.inOutro &&
+      input.transition.outroElapsedSec >= scene::OUTRO_LINE_COLLAPSE_START_SEC) {
+    sceneLayout.fieldScaleX = scene::outroLineCollapseScale(true, input.transition.outroElapsedSec);
+  }
   sceneLayout.cameraActive = camera.active;
   sceneLayout.cameraMatrix = camera.matrix;
   scene::StageLayout maskLayout = layout;
@@ -1882,30 +1994,38 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
           [&](const game::RpeNoiseArea& area) {
             return input.chartTimeSec >= area.appear && input.chartTimeSec < area.disappear;
           });
-  const bool useRpeNoise = anyRpeNoiseVisible && rpeNoise.ready() && sceneFbo.valid();
+  const bool useRpeNoise = applyEffects && chart != nullptr && !input.transition.inIntro &&
+      (anyRpeNoiseVisible || rpeNoise.hasTouchFeedback()) && rpeNoise.ready() && sceneFbo.valid();
   const bool useEffects = applyEffects && chart != nullptr && sceneFbo.valid() &&
       ((!input.disableChartShader && !chart->prprEffects.empty()) || useRpeNoise);
-  const bool useLowRes = input.lowResolutionMode && !useEffects && !useBlockComposite &&
-      halfResFbo.valid();
   // AA is a final full-frame resolve. The scene is rasterised into a multisampled target
   // first, then resolved into the single-sample canvas that effects, zones, the HUD and the
   // pause overlay compose on. Low-resolution mode resolves its own upscale, so it skips
   // multisampling and takes the FXAA path only.
+  // Plain scenes fade the backdrop behind the contracting field. Effects that sample the
+  // rendered field still need an exit composite over their finished image.
+  const bool backdropOnlyOutro = applyEffects && input.transition.inOutro &&
+      !useEffects && !anyZoneVisible && !anyBlockHover &&
+      (chart == nullptr || chart->levelEffects == nullptr);
+  const bool useOutroComposite = applyEffects && input.transition.inOutro && sceneFbo.valid() &&
+      !backdropOnlyOutro;
+  const float outroSceneAlpha = scene::outroBackdropAlpha(input.transition.inOutro,
+      input.transition.outroElapsedSec);
+  const bool offscreenScene = useEffects || useBlockComposite || useOutroComposite;
   const bool wantsAa = input.antialias && aaFbo.valid();
-  const bool useMsaa = wantsAa && !useLowRes &&
+  const bool useMsaa = wantsAa && !drawingLowResolution &&
       msaaFbo.resizeMultisample(width, height, kMsaaSamples);
   const unsigned int sceneTarget = wantsAa ? aaFbo.fbo() : targetFbo;
   const unsigned int baseTarget = useMsaa
       ? msaaFbo.fbo()
-      : (useEffects || useBlockComposite
+      : (offscreenScene
             ? sceneFbo.fbo()
-            : (useLowRes ? halfResFbo.fbo() : sceneTarget));
+            : sceneTarget);
   if (useMsaa) {
     msaaFbo.bind();
-  } else if (useEffects || useBlockComposite) {
+  } else if (offscreenScene) {
     sceneFbo.bind();
-  } else if (useLowRes) {
-    halfResFbo.bind();
+
   } else {
     // The scene draws into the caller's target, so its binding and viewport are set here
     // rather than assumed: a previous frame may have left another target bound.
@@ -1928,24 +2048,48 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       ? scene::introDimProgress(input.transition.introLineScale,
             chart != nullptr && chart->formatVersion > 0)
       : 1.0F;
+  const bool animateBackdrop = input.transition.inOutro && !useOutroComposite && !backdropOnlyOutro;
   const float artworkAlpha = scene::stageTextureAlpha(introStarted, introMix, introMix,
-      input.backgroundDim, input.transition.inOutro, input.transition.outroElapsedSec);
+      input.backgroundDim, animateBackdrop, input.transition.outroElapsedSec);
   const float dimAlpha = scene::backgroundDimAlpha(introStarted, introMix, input.backgroundDim,
-      input.transition.inOutro, input.transition.outroElapsedSec);
+      animateBackdrop, input.transition.outroElapsedSec);
   const float sideArtworkAlpha = scene::sideArtworkAlpha(introStarted, introMix);
-  const float sideDimAlpha = scene::sideDimAlpha(introStarted, introMix, input.transition.inOutro,
+  const float sideDimAlpha = scene::sideDimAlpha(introStarted, introMix, animateBackdrop,
       input.transition.outroElapsedSec);
   const bool opening = !introStarted || input.transition.introLineScale < 0.999F;
   // A level whose canvas covers more than the play field has to have the fixed side columns
   // painted on top of it, so the backdrop leaves them for after the level's own objects.
   const bool needBars = !reveal.active && !layout.fullscreen;
   const bool deferSideColumns = needBars && dsGridCanvasVisible(input, chart);
-  drawBackgroundPass(layout, artworkAlpha, dimAlpha, sideArtworkAlpha, sideDimAlpha, opening,
-      deferSideColumns);
+  auto backgroundLayout = layout;
+  const bool fullShaderScreen = chart != nullptr && chart->rpeDialect == game::RpeDialect::Next &&
+      !input.disableChartShader && !reveal.active && !input.transition.inIntro &&
+      (!input.transition.inOutro || useOutroComposite) &&
+      std::any_of(chart->prprEffects.begin(), chart->prprEffects.end(),
+      [&](const auto& effect) { return effect.global && input.chartTimeSec >= effect.startTime && input.chartTimeSec < effect.endTime; });
+  if (fullShaderScreen) {
+    // The shader's screen includes the surround; fixed dark side-column material belongs
+    // only to a stage-scoped scene. Authored note and line geometry keeps its own layout.
+    backgroundLayout.stage = {0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height)};
+    backgroundLayout.fullscreen = true;
+    backgroundLayout.hasSideBlanks = false;
+    batch.begin();
+    batch.addQuadTopLeft(0, 0, static_cast<float>(width), static_cast<float>(height),
+        17.0F / 255.0F, 17.0F / 255.0F, 17.0F / 255.0F, 1, 0, 0, 1, 1);
+    batch.flush(layout.projection(), textures.white(), nullptr);
+  }
+  drawBackgroundPass(backgroundLayout, fullShaderScreen ? 1.0F - std::clamp(input.backgroundDim, 0.0F, 1.0F) : artworkAlpha,
+      fullShaderScreen ? 0.0F : dimAlpha, sideArtworkAlpha, sideDimAlpha, opening, deferSideColumns);
   gl::logErrors("scene.background");
   if (reveal.active && reveal.scale < 0.999F) {
     drawRevealPanels(maskLayout, layout, sideDimAlpha);
     gl::logErrors("scene.revealPanels");
+  }
+
+  if (backdropOnlyOutro && outroSceneAlpha < 1.0F) {
+    blendLayer(1.0F - outroSceneAlpha, [&] {
+      drawSettlementBackdrop(math::Mat4::orthoTopLeft(layout.viewWidth, layout.viewHeight));
+    });
   }
 
   // A level effect may draw its own objects between the backdrop and the play field.
@@ -2065,7 +2209,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
   // added afterwards on the single-sample canvas: its glyph and icon edges are already
   // filtered textures, while the geometry that benefits from MSAA is all in the scene.
   if (useMsaa) {
-    gl::Framebuffer& resolved = (useEffects || useBlockComposite) ? sceneFbo : aaFbo;
+    gl::Framebuffer& resolved = offscreenScene ? sceneFbo : aaFbo;
     if (msaaFbo.resolveTo(resolved)) {
       resolved.bind();
       glViewport(0, 0, width, height);
@@ -2081,6 +2225,37 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
   const bool hudVisible = input.hud.visible && chart != nullptr &&
       !(chart->levelEffects != nullptr && chart->levelEffects->hideHud() &&
           !input.transition.inOutro);
+  const auto presentEffects = [&](gl::Texture* result) {
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneTarget);
+    glViewport(0, 0, width, height);
+    if (!input.transition.inOutro) {
+      clearTarget(0.0F, 0.0F, 0.0F, 1.0F);
+      if (result != nullptr) {
+        glDisable(GL_BLEND);
+        fx::BlitPass::instance().ensure();
+        fx::BlitPass::instance().draw(*result, 1.0F, 1.0F, 1.0F, 1.0F, false);
+        bindDefaultBlend();
+      }
+      return;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    clearTarget(0.0F, 0.0F, 0.0F, 1.0F);
+    if (outroSceneAlpha < 1.0F) {
+      bindDefaultBlend();
+      drawSettlementBackdrop(layout.projection());
+    }
+    if (result != nullptr && outroSceneAlpha > 0.0F) {
+      fx::BlitPass::instance().ensure();
+      const auto blit = [&] { fx::BlitPass::instance().draw(*result, 1.0F, 1.0F, 1.0F, 1.0F, false); };
+      if (outroSceneAlpha < 1.0F) {
+        blendLayer(outroSceneAlpha, blit);
+      } else {
+        glDisable(GL_BLEND);
+        blit();
+      }
+    }
+    bindDefaultBlend();
+  };
   if (useBlockComposite) {
     const bool hasGlobal = useEffects && std::any_of(chart->prprEffects.begin(),
         chart->prprEffects.end(), [](const game::PrprEffect& effect) { return effect.global; });
@@ -2125,7 +2300,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       if (!hoverPoints.empty()) fx::BlockOverlay::appendHoverQuads(hoverPoints, maskB);
     }
     blockComposite.rasteriseMasks(maskA, maskB);
-    const unsigned int blockTarget = useEffects ? blockResultFbo.fbo() : sceneTarget;
+    const unsigned int blockTarget = (useEffects || useOutroComposite) ? blockResultFbo.fbo() : sceneTarget;
     glBindFramebuffer(GL_FRAMEBUFFER, blockTarget);
     glViewport(0, 0, width, height);
     blockComposite.setStageRect(maskLayout.stage.x, maskLayout.stage.y,
@@ -2173,15 +2348,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
             input.chartTimeSec, true);
         gl::logErrors("scene.effectChainGlobal");
       }
-      glBindFramebuffer(GL_FRAMEBUFFER, sceneTarget);
-      glViewport(0, 0, width, height);
-      clearTarget(0.0F, 0.0F, 0.0F, 1.0F);
-      if (result != nullptr) {
-        glDisable(GL_BLEND);
-        fx::BlitPass::instance().ensure();
-        fx::BlitPass::instance().draw(*result, 1.0F, 1.0F, 1.0F, 1.0F, false);
-        bindDefaultBlend();
-      }
+      presentEffects(result);
       gl::logErrors("scene.effectChain");
     }
   } else if (useEffects) {
@@ -2244,15 +2411,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       result = compositeRpeNoise(&sceneFbo.color());
       gl::logErrors("scene.rpeNoise");
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, sceneTarget);
-    glViewport(0, 0, width, height);
-    clearTarget(0.0F, 0.0F, 0.0F, 1.0F);
-    if (result != nullptr) {
-      glDisable(GL_BLEND);
-      fx::BlitPass::instance().ensure();
-      fx::BlitPass::instance().draw(*result, 1.0F, 1.0F, 1.0F, 1.0F, false);
-      bindDefaultBlend();
-    }
+    presentEffects(result);
     hudInsideScene = hudShaded;
     gl::logErrors("scene.effectChain");
   }
@@ -2261,18 +2420,11 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
   // effects; without a shader chain the zone composite already resampled it. The low-resolution
   // fallback renders the HUD together with the scene before upscaling the finished frame.
   if (hudVisible && !hudInsideScene) {
-    drawHudPass(input, layout, chart, judgement, reveal);
+    drawHudPass(input, layout, chart, judgement, reveal, backdropOnlyOutro ? outroSceneAlpha : 1.0F);
   }
   gl::logErrors("scene.hud");
-  if (useLowRes) {
-    glBindFramebuffer(GL_FRAMEBUFFER, sceneTarget);
-    glViewport(0, 0, width, height);
-    clearTarget(0.0F, 0.0F, 0.0F, 1.0F);
-    glDisable(GL_BLEND);
-    fx::BlitPass::instance().ensure();
-    fx::BlitPass::instance().draw(halfResFbo.color(), 1.0F, 1.0F, 1.0F, 1.0F, false);
-    bindDefaultBlend();
-    gl::logErrors("scene.lowResUpscale");
+  if (useOutroComposite && !useEffects) {
+    presentEffects(useBlockComposite ? &blockResultFbo.color() : &sceneFbo.color());
   }
 
   // Pause and resume draw the frozen play field behind the menu. The scene is re-rendered
@@ -2302,6 +2454,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       }
       RenderFrameInput frozen = input;
       frozen.pause.mode = PauseMode::None;
+      frozen.activateHitEffects = false;
       // The frozen copy is only input for the blur pass. Disabling AA keeps it from
       // overwriting the outer frame's resolve target while the pause overlay is composed.
       frozen.antialias = false;
@@ -2370,7 +2523,7 @@ void GameRenderer::resetHudDisplay() {
   impl_->hudDisplayReset = true;
 }
 
-void GameRenderer::resetJudgementEffects(game::Chart* chart) {
+void GameRenderer::resetJudgementEffects(game::Chart* chart, double chartTimeSec) {
   if (impl_ == nullptr) return;
   // Only the per-run effect state is cleared here. prepareForChart owns the chart-scoped
   // setup (storyboard chain, noise layers, line order) and skips itself when the chart is
@@ -2380,13 +2533,17 @@ void GameRenderer::resetJudgementEffects(game::Chart* chart) {
   // A chart that is not the loaded one has to go through prepareForChart again, even when it
   // happens to reuse the address of the chart it replaced. Only the pointer is compared, so
   // the released chart is never dereferenced.
-  if (impl_->loadedChart != chart) impl_->loadedChart = nullptr;
+  if (impl_->loadedChart != chart) {
+    impl_->loadedChart = nullptr;
+    impl_->pendingFeedbackChart = chart;
+    impl_->pendingFeedbackTime = chartTimeSec;
+  }
   if (chart == nullptr) {
     impl_->badSpawned.clear();
     return;
   }
   impl_->badSpawned.assign(chart->allNotesSorted.size(), 0);
-  impl_->clickEffects.reset(*chart);
+  impl_->clickEffects.reset(*chart, chartTimeSec);
 }
 
 void GameRenderer::prefetchChartTextures(const game::Chart& chart, bool disableChartShader) {
@@ -2489,6 +2646,12 @@ void GameRenderer::setBackgroundImage(const std::filesystem::path& image) {
   impl_->backgroundBlur.invalidate();
 }
 
+GameRenderer::BackdropView GameRenderer::backdropView(const std::filesystem::path& image) const noexcept {
+  if (impl_ == nullptr || !impl_->initialized || !impl_->useChartBackground ||
+      impl_->backgroundPath != image) return {};
+  return makeBackdropView(impl_->backgroundBlur.texture(), impl_->renderWidth, impl_->renderHeight);
+}
+
 void GameRenderer::render(const RenderFrameInput& input, game::Chart* chart,
     const game::JudgementEngine* judgement) {
   if (!impl_->initialized) return;
@@ -2534,15 +2697,7 @@ bool GameRenderer::renderOffscreen(const RenderFrameInput& input, game::Chart* c
   impl_->height = height;
   // The effect chain needs the offscreen targets, which the interactive path allocates
   // in resize(); this path sets the size directly and must allocate them itself.
-  impl_->sceneFbo.resize(width, height);
-  impl_->blockResultFbo.resize(width, height);
-  impl_->pingFbo.resize(width, height);
-  impl_->pongFbo.resize(width, height);
-  impl_->aaFbo.resize(width, height);
-  impl_->msaaFbo.reset();
-  impl_->halfResFbo.resize(std::max(1, width / 2), std::max(1, height / 2));
-  impl_->blockComposite.resize(width, height);
-  impl_->rpeNoise.resize(width, height);
+  if (!input.lowResolutionMode) impl_->prepareSceneTargets();
   impl_->disableChartShaderSetting = input.disableChartShader;
   impl_->chain.setFrozenNoiseClock(true);
   impl_->prepareForChart(chart);
@@ -2623,15 +2778,7 @@ void GameRenderer::applyCaptureSize(const RenderFrameInput& input, game::Chart* 
   impl_->height = height;
   // The effect chain reads these targets and the interactive path allocates them in resize();
   // this path sets the size directly and has to allocate them itself.
-  impl_->sceneFbo.resize(width, height);
-  impl_->blockResultFbo.resize(width, height);
-  impl_->pingFbo.resize(width, height);
-  impl_->pongFbo.resize(width, height);
-  impl_->aaFbo.resize(width, height);
-  impl_->msaaFbo.reset();
-  impl_->halfResFbo.resize(std::max(1, width / 2), std::max(1, height / 2));
-  impl_->blockComposite.resize(width, height);
-  impl_->rpeNoise.resize(width, height);
+  if (!input.lowResolutionMode) impl_->prepareSceneTargets();
   impl_->disableChartShaderSetting = input.disableChartShader;
   impl_->prepareForChart(chart);
   prepareAntialias(input.antialias && !input.lowResolutionMode);
@@ -2743,15 +2890,7 @@ void GameRenderer::endCapture() noexcept {
   impl_->captureYuv.release();
   impl_->width = impl_->capturePreviousWidth;
   impl_->height = impl_->capturePreviousHeight;
-  impl_->sceneFbo.resize(impl_->width, impl_->height);
-  impl_->blockResultFbo.resize(impl_->width, impl_->height);
-  impl_->pingFbo.resize(impl_->width, impl_->height);
-  impl_->pongFbo.resize(impl_->width, impl_->height);
-  impl_->aaFbo.resize(impl_->width, impl_->height);
-  impl_->msaaFbo.reset();
-  impl_->halfResFbo.resize(std::max(1, impl_->width / 2), std::max(1, impl_->height / 2));
-  impl_->blockComposite.resize(impl_->width, impl_->height);
-  impl_->rpeNoise.resize(impl_->width, impl_->height);
+  impl_->prepareSceneTargets();
   glViewport(0, 0, impl_->width, impl_->height);
 }
 

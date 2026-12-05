@@ -31,6 +31,7 @@ public:
   [[nodiscard]] static float alphaAt(double elapsedSec) noexcept;
 
   void clear() noexcept;
+  void rescalePositions(float scaleX, float scaleY) noexcept;
   // Records one copy. `visualTimeSec` is the clock the fade runs on.
   void spawn(double visualTimeSec, float x, float y, float width, float height,
       float rotationDeg, float u0, float v0, float u1, float v1, const gl::Texture* texture);

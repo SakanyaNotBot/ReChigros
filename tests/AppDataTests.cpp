@@ -1418,15 +1418,18 @@ void testGameplayPresentation() {
   require(presentation.notes()[1].clicked && presentation.notes()[1].holdPerfect
           && presentation.takeHeads().size() == 1 && presentation.takeBodies().size() == 1,
       "hold feedback uses the same presentation boundary");
-  presentation.enqueue(chart, 1.2, judgement, {{0, 0}}, {}, {});
+  presentation.enqueue(chart, 1.15, judgement, {{0, 0}}, {{1, 1.15, true}}, {{1, 1.15, true}});
+  presentation.advance(1.15);
+  presentation.enqueue(chart, 1.2, judgement, {{0, 0}}, {{1, 1.2, true}}, {{1, 1.2, true}});
   tap.judgeResult = -1;
   hold.clicked = false;
   judgement.reset(2);
   presentation.reset(chart, judgement);
   presentation.advance(2.0);
   require(presentation.notes()[0].judgement == -1 && presentation.pendingFrames() == 0
-          && presentation.takeEvents().empty() && presentation.judgement().combo() == 0,
-      "seeks and restarts discard feedback from the old timeline");
+          && presentation.takeEvents().empty() && presentation.takeHeads().empty()
+          && presentation.takeBodies().empty() && presentation.judgement().combo() == 0,
+      "seeks and restarts discard pending and already-released feedback from the old timeline");
 }
 
 void testImmediateManualFeedback() {

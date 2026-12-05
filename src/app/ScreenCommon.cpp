@@ -50,6 +50,15 @@ std::uint64_t coverTexture(AppContext& context, const ChartRecord& record, int m
   return textureForPath(context, record.bgFile, maxSize);
 }
 
+std::uint64_t coverBackdropTexture(AppContext& context, const ChartRecord& record) {
+  if (const auto texture = coverTexture(context, record, 1024); texture != 0) return texture;
+  for (int size : {2048, 320}) {
+    if (!context.textures.textureReady(record.bgFile, size)) continue;
+    if (const auto texture = coverTexture(context, record, size); texture != 0) return texture;
+  }
+  return 0;
+}
+
 std::filesystem::path installedSkinDirectory(const AppContext& context) {
   if (context.settings.selectedSkin.empty()) return {};
   try {

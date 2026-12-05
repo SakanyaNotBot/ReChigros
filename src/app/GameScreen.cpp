@@ -42,10 +42,10 @@ using game::GameplaySession;
 constexpr double kIntroLineDurationSec = 55.0 / 60.0;
 // The music is released when the opening buffer ends (reference INTRO_AUDIO_DELAY_MS).
 constexpr double kIntroEndSec = 1.083;
-constexpr double kOutroDurationSec = 1.7;
-// The HUD start and exit tweens are 40 frames long, like the play field's.
+constexpr double kOutroDurationSec = render::scene::OUTRO_DURATION_SEC;
+// The HUD start and exit tweens use the shared 40-frame curves.
 constexpr double kHudIntroDurationSec = 40.0 / 60.0;
-constexpr double kHudOutroDurationSec = 40.0 / 60.0;
+constexpr double kHudOutroDurationSec = render::scene::UI_OUTRO_DURATION_SEC;
 
 // Screen-local feedback state for the pause button's tap ring and double-tap gesture.
 double gPauseRingStartSec{-1.0};
@@ -186,7 +186,7 @@ void startAudio(AppContext& context, bool beginPlayback) {
   if (context.audio == nullptr) return;
   context.audio->setMusicVolume(context.settings.musicVolume);
   context.audio->setSoundEffectVolume(context.settings.soundEffectVolume);
-  context.audio->setPlaybackSpeed(context.play.musicSpeed);
+  context.audio->setPlaybackSpeed(context.game.musicSpeed);
   context.audio->setLowPassEnabled(false);
   context.audio->setMusicLooping(false);
   if (beginPlayback) context.audio->play();
@@ -209,7 +209,7 @@ void applyPracticeSeek(AppContext& context, double targetChartTime) {
   game.session.setChart(game.chart.get(), game.challenge);
   game.session.setAutoplay(game.autoplay);
   reseatHeldKeys(context);
-  if (context.renderer != nullptr) context.renderer->resetJudgementEffects(game.chart.get());
+  if (context.renderer != nullptr) context.renderer->resetJudgementEffects(game.chart.get(), target);
   syncGameplayViewport(context);
   for (auto* note : game.chart->allNotesSorted) {
     if (note->sect < target) {
@@ -2162,7 +2162,10 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
           // A finger placed while the menu or the countdown was up never entered the session;
           // seat it now so it can hold a body or catch a drag from the first resumed frame.
           reseatHeldInputs(context);
-          if (context.audio != nullptr && game.musicLoaded) context.audio->play();
+          if (context.audio != nullptr && game.musicLoaded) {
+            context.audio->setPlaybackSpeed(game.musicSpeed);
+            context.audio->play();
+          }
         }
       }
     }
@@ -2191,33 +2194,15 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
     }
   }
 
-  if (context.audio != nullptr && game.musicLoaded) {
-    // The chart advances with the music. A stream that has stopped or stalled would freeze
-    // the chart at one position, so the frame clock takes over whenever the music is not
-    // actually running, which keeps the chart moving at the right pace.
-    if (context.audio->isPlaying() || game.inOutro) {
+  if (game.inOutro) {
+    game.visualTimeSec += delta;
+    if (context.audio != nullptr && game.musicLoaded) {
       const auto position = context.audio->playbackPosition();
-      game.playheadSec = position.generatedSec;
       game.presentationPlayheadSec = position.audibleSec;
       game.audioOutputDelaySec = position.outputDelaySec;
       game.audioDeviceClock = position.deviceClock;
-    } else {
-      game.playheadSec += delta;
-      game.presentationPlayheadSec = game.playheadSec;
     }
-  } else {
-    game.playheadSec += delta;
-    game.presentationPlayheadSec = game.playheadSec;
-  }
-  const double judgementPlayhead = GameplayPresentation::judgementPlayhead(game.playheadSec,
-      game.presentationPlayheadSec, game.autoplay || game.replayPlayback);
-  game.chartTimeSec = judgementPlayhead - game.chartOffsetSec - game.userOffsetSec;
-  updateSmoothedClock(context);
-  game.visualTimeSec += delta;
-
-  if (game.inOutro) {
-    // The loading phase prepared these pixels. A device reset can discard that texture during
-    // play, in which case the same preparation is completed before the settlement uses it.
+    // The chart pose holds at the music boundary while wall-clock exit animations continue.
     if (!game.outroBlurPrepared) {
       game.outroBlurPrepared = true;
       if (!context.play.bgFile.empty()) {
@@ -2230,6 +2215,30 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
     if (game.outroElapsedSec >= kOutroDurationSec) finishGame(context);
     return;
   }
+
+  if (context.audio != nullptr && game.musicLoaded) {
+    // The chart advances with the music. A stream that has stopped or stalled would freeze
+    // the chart at one position, so the frame clock takes over whenever the music is not
+    // actually running, which keeps the chart moving at the right pace.
+    if (context.audio->isPlaying()) {
+      const auto position = context.audio->playbackPosition();
+      game.playheadSec = position.generatedSec;
+      game.presentationPlayheadSec = position.audibleSec;
+      game.audioOutputDelaySec = position.outputDelaySec;
+      game.audioDeviceClock = position.deviceClock;
+    } else {
+      game.playheadSec += delta * game.musicSpeed;
+      game.presentationPlayheadSec = game.playheadSec;
+    }
+  } else {
+    game.playheadSec += delta * game.musicSpeed;
+    game.presentationPlayheadSec = game.playheadSec;
+  }
+  const double judgementPlayhead = GameplayPresentation::judgementPlayhead(game.playheadSec,
+      game.presentationPlayheadSec, game.autoplay || game.replayPlayback);
+  game.chartTimeSec = judgementPlayhead - game.chartOffsetSec - game.userOffsetSec;
+  updateSmoothedClock(context);
+  game.visualTimeSec += delta;
 
   // Practice seeks requested by the pause panel are applied on the next gameplay frame.
   if (game.practice && game.seekRequestSec >= 0.0) {
@@ -2289,6 +2298,13 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
     ended = game.chartTimeSec >= game.chart->chartEndTimeSec;
   }
   if (ended) {
+    const double endPlayhead = game.musicDurationSec > 0.0 ? game.musicDurationSec
+        : game.chart->chartEndTimeSec + game.chartOffsetSec + game.userOffsetSec;
+    game.playheadSec = endPlayhead;
+    game.chartTimeSec = endPlayhead - game.chartOffsetSec - game.userOffsetSec;
+    game.smoothedPlayheadSec = endPlayhead;
+    game.smoothClock.reset(endPlayhead, context.wallTimeSec);
+    game.smoothClockValid = true;
     game.inOutro = true;
     game.outroElapsedSec = 0.0;
     game.session.cancelInputs();
@@ -2307,9 +2323,9 @@ void gameRender(AppContext& context) {
       ? game.smoothedPlayheadSec - game.chartOffsetSec - game.userOffsetSec
       : game.chartTimeSec;
   input.playheadSec = game.musicLoaded ? game.smoothedPlayheadSec : game.playheadSec;
-  input.visualTimeSec = std::max(0.0, game.visualTimeSec
-      - std::max(0.0, game.playheadSec - game.smoothedPlayheadSec)
-          / std::max(0.05, static_cast<double>(game.musicSpeed)));
+  // Presentation already releases feedback at the audible boundary. Animation age uses
+  // the run's active wall clock, independently of scheduling lead and playback rate.
+  input.visualTimeSec = game.visualTimeSec;
   input.userOffsetSec = game.userOffsetSec;
   input.dpi = context.displayDpi;
   input.scrollSpeed = game.scrollSpeed;

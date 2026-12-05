@@ -1,16 +1,21 @@
 #pragma once
 
+#include <algorithm>
+
 namespace rechigros::render::scene {
 
-// Official scene timing: the decorative opening line expands over 55 frames and the
-// level start UI rides in over 40 frames. The exit fades the background over 40
-// frames, then collapses the remaining plain lines between 1.0 s and 1.7 s.
+// The decorative opening line expands over 55 frames and the level start UI rides
+// in over 40 frames. The exit clears the HUD before fading scenery and contracting lines.
 inline constexpr float INTRO_LINE_DURATION_SEC = 55.0F / 60.0F;
 inline constexpr float INTRO_HOLD_SEC = 10.0F / 60.0F;
 inline constexpr float UI_INTRO_DURATION_SEC = 40.0F / 60.0F;
 inline constexpr float UI_OUTRO_DURATION_SEC = 40.0F / 60.0F;
-inline constexpr float OUTRO_LINE_COLLAPSE_START_SEC = 1.0F;
+inline constexpr float OUTRO_SCENERY_START_SEC = UI_OUTRO_DURATION_SEC;
+inline constexpr float OUTRO_LINE_COLLAPSE_START_SEC = OUTRO_SCENERY_START_SEC;
 inline constexpr float OUTRO_LINE_COLLAPSE_DURATION_SEC = 0.7F;
+inline constexpr float OUTRO_BACKDROP_DURATION_SEC = UI_OUTRO_DURATION_SEC;
+inline constexpr float OUTRO_DURATION_SEC = OUTRO_SCENERY_START_SEC +
+    std::max(OUTRO_BACKDROP_DURATION_SEC, OUTRO_LINE_COLLAPSE_DURATION_SEC);
 // The result page paints 0.4 over the artwork, so the exit brings the background to 0.6.
 inline constexpr float OUTRO_BG_TRANSMISSION = 0.6F;
 // The level start opens at about 0.55x of the raw artwork.
@@ -38,9 +43,7 @@ inline constexpr float SIDE_FACTOR = 0.3F;
 // Whether the plain lines still need to be drawn at all during the exit.
 [[nodiscard]] bool outroLinesVisible(bool inOutro, float elapsedSec) noexcept;
 
-// Alpha of the RPE backdrop/storyboard layer during the exit. It eases to zero over the
-// window before the judge-line canvas starts collapsing, so the stage backdrop leaves
-// before any line is shortened.
+// Scenery and post-processing ease out alongside the judge-line contraction.
 [[nodiscard]] float outroBackdropAlpha(bool inOutro, float elapsedSec) noexcept;
 
 [[nodiscard]] bool storyboardVisibleDuringOutro(bool inOutro, float elapsedSec) noexcept;

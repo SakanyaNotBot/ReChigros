@@ -33,16 +33,19 @@ struct RpeNoiseTouchSample {
 class RpeNoiseTouchTimeline final {
 public:
   const std::vector<RpeNoiseTouchSample>& update(const std::vector<RpeNoiseTouch>& touches,
-      double seconds, double releaseDuration);
+      double seconds, double releaseDuration, bool admitNew = true);
+  [[nodiscard]] bool contains(std::int64_t id) const noexcept;
+  [[nodiscard]] bool empty() const noexcept { return samples_.empty(); }
   void reset();
 
 private:
   struct Slot {
     std::int64_t id{-1};
     float x{}, y{};
-    double start{}, release{}, lastSeen{};
+    double start{}, release{};
     float startScale{}, endScale{}, scale{};
     bool held{};
+    bool seen{};
     bool occupied{};
   };
   std::array<Slot, 32> slots_;

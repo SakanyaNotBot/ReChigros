@@ -73,9 +73,9 @@ void FullscreenQuad::draw() const noexcept {
 
 FullscreenPass::~FullscreenPass() { release(); }
 
-bool FullscreenPass::build(const char* fragmentSource, bool rpeViewport) noexcept {
+bool FullscreenPass::build(const char* fragmentSource, bool rpeViewport, bool physicalPixels) noexcept {
   if (fragmentSource == nullptr) return false;
-  if (!program_.build(kVertexSource, fragmentSource, rpeViewport)) {
+  if (!program_.build(kVertexSource, fragmentSource, rpeViewport, physicalPixels)) {
     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[render] fullscreen pass shader failed: %s",
         program_.log().c_str());
     return false;

@@ -21,7 +21,7 @@ public:
   // Both sources are passed through prepareSource() first, so callers may write
   // either legacy ES 1.00 style or fully versioned modern GLSL.
   bool build(const std::string& vertexSource, const std::string& fragmentSource,
-      bool rpeViewport = false) noexcept;
+      bool rpeViewport = false, bool physicalPixels = false) noexcept;
   void reset() noexcept;
 
   void use() const noexcept;
@@ -58,12 +58,12 @@ private:
 // rewrites legacy attribute/varying/texture2D/gl_FragColor spellings and injects
 // the version header plus a fragment output declaration when needed.
 [[nodiscard]] std::string prepareShaderSource(bool fragment, const std::string& source,
-    bool rpeViewport = false);
+    bool rpeViewport = false, bool physicalPixels = false);
 
 // Same, for an explicitly chosen language family. The ES branch is reachable from a
 // desktop host so a build-time check can validate the device form of every shader
 // without an ES context.
 [[nodiscard]] std::string prepareShaderSourceForLanguage(bool fragment, bool esProfile,
-    const std::string& source, bool rpeViewport = false);
+    const std::string& source, bool rpeViewport = false, bool physicalPixels = false);
 
 } // namespace rechigros::render::gl

@@ -23,8 +23,8 @@ public:
   bool uploadDualChannel(int width, int height, const std::uint8_t* pixels) noexcept;
   bool allocateStorage(int width, int height, bool dualChannel) noexcept;
   void updateRows(int firstRow, int rowCount, const std::uint8_t* pixels, bool dualChannel) noexcept;
-  // Allocates an empty RGBA image, used for render targets.
-  bool allocateEmpty(int width, int height) noexcept;
+  // Allocates a zeroed R8, RG8 or RGBA8 image for a render target.
+  bool allocateEmpty(int width, int height, int channels = 4) noexcept;
   // Builds the mip chain of an uploaded image and enables trilinear minification.
   // Render targets and sub-rectangle atlases must not call this.
   void generateMipmaps() noexcept;

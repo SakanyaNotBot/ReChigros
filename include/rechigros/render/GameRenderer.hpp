@@ -68,6 +68,8 @@ struct RenderFrameInput {
   // Draws the hit particles and the hold debris. Turning them off keeps the hit sound and the
   // judgement itself; only the visual burst is skipped.
   bool showHitParticles{true};
+  // A frozen backdrop can redraw existing feedback without starting new bursts.
+  bool activateHitEffects{true};
   // Reveals the play field: shrunk camera at the start and end plus hidden objects.
   bool chartReveal{false};
   // Resolved by the renderer from chartReveal for the frame it is drawing; the caller
@@ -228,10 +230,18 @@ public:
   // Restarts note judgement feedback after a seek or a new attempt, without changing materials.
   // `chart` must be the run's current chart (or null when there is none); the previous chart
   // pointer is never dereferenced after its owner has released it.
-  void resetJudgementEffects(game::Chart* chart = nullptr);
+  void resetJudgementEffects(game::Chart* chart = nullptr,
+      double chartTimeSec = -std::numeric_limits<double>::infinity());
   // Selects the chart illustration used as the play-field backdrop (and for the fixed side
   // panels). An empty or unreadable path keeps the built-in backdrop.
   void setBackgroundImage(const std::filesystem::path& image);
+  struct BackdropView {
+    unsigned texture{};
+    int width{}, height{};
+    std::array<float, 4> uv{0.0F, 0.0F, 1.0F, 1.0F};
+  };
+  // Borrows the prepared backdrop until the renderer changes or releases its source.
+  [[nodiscard]] BackdropView backdropView(const std::filesystem::path& image) const noexcept;
   void shutdown() noexcept;
   void resize(int width, int height) noexcept;
   // Allocates the multisample scene target while the caller can hide the cost (the

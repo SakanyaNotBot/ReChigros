@@ -9,6 +9,7 @@
 #include "rechigros/render/fx/BlockOverlay.hpp"
 #include "rechigros/render/fx/DsGridPass.hpp"
 #include "rechigros/render/fx/HitEffectMotion.hpp"
+#include "rechigros/render/fx/HitEffect.hpp"
 #include "rechigros/render/scene/NoteBatch.hpp"
 #include "rechigros/render/fx/PrprChain.hpp"
 #include "rechigros/render/fx/RpeNoisePass.hpp"
@@ -251,12 +252,36 @@ int main() {
   // --- exit dim ---------------------------------------------------------------
   require(close(outroDimMix(false, 0.0F), 0.0F), "exit dim is zero outside the exit");
   require(close(outroDimMix(true, 0.0F), 0.0F), "exit dim starts at zero");
-  require(close(outroDimMix(true, UI_OUTRO_DURATION_SEC), 1.0F), "exit dim completes in 40 frames");
+  require(close(outroDimMix(true, UI_OUTRO_DURATION_SEC), 0.0F), "background holds while the HUD exits");
+  require(close(outroDimMix(true, OUTRO_SCENERY_START_SEC + OUTRO_BACKDROP_DURATION_SEC), 1.0F),
+      "background completes its fade after the HUD has left");
   require(close(outroDimMix(true, 10.0F), 1.0F), "exit dim holds at one");
+
+  {
+    const auto normal = computeStageLayout(1280.0F, 720.0F, 16.0F / 9.0F, false);
+    auto contracted = normal;
+    contracted.fieldScaleX = 0.25F;
+    const auto project = [](const rechigros::render::math::Mat4& matrix, float x, float y) {
+      const float w = matrix.m[3] * x + matrix.m[7] * y + matrix.m[15];
+      return std::array{(matrix.m[0] * x + matrix.m[4] * y + matrix.m[12]) / w,
+          (matrix.m[1] * x + matrix.m[5] * y + matrix.m[13]) / w};
+    };
+    for (const auto point : {std::array{160.0F, 120.0F}, std::array{640.0F, 360.0F},
+        std::array{1120.0F, 630.0F}}) {
+      const auto before = project(normal.stageProjection(), point[0], point[1]);
+      const auto after = project(contracted.stageProjection(), point[0], point[1]);
+      require(close(after[0], before[0] * 0.25F, 1e-6F) && close(after[1], before[1], 1e-6F),
+          "exit contraction scales the complete field horizontally instead of each line's local length");
+    }
+    contracted.fieldScaleX = 0.0F;
+    const auto last = project(contracted.stageProjection(), 100, 200);
+    require(close(last[0], 0.0F, 1e-6F), "the canvas contraction reaches zero without a residual length floor");
+  }
 
   // --- line collapse ----------------------------------------------------------
   require(close(outroLineCollapseScale(false, 0.5F), 0.0F), "no collapse outside the exit");
-  require(close(outroLineCollapseScale(true, 0.5F), 0.0F), "lines hold full length before the window");
+  require(close(outroLineCollapseScale(true, UI_OUTRO_DURATION_SEC * 0.5F), 0.0F),
+      "lines hold their authored length during the HUD exit");
   require(close(outroLineCollapseScale(true, OUTRO_LINE_COLLAPSE_START_SEC), 1.0F),
       "collapse starts at full length");
   require(close(outroLineCollapseScale(true, OUTRO_LINE_COLLAPSE_START_SEC + 0.35F), 0.5F),
@@ -267,21 +292,24 @@ int main() {
           OUTRO_LINE_COLLAPSE_DURATION_SEC), "lines are gone after the collapse");
   require(outroLinesVisible(true, 0.5F), "lines are visible before the collapse");
   require(outroLinesVisible(false, 5.0F), "lines are visible outside the exit");
+  constexpr float sceneryEnd = OUTRO_SCENERY_START_SEC + OUTRO_BACKDROP_DURATION_SEC;
   require(storyboardVisibleDuringOutro(false, 2.0F)
-          && storyboardVisibleDuringOutro(true, OUTRO_LINE_COLLAPSE_START_SEC - 0.01F),
-      "storyboard lines keep their artwork before the final line collapse");
-  require(!storyboardVisibleDuringOutro(true, OUTRO_LINE_COLLAPSE_START_SEC)
-          && !storyboardVisibleDuringOutro(true, OUTRO_LINE_COLLAPSE_START_SEC + 0.35F),
-      "storyboard textures and text do not enter the final line collapse");
-  // The backdrop eases out before the collapse window, so scenery never shrinks with the
-  // judge-line canvas.
+          && storyboardVisibleDuringOutro(true, sceneryEnd - 0.01F),
+      "storyboard artwork remains available throughout its fade");
+  require(!storyboardVisibleDuringOutro(true, sceneryEnd)
+          && !storyboardVisibleDuringOutro(true, OUTRO_DURATION_SEC),
+      "storyboard textures and text leave when their fade ends");
   require(close(outroBackdropAlpha(false, 0.5F), 1.0F), "backdrop is opaque outside the exit");
-  require(close(outroBackdropAlpha(true, 0.0F), 1.0F), "backdrop starts opaque");
-  require(close(outroBackdropAlpha(true, OUTRO_LINE_COLLAPSE_START_SEC), 0.0F),
-      "backdrop is gone when the collapse starts");
-  require(outroBackdropAlpha(true, 0.5F) > 0.0F
-          && outroBackdropAlpha(true, 0.5F) < 1.0F,
-      "backdrop fades during the first half of the exit");
+  require(close(outroBackdropAlpha(true, 0.0F), 1.0F) &&
+          close(outroBackdropAlpha(true, UI_OUTRO_DURATION_SEC), 1.0F),
+      "backdrop and post-processing hold until the HUD has exited");
+  require(close(outroBackdropAlpha(true, sceneryEnd), 0.0F),
+      "backdrop is gone when the scenery fade completes");
+  require(close(outroBackdropAlpha(true, OUTRO_SCENERY_START_SEC + OUTRO_BACKDROP_DURATION_SEC * 0.5F), 0.5F),
+      "post-processing fades to the shared backdrop at the scenery midpoint");
+  require(close(OUTRO_DURATION_SEC, UI_OUTRO_DURATION_SEC + 0.7F) &&
+          close(OUTRO_SCENERY_START_SEC, UI_OUTRO_DURATION_SEC),
+      "the exit runs HUD then scenery without an extra hold");
 
   // --- background transmission ------------------------------------------------
   // Gameplay with no dim: the artwork shows through at half strength.
@@ -294,7 +322,7 @@ int main() {
   require(close(stageTextureAlpha(true, 0.0F, 0.0F, 0.0F, false, 0.0F), INTRO_START_BRIGHTNESS),
       "opening starts at the authored brightness");
   // The exit walks the stage to the result page's transmission.
-  require(close(stageTextureAlpha(true, 1.0F, 1.0F, 0.0F, true, UI_OUTRO_DURATION_SEC), 1.0F),
+  require(close(stageTextureAlpha(true, 1.0F, 1.0F, 0.0F, true, sceneryEnd), 1.0F),
       "exit hands over at full artwork");
   // The side bands draw the artwork opaque and rely on the overlay for their fixed
   // transmission, so the visible result is SIDE_FACTOR once the opening has finished.
@@ -311,11 +339,29 @@ int main() {
       "overlay reaches 0.7 at full dim");
   require(close(backgroundDimAlpha(true, 0.0F, 0.0F, false, 0.0F), 0.0F),
       "opening has no overlay before the dim lands");
-  require(close(backgroundDimAlpha(true, 1.0F, 0.0F, true, UI_OUTRO_DURATION_SEC),
+  require(close(backgroundDimAlpha(true, 1.0F, 0.0F, true, sceneryEnd),
           1.0F - OUTRO_BG_TRANSMISSION), "exit overlay reaches the result level");
   require(close(sideDimAlpha(true, 0.0F, false, 0.0F), 0.0F), "side overlay starts clear");
   require(close(sideDimAlpha(true, 1.0F, false, 0.0F), 1.0F - SIDE_FACTOR),
       "side overlay settles at the fixed factor");
+
+  for (const float dim : {0.0F, 0.1F, 0.6F, 1.0F}) {
+    const float initial = stageTextureAlpha(true, 1, 1, dim, false, 0) *
+        (1.0F - backgroundDimAlpha(true, 1, dim, false, 0));
+    float previous = initial;
+    for (int frame = 0; frame <= 120; ++frame) {
+      const float elapsed = OUTRO_DURATION_SEC * static_cast<float>(frame) / 120.0F;
+      const float transmission = stageTextureAlpha(true, 1, 1, dim, true, elapsed) *
+          (1.0F - backgroundDimAlpha(true, 1, dim, true, elapsed));
+      require(transmission >= previous - 1e-6F && transmission <= OUTRO_BG_TRANSMISSION + 1e-6F,
+          "background brightness approaches the result level without overshooting");
+      if (elapsed <= OUTRO_SCENERY_START_SEC) require(close(transmission, initial, 1e-6F),
+          "the HUD stage leaves background transmission unchanged");
+      previous = transmission;
+    }
+    require(close(previous, OUTRO_BG_TRANSMISSION, 1e-6F),
+        "every dim setting ends at the same result-page transmission");
+  }
 
   // --- pause backdrop curves ---------------------------------------------------
   require(close(pauseBackdropIntroAlpha(0.0F), 0.0F), "pause backdrop starts transparent");
@@ -487,9 +533,11 @@ int main() {
 
     RpeNoiseTouchTimeline timeline;
     const std::vector<RpeNoiseTouch> mouse{{-1, 100.0F, 200.0F}};
+    require(timeline.update(mouse, 0.9, 0.1, false).empty() && !timeline.contains(-1),
+        "an unadmitted raw pointer does not acquire a noise touch slot");
     require(timeline.update(mouse, 1.0, 0.1).size() == 1,
         "a negative desktop pointer id owns a touch slot");
-    const auto held = timeline.update(mouse, 1.1, 0.1);
+    const auto held = timeline.update(mouse, 1.1, 0.1, false);
     require(held.size() == 1 && held[0].held && close(held[0].scale, 1.0F),
         "a desktop pointer grows through the complete touch animation");
     const auto released = timeline.update({}, 1.12, 0.1);
@@ -503,6 +551,9 @@ int main() {
     require(timeline.update(mouse, 0.5, 0.1).size() == 1
             && close(timeline.update(mouse, 0.5, 0.1)[0].scale, 0.0F),
         "seeking resets the touch timeline without dropping the desktop pointer");
+    const auto pausedRelease = timeline.update({}, 0.5, 0.1, false);
+    require(pausedRelease.size() == 1 && !pausedRelease.front().held,
+        "a pointer released on a frozen chart clock is not retained as held");
   }
 
   // --- RPE camera projection ---------------------------------------------------
@@ -1194,7 +1245,7 @@ int main() {
   {
     rechigros::game::Chart chart;
     std::mt19937 random(7);
-    chart.clickEffectsSorted.emplace_back(nullptr, 1.0, random);
+    chart.clickEffectsSorted.emplace_back(nullptr, -0.5, random);
     auto& item = chart.clickEffectsSorted.front();
     item.animStartCached = true;
     item.animStartSec = 12.0F;
@@ -1207,6 +1258,76 @@ int main() {
         "a seek rearms cached autoplay hit effects");
     require(item.effectSpeed == speeds,
         "resetting a seek does not reroll particle parameters");
+    effects.advance(chart, -0.5, 0.0, 0.5);
+    require(item.animStartCached, "a fresh run preserves authored feedback before chart time zero");
+  }
+
+  {
+    rechigros::game::Chart chart;
+    rechigros::game::Note hold;
+    hold.isHold = true;
+    std::mt19937 random(7);
+    chart.clickEffectsSorted.emplace_back(nullptr, 1.0, random);
+    chart.clickEffectsSorted.emplace_back(nullptr, 2.0, random);
+    chart.clickEffectsSorted.emplace_back(&hold, 2.5, random);
+    chart.clickEffectsSorted.emplace_back(nullptr, 3.0, random);
+    const auto speeds = chart.clickEffectsSorted.front().effectSpeed;
+    rechigros::render::fx::ClickEffectField effects;
+    effects.reset(chart, 2.0);
+    effects.advance(chart, 2.0, 10.0, 0.5, false);
+    require(std::none_of(chart.clickEffectsSorted.begin(), chart.clickEffectsSorted.end(),
+        [](const auto& item) { return item.animStartCached; }),
+        "a paused seek does not start any autoplay bursts");
+    effects.advance(chart, 2.0, 10.0, 0.5);
+    require(!chart.clickEffectsSorted[0].animStartCached && chart.clickEffectsSorted[1].animStartCached &&
+        !chart.clickEffectsSorted[2].animStartCached && !chart.clickEffectsSorted[3].animStartCached,
+        "resuming a seek starts the boundary note without replaying the past or the future");
+    effects.advance(chart, 3.0, 10.25, 0.5);
+    require(!chart.clickEffectsSorted[2].animStartCached && chart.clickEffectsSorted[3].animStartCached,
+        "hold bursts keep their own event path while a future tap starts once");
+    effects.advance(chart, 3.0, 10.4, 0.5);
+    require(close(chart.clickEffectsSorted[3].animStartSec, 10.25),
+        "repeated draws do not restart an active autoplay burst");
+    effects.reset(chart, 3.0);
+    effects.advance(chart, 3.0, 20.0, 0.5);
+    require(!chart.clickEffectsSorted[1].animStartCached && chart.clickEffectsSorted[3].animStartCached,
+        "a forward seek skips every earlier autoplay burst");
+    effects.reset(chart, 1.0);
+    effects.advance(chart, 1.0, 30.0, 0.5);
+    require(chart.clickEffectsSorted[0].animStartCached && !chart.clickEffectsSorted[1].animStartCached &&
+        chart.clickEffectsSorted.front().effectSpeed == speeds,
+        "a backward seek rearms only its new timeline without rerolling particles");
+    for (const double speed : {0.1, 1.0, 2.0}) {
+      effects.reset(chart, 1.0);
+      for (int frame = 0; frame <= 60; ++frame) {
+        const double wall = static_cast<double>(frame) / 60.0;
+        effects.advance(chart, 1.0 + wall * speed, 50.0 + wall, 0.5);
+      }
+      require(close(chart.clickEffectsSorted[0].animStartSec, 50.0),
+          "autoplay feedback ages on active wall time at every playback speed");
+    }
+  }
+
+  {
+    rechigros::game::Chart chart;
+    auto line = std::make_unique<rechigros::game::JudgeLine>();
+    line->notes.emplace_back();
+    auto& note = line->notes.front();
+    note.isHold = true;
+    note.master = line.get();
+    chart.allNotesSorted.push_back(&note);
+    chart.judgeLineList.push_back(std::move(line));
+    rechigros::game::HoldBodyBurst burst;
+    burst.noteIndex = 0;
+    burst.timeSec = 1.0;
+    burst.perfect = true;
+    rechigros::render::fx::HitEffectField effects;
+    effects.spawnHoldBody(chart, burst, 1.06, 10.0, 0, 0, 1600, 900, 30, 0.1F);
+    effects.update(chart, 1.06, 10.01, 0, 0, 1600, 900, 30, 0.1F, true);
+    require(effects.empty(), "slow-play hold body feedback converts chart lag into active-wall age");
+    effects.spawnHoldBody(chart, burst, 1.06, 10.0, 0, 0, 1600, 900, 30, 2.0F);
+    effects.update(chart, 1.06, 10.01, 0, 0, 1600, 900, 30, 2.0F, true);
+    require(effects.size() == 1, "fast-play hold body feedback retains its correct wall-clock lifetime");
   }
 
   {

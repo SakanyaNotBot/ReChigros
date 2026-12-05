@@ -184,8 +184,8 @@ void Texture::updateRows(int firstRow, int rowCount, const std::uint8_t* pixels,
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 }
 
-bool Texture::allocateEmpty(int width, int height) noexcept {
-  if (width <= 0 || height <= 0) return false;
+bool Texture::allocateEmpty(int width, int height, int channels) noexcept {
+  if (width <= 0 || height <= 0 || (channels != 1 && channels != 2 && channels != 4)) return false;
   if (!contextAvailable()) return false;
   if (id_ == 0) glGenTextures(1, &id_);
   if (id_ == 0) return false;
@@ -196,15 +196,20 @@ bool Texture::allocateEmpty(int width, int height) noexcept {
   // Render targets are fully sampled by later passes, so their initial content must be
   // defined. Passing a null data pointer leaves the image undefined: drivers differ, and
   // a target sampled before its first write shows up as random bright pixels.
-  const auto rowBytes = static_cast<std::size_t>(width) * 4U;
+  const auto rowBytes = static_cast<std::size_t>(width) * channels;
   std::vector<std::uint8_t> zeroed(rowBytes * static_cast<std::size_t>(height), 0U);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear_ ? GL_LINEAR : GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear_ ? GL_LINEAR : GL_NEAREST);
-  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-      zeroed.data());
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, channels == 1 ? GL_ZERO : GL_GREEN);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, channels < 4 ? GL_ZERO : GL_BLUE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, channels < 4 ? GL_ONE : GL_ALPHA);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexImage2D(GL_TEXTURE_2D, 0, channels == 1 ? GL_R8 : channels == 2 ? GL_RG8 : GL_RGBA8,
+      width, height, 0, channels == 1 ? GL_RED : channels == 2 ? GL_RG : GL_RGBA,
+      GL_UNSIGNED_BYTE, zeroed.data());
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   return true;
 }

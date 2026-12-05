@@ -87,6 +87,7 @@ public:
   void release() noexcept;
   void resize(int width, int height);
   [[nodiscard]] bool ready() const noexcept;
+  [[nodiscard]] bool hasTouchFeedback() const noexcept;
 
   gl::Texture* draw(gl::Texture& scene, const std::vector<game::RpeNoiseArea>& areas,
       const std::vector<game::RpeNoiseLayer>& layers, double chartTimeSec, float stageX,
@@ -133,6 +134,8 @@ private:
     std::string layerId, skin;
     Channel normal, low;
     bool hasLow{};
+    bool warningFade{};
+    bool warningFadeActive{};
     std::unordered_map<std::string, std::unique_ptr<gl::ShaderProgram>> programs;
     std::unordered_map<std::string, gl::Texture> images;
     std::unordered_map<std::string, std::vector<NoiseTextureBinding>> imageBindings;
@@ -143,12 +146,15 @@ private:
     std::unordered_map<std::string, std::vector<float>> lastParameters;
     gl::Framebuffer screens[2];
     NoiseTargetFrame screenFrame, maskFrame;
-    gl::Framebuffer mask, fullMask;
+    gl::Framebuffer mask, fullMask, warning, warningMask;
+    NoiseTargetFrame warningFrame;
     unsigned stencil{};
     double lastSeconds{-1.0e300};
     int width{}, height{};
     unsigned guardSides{15};
     std::string channel;
+    std::vector<std::pair<std::size_t, game::RpeNoiseSample>> hitAreas;
+    std::vector<RpeNoiseTouch> filteredTouches;
   };
 
   std::unique_ptr<Resource> loadResource(const game::RpeNoiseLayer& layer);
@@ -168,7 +174,7 @@ private:
   int width_{}, height_{}, fieldWidth_{}, fieldHeight_{};
   std::vector<std::unique_ptr<Resource>> resources_;
   std::unique_ptr<TouchTimelines> timelines_;
-  gl::ShaderProgram copy_, maskProgram_, downsample_;
+  gl::ShaderProgram copy_, maskProgram_, downsample_, warningProgram_;
   unsigned maskVao_{}, maskVbo_{};
   gl::Framebuffer result_[2];
   const game::RpeNoiseArea* runtimeSource_{};

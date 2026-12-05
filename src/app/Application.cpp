@@ -757,7 +757,7 @@ int Application::run() {
         int sourceHeight = 0;
         if (app_->screen == Screen::Detail && !app_->activeChartId.empty()) {
           if (const auto record = app_->library.find(app_->activeChartId)) {
-            const std::uint64_t texture = coverTexture(*app_, *record, 1024);
+            const std::uint64_t texture = coverBackdropTexture(*app_, *record);
             if (texture != 0) {
               source = static_cast<unsigned int>(texture);
               hasSource = true;

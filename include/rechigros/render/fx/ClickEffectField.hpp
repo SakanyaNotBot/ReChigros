@@ -4,6 +4,7 @@
 #include "rechigros/render/fx/HitEffect.hpp"
 #include "rechigros/render/math/Mat4.hpp"
 
+#include <limits>
 #include <vector>
 
 namespace rechigros::game { class Chart; }
@@ -29,16 +30,17 @@ public:
   // Size envelope of the debris: it swells, then shrinks away.
   [[nodiscard]] static float particleSize(float p) noexcept;
 
-  // Draws every live burst. `musicSpeed` back-dates a burst so a slow frame does not
-  // restart it, and `musicSpeed` is also the practice speed.
+  // Draws live bursts on the active visual clock; frozen passes keep their current age.
   void draw(game::Chart& chart, batch::SpriteBatch& out, const math::Mat4& projection,
       gl::Texture& sheet, const gl::Texture& whiteTexture, double chartTimeSec,
       double visualTimeSec, float stageX, float stageY, float stageWidth, float stageHeight,
       float noteWidth, const HitEffectAtlas& atlas, const HitEffectStyle& style,
-      const HitEffectSkin& skin, bool mirrorU);
+      const HitEffectSkin& skin, bool mirrorU, bool activate = true);
 
-  // Drops the bookkeeping so a seek or a restart replays the bursts from scratch.
-  void reset(game::Chart& chart) noexcept;
+  void advance(game::Chart& chart, double chartTimeSec, double visualTimeSec,
+      double duration, bool activate = true) noexcept;
+  // A new timeline starts at the first authored hit at or after its seek position.
+  void reset(game::Chart& chart, double chartTimeSec = -std::numeric_limits<double>::infinity()) noexcept;
 
 private:
   // Index of the first burst that can still be on screen. Entries are time-sorted.

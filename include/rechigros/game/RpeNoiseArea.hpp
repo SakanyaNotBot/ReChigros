@@ -67,6 +67,7 @@ struct RpeNoiseSample {
   RpeNoiseState state{RpeNoiseState::Disabled};
   double alpha{0.4};
   double activationMix{};
+  double showProgress{1.0};
   double rotation{};
   double scaleX{1.0};
   double scaleY{1.0};
@@ -85,6 +86,7 @@ private:
   RpeNoisePoint center_;
   std::vector<RpeNoiseInterval> activations_;
   bool allIntervalsActive_{};
+  bool activeOnAppearance_{};
   Prefixes rotatePrefix_, scaleXPrefix_, scaleYPrefix_;
 };
 

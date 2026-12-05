@@ -1,6 +1,7 @@
 #include "rechigros/render/fx/PrprChain.hpp"
 
 #include "rechigros/render/gl/Framebuffer.hpp"
+#include "rechigros/render/fx/RpeNoisePass.hpp"
 #include "rechigros/platform/AssetManager.hpp"
 
 #include <algorithm>
@@ -63,6 +64,56 @@ void replaceAllText(std::string& text, const std::string& from, const std::strin
     text.replace(position, from.size(), to);
     position += to.size();
   }
+}
+
+bool precomputeLightKernel(std::string& source) {
+  if (std::getenv("RECHIGROS_ORIGINAL_CHART_SHADERS") != nullptr ||
+      rpeNoiseSkinFingerprint(nlohmann::ordered_json::object(), {{"source", source}}) !=
+          "2182:e80e8f7b:262ec1e5") return false;
+  const auto begin = source.find("        float n=float(i);");
+  const auto end = source.find("        glow+=", begin);
+  const auto loopBegin = source.find("for(int i=0;i<64;i++) {");
+  if (begin == std::string::npos || end == std::string::npos || loopBegin == std::string::npos ||
+      source.find('}', loopBegin) == std::string::npos) return false;
+  source.replace(begin, end - begin, "        vec2 delta=lightOffsets[i].xy;\n");
+  source.insert(source.find("void main()"), "uniform highp vec4 lightOffsets[64];\n");
+  const auto loop = source.find("for(int i=0;i<64;i++) {");
+  const auto body = source.find('{', loop) + 1;
+  const auto close = source.find('}', body);
+  const auto iteration = source.substr(body, close - body);
+  std::string paired = "for(int i=0;i<64;i+=2) {\n";
+  // Pair adjacent taps while retaining each accumulator's authored addition order.
+  for (int lane = 0; lane < 2; ++lane) {
+    auto step = iteration;
+    replaceAllText(step, "lightOffsets[i]", "lightOffsets[i+" + std::to_string(lane) + "]");
+    paired += "{\n" + step + "}\n";
+  }
+  source.replace(loop, close - loop + 1, paired + "}\n");
+  return true;
+}
+
+void uploadLightOffsets(gl::ShaderProgram& program, int width, int height, float bloom) {
+  static const auto kernel = [] {
+    std::array<float, 64 * 4> result{};
+    for (int i = 0; i < 64; ++i) {
+      const float n = static_cast<float>(i);
+      const float angle = n * 2.3999632297F;
+      result[i * 4] = std::cos(angle);
+      result[i * 4 + 1] = std::sin(angle);
+      result[i * 4 + 2] = std::pow((n + 0.5F) / 64.0F, 1.35F);
+    }
+    return result;
+  }();
+  const float chartWidth = std::max(1.0F, std::floor(std::min(static_cast<float>(width),
+      static_cast<float>(height) * (16.0F / 9.0F))));
+  const float pixelX = static_cast<float>(height) / chartWidth;
+  const float radius = 0.014F + 0.026F * bloom;
+  std::array<float, 64 * 4> offsets{};
+  for (int i = 0; i < 64; ++i) {
+    offsets[i * 4] = kernel[i * 4] * pixelX * kernel[i * 4 + 2] * radius;
+    offsets[i * 4 + 1] = kernel[i * 4 + 1] * kernel[i * 4 + 2] * radius;
+  }
+  program.set4fv("lightOffsets", 64, offsets.data());
 }
 
 std::string adaptRpeShader(std::string body) {
@@ -705,9 +756,21 @@ void PrprChain::prepare(const std::filesystem::path& assetRoot,
         program->defaults.emplace(name, values);
       }
     }
-    program->valid = program->pass.build(preparePresetSource(source).c_str(),
-        !key.starts_with("official_"));
+    auto compiledSource = source;
+    const bool precomputed = program->rawUniforms && precomputeLightKernel(compiledSource);
+    program->valid = program->pass.build(preparePresetSource(compiledSource).c_str(),
+        !key.starts_with("official_"), program->rawUniforms);
+    if (!program->valid && precomputed) {
+      program->valid = program->pass.build(preparePresetSource(source).c_str(),
+          !key.starts_with("official_"), program->rawUniforms);
+    }
     if (program->valid) {
+      program->precomputedLight = precomputed && program->pass.program().uniform("lightOffsets") >= 0;
+      if (program->precomputedLight) {
+        // Every tap is clamped inside this image. A full-canvas pass can sample it
+        // directly while stage-scoped passes keep the viewport remapping.
+        (void)program->fullCanvasPass.build(preparePresetSource(compiledSource).c_str());
+      }
       // The prpr vertex shader declares UVScale; every pass must set it to (1,1)
       // or the sample collapses into the centre texel.
       program->pass.program().use();
@@ -739,6 +802,27 @@ PrprChain::Program* PrprChain::resolve(const game::PrprEffect& effect) {
   return nullptr;
 }
 
+void PrprChain::applyUniforms(const game::PrprEffect& effect, Program& program,
+    gl::ShaderProgram& shader, double chartTimeSec, int width, int height) {
+  float bloom = 0.0F;
+  for (const auto& [name, values] : program.defaults) {
+    setUniformArray(shader, name, values, program.rawUniforms);
+    if (name == "bloom" && !values.empty()) bloom = values.front();
+  }
+  for (const auto& [name, variable] : effect.variables) {
+    const auto values = variable.evaluate(chartTimeSec);
+    setUniformArray(shader, name, values, program.rawUniforms);
+    if (name == "bloom" && !values.empty()) bloom = values.front();
+  }
+  if (!program.precomputedLight || (program.offsetsProgram == shader.id() &&
+      program.offsetsWidth == width && program.offsetsHeight == height && program.offsetsBloom == bloom)) return;
+  uploadLightOffsets(shader, width, height, bloom);
+  program.offsetsProgram = shader.id();
+  program.offsetsWidth = width;
+  program.offsetsHeight = height;
+  program.offsetsBloom = bloom;
+}
+
 void PrprChain::applyPass(const game::PrprEffect& effect, Program& program, gl::Texture* input,
     gl::Framebuffer& output, double chartTimeSec) {
   if (input == nullptr || !output.valid()) return;
@@ -755,7 +839,7 @@ void PrprChain::applyPass(const game::PrprEffect& effect, Program& program, gl::
   // Shader output replaces the target content; blending would double-composite it.
   glDisable(GL_BLEND);
 
-  auto& shader = program.pass.program();
+  auto& shader = program.fullCanvasPass.valid() ? program.fullCanvasPass.program() : program.pass.program();
   shader.use();
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, input->id());
@@ -768,6 +852,7 @@ void PrprChain::applyPass(const game::PrprEffect& effect, Program& program, gl::
   shader.set1f("time", static_cast<float>(chartTimeSec));
   shader.set1f("u_time", static_cast<float>(chartTimeSec));
   shader.set2f("screenSize", static_cast<float>(input->width()), static_cast<float>(input->height()));
+  shader.set2f("effectSurfaceSize", static_cast<float>(output.width()), static_cast<float>(output.height()));
   shader.set2f("resolution", stageLogicalWidth_, 900.0F);
 
   // Auxiliary samplers used by the chapter-9 presets.
@@ -800,12 +885,7 @@ void PrprChain::applyPass(const game::PrprEffect& effect, Program& program, gl::
   }
   glActiveTexture(GL_TEXTURE0);
 
-  for (const auto& [name, values] : program.defaults) {
-    setUniformArray(shader, name, values, program.rawUniforms);
-  }
-  for (const auto& [name, variable] : effect.variables) {
-    setUniformArray(shader, name, variable.evaluate(chartTimeSec), program.rawUniforms);
-  }
+  applyUniforms(effect, program, shader, chartTimeSec, input->width(), input->height());
 
   FullscreenQuad::instance().draw();
   glEnable(GL_BLEND);
@@ -859,8 +939,8 @@ void PrprChain::applyPassScissored(const game::PrprEffect& effect, Program& prog
   shader.set2f("UVScale", 1.0F, 1.0F);
   shader.set1f("time", static_cast<float>(chartTimeSec));
   shader.set1f("u_time", static_cast<float>(chartTimeSec));
-  shader.set2f("screenSize", static_cast<float>(input->width()),
-      static_cast<float>(input->height()));
+  shader.set2f("screenSize", static_cast<float>(width), static_cast<float>(height));
+  shader.set2f("effectSurfaceSize", static_cast<float>(output.width()), static_cast<float>(output.height()));
   shader.set2f("resolution", stageLogicalWidth_, 900.0F);
 
   if (glitchMap_ != nullptr) {
@@ -891,12 +971,7 @@ void PrprChain::applyPassScissored(const game::PrprEffect& effect, Program& prog
   }
   glActiveTexture(GL_TEXTURE0);
 
-  for (const auto& [name, values] : program.defaults) {
-    setUniformArray(shader, name, values, program.rawUniforms);
-  }
-  for (const auto& [name, variable] : effect.variables) {
-    setUniformArray(shader, name, variable.evaluate(chartTimeSec), program.rawUniforms);
-  }
+  applyUniforms(effect, program, shader, chartTimeSec, width, height);
 
   FullscreenQuad::instance().draw();
 

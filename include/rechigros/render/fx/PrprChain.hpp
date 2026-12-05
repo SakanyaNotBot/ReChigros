@@ -72,11 +72,16 @@ public:
 private:
   struct Program {
     FullscreenPass pass;
+    FullscreenPass fullCanvasPass;
     UniformDefaults defaults;
     bool valid{};
     // A Next chart's user-authored portable shader receives uniform values verbatim;
     // bundled presets and the legacy colour conversion leave this false.
     bool rawUniforms{};
+    bool precomputedLight{};
+    unsigned offsetsProgram{};
+    int offsetsWidth{}, offsetsHeight{};
+    float offsetsBloom{};
   };
 
   struct WireNoiseData {
@@ -96,6 +101,8 @@ private:
   // Returns the texture to bind, or nullptr when the effect asks for no noise.
   gl::Texture* prepareVignetteNoise(const game::PrprEffect& effect, int screenWidth,
       int screenHeight, double chartTimeSec);
+  static void applyUniforms(const game::PrprEffect& effect, Program& program,
+      gl::ShaderProgram& shader, double chartTimeSec, int width, int height);
   void applyPass(const game::PrprEffect& effect, Program& program, gl::Texture* input,
       gl::Framebuffer& output, double chartTimeSec);
   // One pass whose shader output is restricted to a pixel rectangle of the target; the rest

@@ -32,8 +32,9 @@ float ClickEffectField::particleSize(float p) noexcept {
   return fx::particleSize(p);
 }
 
-void ClickEffectField::reset(game::Chart& chart) noexcept {
-  cursor_ = 0;
+void ClickEffectField::reset(game::Chart& chart, double chartTimeSec) noexcept {
+  cursor_ = static_cast<int>(std::lower_bound(chart.clickEffectsSorted.begin(), chart.clickEffectsSorted.end(),
+      chartTimeSec, [](const auto& item, double time) { return item.timeSec < time; }) - chart.clickEffectsSorted.begin());
   for (auto& item : chart.clickEffectsSorted) {
     item.animStartCached = false;
     item.animStartSec = 0.0F;
@@ -41,11 +42,31 @@ void ClickEffectField::reset(game::Chart& chart) noexcept {
   }
 }
 
+void ClickEffectField::advance(game::Chart& chart, double chartTimeSec, double visualTimeSec,
+    double duration, bool activate) noexcept {
+  auto& effects = chart.clickEffectsSorted;
+  while (cursor_ < static_cast<int>(effects.size())) {
+    const auto& item = effects[static_cast<std::size_t>(cursor_)];
+    if (item.timeSec > chartTimeSec) break;
+    if (item.note != nullptr && item.note->isHold) { ++cursor_; continue; }
+    if (!item.animStartCached || visualTimeSec - item.animStartSec <= duration) break;
+    ++cursor_;
+  }
+  if (!activate) return;
+  for (int i = cursor_; i < static_cast<int>(effects.size()); ++i) {
+    auto& item = effects[static_cast<std::size_t>(i)];
+    if (item.timeSec > chartTimeSec) break;
+    if ((item.note != nullptr && item.note->isHold) || item.animStartCached) continue;
+    item.animStartCached = true;
+    item.animStartSec = static_cast<float>(visualTimeSec);
+  }
+}
+
 void ClickEffectField::draw(game::Chart& chart, batch::SpriteBatch& out,
     const math::Mat4& projection, gl::Texture& sheet, const gl::Texture& whiteTexture,
     double chartTimeSec, double visualTimeSec, float stageX, float stageY, float stageWidth,
     float stageHeight, float noteWidth, const HitEffectAtlas& atlas, const HitEffectStyle& style,
-    const HitEffectSkin& skin, bool mirrorU) {
+    const HitEffectSkin& skin, bool mirrorU, bool activate) {
   auto& effects = chart.clickEffectsSorted;
   if (effects.empty() || !sheet.valid()) return;
 
@@ -61,30 +82,14 @@ void ClickEffectField::draw(game::Chart& chart, batch::SpriteBatch& out,
     return item.note != nullptr && item.note->isHold;
   };
 
-  // Entries are time-sorted, so the ones whose animation has finished form a prefix.
-  // A burst that never started keeps the prefix pinned until it is reached.
-  while (cursor_ < static_cast<int>(effects.size())) {
-    const game::ClickEffectItem& item = effects[static_cast<std::size_t>(cursor_)];
-    if (item.timeSec > chartTimeSec) break;
-    if (skipHold(item)) {
-      ++cursor_;
-      continue;
-    }
-    if (!item.animStartCached) break;
-    if ((visualTimeSec - item.animStartSec) <= duration) break;
-    ++cursor_;
-  }
+  advance(chart, chartTimeSec, visualTimeSec, duration, activate);
 
   // Instances retain the authored order inside one submission.
   out.begin();
   for (int index = cursor_; index < static_cast<int>(effects.size()); ++index) {
     game::ClickEffectItem& item = effects[static_cast<std::size_t>(index)];
     if (item.timeSec > chartTimeSec) break;
-    if (skipHold(item)) continue;
-    if (!item.animStartCached) {
-      item.animStartCached = true;
-      item.animStartSec = static_cast<float>(visualTimeSec);
-    }
+    if (skipHold(item) || !item.animStartCached) continue;
     const double elapsed = visualTimeSec - item.animStartSec;
     if (elapsed < 0.0 || elapsed > duration) continue;
     if (item.note == nullptr || item.note->master == nullptr) continue;

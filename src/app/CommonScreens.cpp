@@ -222,8 +222,8 @@ void navigateTo(AppContext& context, Screen screen) {
     // Start the artwork decode before the first detail frame; the texture cache returns the
     // finished image on the frame it is ready instead of leaving the page without its cover.
     if (const auto record = context.library.find(context.activeChartId)) {
-      (void)coverTexture(context, *record, 2048);
-      (void)coverTexture(context, *record, 1024);
+      (void)coverBackdropTexture(context, *record);
+      context.textures.prefetch(record->bgFile, 2048);
     }
   }
   context.screen = screen;
@@ -285,6 +285,10 @@ void releaseRenderChart(AppContext& context) {
 }
 
 void openChartDetail(AppContext& context, const std::string& chartId) {
+  if (const auto record = context.library.find(chartId)) {
+    (void)coverBackdropTexture(context, *record);
+    context.textures.prefetch(record->bgFile, 2048);
+  }
   context.activeChartId = chartId;
   context.detailReturn = context.screen == Screen::Settings ? Screen::Library : context.screen;
   if (context.detailReturn != Screen::Library && context.detailReturn != Screen::Result) {

@@ -72,10 +72,11 @@ struct Shape {
 } // namespace
 
 const std::vector<RpeNoiseTouchSample>& RpeNoiseTouchTimeline::update(
-    const std::vector<RpeNoiseTouch>& touches, double seconds, double releaseDuration) {
+    const std::vector<RpeNoiseTouch>& touches, double seconds, double releaseDuration, bool admitNew) {
   if (seconds < lastSeconds) reset();
   lastSeconds = seconds;
   for (auto& slot : slots_) {
+    slot.seen = false;
     if (!slot.occupied) continue;
     const double progress = std::clamp((seconds - slot.start) / 0.1, 0.0, 1.0);
     slot.scale = static_cast<float>(slot.startScale + (slot.endScale - slot.startScale) * progress);
@@ -85,6 +86,7 @@ const std::vector<RpeNoiseTouchSample>& RpeNoiseTouchTimeline::update(
     auto found = std::find_if(slots_.begin(), slots_.end(),
         [&](const Slot& slot) { return slot.occupied && slot.id == touch.id; });
     if (found == slots_.end()) {
+      if (!admitNew) continue;
       found = std::find_if(slots_.begin(), slots_.end(), [](const Slot& slot) { return !slot.occupied; });
     }
     if (found == slots_.end()) continue;
@@ -107,10 +109,10 @@ const std::vector<RpeNoiseTouchSample>& RpeNoiseTouchTimeline::update(
     found->x = touch.x;
     found->y = touch.y;
     found->held = true;
-    found->lastSeen = seconds;
+    found->seen = true;
   }
   for (auto& slot : slots_) {
-    if (slot.occupied && slot.lastSeen != seconds && slot.held) {
+    if (slot.occupied && !slot.seen && slot.held) {
       slot.held = false;
       slot.release = seconds;
       slot.start = seconds;
@@ -128,6 +130,12 @@ const std::vector<RpeNoiseTouchSample>& RpeNoiseTouchTimeline::update(
         slot->held});
   }
   return samples_;
+}
+
+bool RpeNoiseTouchTimeline::contains(std::int64_t id) const noexcept {
+  return std::any_of(slots_.begin(), slots_.end(), [id](const Slot& slot) {
+    return slot.occupied && slot.id == id;
+  });
 }
 
 void RpeNoiseTouchTimeline::reset() {

@@ -26,6 +26,8 @@ struct ScreenSize {
     int maxSize = 0);
 [[nodiscard]] std::uint64_t coverTexture(AppContext& context, const ChartRecord& record,
     int maxSize);
+// A visible backdrop can use completed pixels of the same artwork while its larger image loads.
+[[nodiscard]] std::uint64_t coverBackdropTexture(AppContext& context, const ChartRecord& record);
 [[nodiscard]] const char* gradeAssetName(int gradeIndex);
 [[nodiscard]] ui::Color gradeColor(int gradeIndex);
 void drawGradeImage(AppContext& context, ui::Paint* drawList, ui::Point center, float size,

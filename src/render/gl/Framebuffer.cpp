@@ -24,7 +24,7 @@ Framebuffer::~Framebuffer() { reset(); }
 Framebuffer::Framebuffer(Framebuffer&& other) noexcept
     : fbo_(other.fbo_), color_(std::move(other.color_)),
       colorRenderbuffer_(other.colorRenderbuffer_), width_(other.width_),
-      height_(other.height_), samples_(other.samples_) {
+      height_(other.height_), samples_(other.samples_), channels_(other.channels_) {
   other.fbo_ = 0;
   other.colorRenderbuffer_ = 0;
   other.width_ = 0;
@@ -41,6 +41,7 @@ Framebuffer& Framebuffer::operator=(Framebuffer&& other) noexcept {
     width_ = other.width_;
     height_ = other.height_;
     samples_ = other.samples_;
+    channels_ = other.channels_;
     other.fbo_ = 0;
     other.colorRenderbuffer_ = 0;
     other.width_ = 0;
@@ -61,15 +62,18 @@ void Framebuffer::reset() noexcept {
   samples_ = 0;
 }
 
-bool Framebuffer::resize(int width, int height) noexcept {
-  if (width <= 0 || height <= 0) return false;
-  if (samples_ == 0 && valid() && width == width_ && height == height_) return true;
+bool Framebuffer::resize(int width, int height) noexcept { return resize(width, height, 4); }
+
+bool Framebuffer::resize(int width, int height, int channels) noexcept {
+  if (width <= 0 || height <= 0 || (channels != 1 && channels != 2 && channels != 4)) return false;
+  if (samples_ == 0 && valid() && width == width_ && height == height_ && channels == channels_) return true;
   // A target switches attachment kind; the old renderbuffer and framebuffer are cheap
   // to recreate and keeping a stale attachment would make the framebuffer incomplete.
   if (samples_ != 0) reset();
   if (fbo_ == 0) glGenFramebuffers(1, &fbo_);
   if (fbo_ == 0) return false;
-  if (!color_.allocateEmpty(width, height)) return false;
+  if (!color_.allocateEmpty(width, height, channels)) return false;
+  channels_ = channels;
 
   unsigned int previous = 0;
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, reinterpret_cast<GLint*>(&previous));

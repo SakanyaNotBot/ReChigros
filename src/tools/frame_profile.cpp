@@ -153,6 +153,8 @@ struct Options {
   std::filesystem::path backgroundImage;
   std::filesystem::path csvPath;
   bool antialias{false};
+  bool lowResolutionMode{false};
+  std::vector<std::string> omittedEffects;
   float backgroundDim{0.0F};
   float keyScale{1.0F};
   double fpsBudget{60.0};
@@ -228,6 +230,10 @@ Options parseOptions(int argc, char** argv) {
       options.skinDirectory = next();
     } else if (flag == "--background") {
       options.backgroundImage = next();
+    } else if (flag == "--low-res") {
+      options.lowResolutionMode = true;
+    } else if (flag == "--skip-effect") {
+      options.omittedEffects.push_back(next());
     } else if (flag == "--antialias") {
       options.antialias = true;
     } else if (flag == "--no-antialias") {
@@ -306,7 +312,7 @@ void initializeRenderer(rechigros::render::GameRenderer& renderer, const Options
     throw std::runtime_error("GameRenderer initialization failed");
   }
   renderer.resize(options.width, options.height);
-  renderer.prepareAntialias(options.antialias);
+  renderer.prepareAntialias(options.antialias && !options.lowResolutionMode);
   renderer.setSkinDirectory(options.skinDirectory);
   renderer.setBackgroundImage(options.backgroundImage);
   renderer.resetJudgementEffects(&chart);
@@ -318,6 +324,7 @@ void initializeRenderer(rechigros::render::GameRenderer& renderer, const Options
 void configureInput(rechigros::render::RenderFrameInput& input, const Options& options,
     bool autoplay) {
   input.antialias = options.antialias;
+  input.lowResolutionMode = options.lowResolutionMode;
   input.backgroundDim = options.backgroundDim;
   input.keyScale = options.keyScale;
   input.scrollSpeed = 1.0F;
@@ -445,6 +452,10 @@ std::unique_ptr<rechigros::game::Chart> loadChart(const Options& options) {
   auto chart = rechigros::chart::ChartLoader::loadFromFile(options.chartPath, options.assetRoot);
   const double loadMs = millisecondsSince(loadStart);
   if (chart == nullptr) return nullptr;
+  std::erase_if(chart->prprEffects, [&](const auto& effect) {
+    return std::any_of(options.omittedEffects.begin(), options.omittedEffects.end(),
+        [&](const auto& name) { return effect.shader == name || effect.sourceName == name; });
+  });
   std::cout << std::fixed << std::setprecision(3)
             << "load: chartLoad=" << loadMs
             << "ms (includes parse, initial runtime preparation, digest and level-effect match)\n";

@@ -40,6 +40,17 @@ uniform float bitValue;
 out vec4 fragmentColor;
 void main() { fragmentColor = vec4(bitValue,0,0,1); }
 )";
+const char* kWarningVertex = R"(
+layout(location=0) in vec4 aPosition;
+layout(location=1) in vec4 aFade;
+out vec4 warningFade;
+void main() { gl_Position = aPosition; warningFade = aFade; }
+)";
+const char* kWarningFragment = R"(
+in vec4 warningFade;
+out vec4 fragmentColor;
+void main() { fragmentColor = warningFade; }
+)";
 const char* kDownsample = R"(
 precision highp float;
 varying highp vec2 uv;
@@ -115,14 +126,6 @@ std::string guardedSource(const std::string& source) {
   return result;
 }
 
-void textureChannels(gl::Texture& texture, int channels) {
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, texture.id());
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, channels == 1 ? GL_ZERO : GL_GREEN);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, channels < 4 ? GL_ZERO : GL_BLUE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, channels < 4 ? GL_ONE : GL_ALPHA);
-}
-
 void sampler(gl::ShaderProgram& program, const std::string& name, const gl::Texture& texture,
     const NoiseTargetFrame& frame, int& unit) {
   const auto uniform = "nfSampler_" + name;
@@ -195,8 +198,13 @@ RpeNoisePass::Resource::~Resource() { if (stencil) glDeleteRenderbuffers(1, &ste
 
 RpeNoisePass::RpeNoisePass() = default;
 RpeNoisePass::~RpeNoisePass() { release(); }
+bool RpeNoisePass::hasTouchFeedback() const noexcept {
+  return timelines_ && std::any_of(timelines_->entries.begin(), timelines_->entries.end(),
+      [](const auto& entry) { return !entry.second.empty(); });
+}
+
 bool RpeNoisePass::ready() const noexcept {
-  return copy_.valid() && maskProgram_.valid() && downsample_.valid() &&
+  return copy_.valid() && maskProgram_.valid() && downsample_.valid() && warningProgram_.valid() &&
       std::all_of(resources_.begin(), resources_.end(), [](const auto& resource) {
     return !resource->normal.passes.empty();
   });
@@ -207,7 +215,7 @@ void RpeNoisePass::release() noexcept {
   timelines_.reset();
   runtimes_.clear();
   runtimeSource_ = nullptr;
-  copy_.reset(); maskProgram_.reset(); downsample_.reset();
+  copy_.reset(); maskProgram_.reset(); downsample_.reset(); warningProgram_.reset();
   if (maskVao_) glDeleteVertexArrays(1, &maskVao_);
   if (maskVbo_) glDeleteBuffers(1, &maskVbo_);
   maskVao_ = maskVbo_ = 0;
@@ -266,7 +274,22 @@ bool RpeNoisePass::loadChannel(const std::filesystem::path& root,
     if (shader.empty() || output.empty()) return false;
     const auto file = root / platform::pathFromUtf8(shader);
     const auto foundSource = resource.sources.find(shader);
-    const auto passSource = foundSource == resource.sources.end() ? readText(file) : foundSource->second;
+    auto passSource = foundSource == resource.sources.end() ? readText(file) : foundSource->second;
+    if (rpeNoiseSkinFingerprint(nlohmann::ordered_json::object(), {{"source", passSource}}) == "1152:62ace5f:ec67a855") {
+      const std::string original = "gl_FragColor = vec4(abs(ds.r * ds.g - dn), ds.g, 0.0, 1.0);";
+      const auto at = passSource.find(original);
+      if (at != std::string::npos) {
+        passSource.replace(at, original.size(), "if (!warningFadeEnabled) { " + original + " return; }\n"
+            "vec2 fades = texture2D(warningFadeRT, uv).rg;\n"
+            "float p = clamp((0.2 - fades.g) * 10.0, 0.0, 1.0);\n"
+            "float coverage = ds.r + p * p * (3.0 - 2.0 * p);\n"
+            "float weight = clamp(fades.g * coverage * 10.0, 0.0, 1.0);\n"
+            "coverage = clamp(coverage, 0.0, 1.0);\n"
+            "gl_FragColor = vec4(abs(fades.r - coverage * weight), weight, 0.0, 1.0);");
+        passSource.insert(passSource.find("void main()"), "uniform sampler2D warningFadeRT;\nuniform bool warningFadeEnabled;\n");
+        resource.warningFade = true;
+      }
+    }
     if (passSource.empty()) return false;
     Pass pass;
     pass.output = output.substr(0, output.find('.'));
@@ -324,7 +347,8 @@ bool RpeNoisePass::loadChannel(const std::filesystem::path& root,
     }
     GLint maximumSamplers = 0;
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &maximumSamplers);
-    int samplers = (program->uniform("nfSampler_screenTexture") >= 0) + (program->uniform("nfSampler_blockMask") >= 0);
+    int samplers = (program->uniform("nfSampler_screenTexture") >= 0) + (program->uniform("nfSampler_blockMask") >= 0)
+        + (program->uniform("nfSampler_warningFadeRT") >= 0);
     for (const auto& [name, target] : pass.inputs) samplers += program->uniform(("nfSampler_" + name).c_str()) >= 0;
     for (const auto& image : pass.images) samplers += program->uniform(("nfSampler_" + image.name).c_str()) >= 0;
     if (samplers > maximumSamplers) return false;
@@ -398,6 +422,7 @@ bool RpeNoisePass::prepare(const std::filesystem::path& packDirectory,
   timelines_ = std::make_unique<TouchTimelines>();
   if (!copy_.build(fullscreenVertexSource(), kCopy) ||
       !maskProgram_.build(kMaskVertex, kMaskFragment) ||
+      !warningProgram_.build(kWarningVertex, kWarningFragment) ||
       !downsample_.build(fullscreenVertexSource(), guardedSource(kDownsample)) ||
       !FullscreenQuad::instance().ensure()) return false;
   glGenVertexArrays(1, &maskVao_);
@@ -441,8 +466,10 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
     bool singleInversion, const game::RpeCameraFrame* camera, float cameraViewScale) {
   const auto full = noiseTargetFrame(fieldWidth_, fieldHeight_, 1, 1, paddingX, paddingY);
   const bool resized = resource.fullMask.width() != full.physicalWidth() || resource.fullMask.height() != full.physicalHeight();
-  if (!resource.fullMask.resize(full.physicalWidth(), full.physicalHeight()) ||
-      !resource.mask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight())) return false;
+  const bool maskResized = resource.mask.width() != resource.maskFrame.physicalWidth() ||
+      resource.mask.height() != resource.maskFrame.physicalHeight();
+  if (!resource.fullMask.resize(full.physicalWidth(), full.physicalHeight(), 1) ||
+      !resource.mask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight(), 1)) return false;
   if (resized || !resource.stencil) {
     if (!resource.stencil) glGenRenderbuffers(1, &resource.stencil);
     GLint previous = 0;
@@ -454,17 +481,17 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
     glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(previous));
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
   }
-  resource.fullMask.color().setFilter(false);
-  resource.mask.color().setFilter(false);
-  textureChannels(resource.fullMask.color(), 1);
-  textureChannels(resource.mask.color(), 1);
+  if (resized) resource.fullMask.color().setFilter(false);
+  if (maskResized) resource.mask.color().setFilter(false);
   struct Geometry {
     std::array<std::array<float, 4>, 4> points;
     game::RpeNoiseState state;
     bool invert;
+    float fade;
   };
   std::vector<Geometry> geometry;
   resource.guardSides = 0;
+  resource.hitAreas.clear();
   const double scale = std::max(fieldWidth_ / 1350.0, fieldHeight_ / 900.0);
   const bool perspective = camera != nullptr && camera->active;
   const auto basis = perspective ? camera->basis() : std::array<std::array<double, 3>, 3>{};
@@ -477,7 +504,8 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
     if (sample.state == game::RpeNoiseState::HiddenBefore || sample.state == game::RpeNoiseState::HiddenAfter ||
         sample.scaleX == 0 || sample.scaleY == 0 || area.left == area.right || area.top == area.bottom) continue;
     const auto display = game::rpeNoiseDisplaySample(sample, static_cast<double>(fieldWidth_) / fieldHeight_);
-    Geometry shape{{}, sample.state, area.invert};
+    Geometry shape{{}, sample.state, area.invert, static_cast<float>(sample.showProgress)};
+    if (sample.state == game::RpeNoiseState::Active) resource.hitAreas.emplace_back(index, display);
     for (std::size_t i = 0; i < display.points.size(); ++i) {
       const auto& p = display.points[i];
       double x = p.x * scale, y = p.y * scale, w = 1.0, z = 0.0;
@@ -545,6 +573,46 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
   int unit = 0;
   sampler(downsample_, "screenTexture", resource.fullMask.color(), full, unit);
   FullscreenQuad::instance().draw();
+  resource.warningFadeActive = std::any_of(geometry.begin(), geometry.end(), [](const auto& shape) {
+    return shape.state != game::RpeNoiseState::Active && shape.fade < 1.0F;
+  });
+  if (resource.warningFade && resource.warningFadeActive) {
+    resource.warningFrame = full;
+    if (!resource.warning.resize(full.physicalWidth(), full.physicalHeight(), 2)) return false;
+    resource.warning.color().setFilter(false);
+    clearTarget(resource.warning);
+    std::vector<float> vertices;
+    for (const auto& shape : geometry) {
+      if (shape.state == game::RpeNoiseState::Active) continue;
+      for (const int corner : {0, 1, 2, 0, 2, 3}) {
+        vertices.insert(vertices.end(), shape.points[corner].begin(), shape.points[corner].end());
+        vertices.insert(vertices.end(), {shape.invert ? 0.0F : shape.fade,
+            shape.invert ? shape.fade * 0.1F : 0.0F, 0.0F, 0.0F});
+      }
+    }
+    if (!vertices.empty()) {
+      glBindVertexArray(maskVao_); glBindBuffer(GL_ARRAY_BUFFER, maskVbo_);
+      glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), nullptr);
+      glEnableVertexAttribArray(1);
+      glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), reinterpret_cast<const void*>(4 * sizeof(float)));
+      glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)), vertices.data(), GL_STREAM_DRAW);
+      warningProgram_.use();
+      glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE);
+      glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size() / 8));
+      glDisable(GL_BLEND); glDisableVertexAttribArray(1);
+      glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+      glBindVertexArray(0); glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    if (!resource.warningMask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight(), 2)) return false;
+    resource.warningMask.color().setFilter(false);
+    resource.warningMask.bind();
+    downsample_.use();
+    unit = 0;
+    sampler(downsample_, "screenTexture", resource.warning.color(), full, unit);
+    FullscreenQuad::instance().draw();
+  } else if (resource.warningFade && !resource.warningMask.valid()) {
+    if (!resource.warningMask.resize(1, 1, 2)) return false;
+  }
   return true;
 }
 
@@ -568,11 +636,12 @@ gl::Texture* RpeNoisePass::run(Resource& resource, const Channel& channel, gl::T
     if (!target) target = std::make_unique<Target>();
     target->spec = spec;
     target->frame = noiseTargetFrame(fieldWidth_, fieldHeight_, spec.scaleX, spec.scaleY, px, py);
-    target->front.resize(target->frame.physicalWidth(), target->frame.physicalHeight());
-    target->back.resize(target->frame.physicalWidth(), target->frame.physicalHeight());
-    target->front.color().setFilter(spec.linear); target->back.color().setFilter(spec.linear);
-    textureChannels(target->front.color(), spec.channels);
-    textureChannels(target->back.color(), spec.channels);
+    target->front.resize(target->frame.physicalWidth(), target->frame.physicalHeight(), spec.channels);
+    target->back.resize(target->frame.physicalWidth(), target->frame.physicalHeight(), spec.channels);
+    if (created || resized) {
+      target->front.color().setFilter(spec.linear);
+      target->back.color().setFilter(spec.linear);
+    }
     if (created || resized || discontinuity || !spec.noClear) {
       clearTarget(target->front, spec.channels < 4);
       clearTarget(target->back, spec.channels < 4);
@@ -581,7 +650,7 @@ gl::Texture* RpeNoisePass::run(Resource& resource, const Channel& channel, gl::T
     if (!spec.noClear) continue;
     auto& history = resource.history[name];
     if (!history) history = std::make_unique<gl::Framebuffer>();
-    history->resize(target->frame.physicalWidth(), target->frame.physicalHeight());
+    history->resize(target->frame.physicalWidth(), target->frame.physicalHeight(), spec.channels);
     auto& from = repeated ? *history : target->front;
     auto& to = repeated ? target->front : *history;
     to.bind();
@@ -624,6 +693,10 @@ gl::Texture* RpeNoisePass::run(Resource& resource, const Channel& channel, gl::T
     int unit = 0;
     sampler(program, "screenTexture", resource.screens[screenIndex].color(), sf, unit);
     sampler(program, "blockMask", resource.mask.color(), resource.maskFrame, unit);
+    if (resource.warningFade) {
+      program.set1i("warningFadeEnabled", resource.warningFadeActive ? 1 : 0);
+      sampler(program, "warningFadeRT", resource.warningMask.color(), resource.maskFrame, unit);
+    }
     for (const auto& [name, target] : pass.inputs) {
       if (target == "$screen") sampler(program, name, resource.screens[screenIndex].color(), sf, unit);
       else if (const auto found = resource.targets.find(target); found != resource.targets.end()) {
@@ -671,7 +744,7 @@ void RpeNoisePass::updateTouches(const std::vector<RpeNoiseTouch>& touches, doub
   for (std::size_t i = 0; i < layers.size() && i < resources_.size(); ++i) {
     // Store raw screen positions. Each draw resolves them into that frame's stage domain.
     timelines_->entries[layers[i].id].update(touches, seconds,
-        touchReleaseSeconds(*resources_[i], layers[i]));
+        touchReleaseSeconds(*resources_[i], layers[i]), false);
   }
 }
 
@@ -725,7 +798,8 @@ gl::Texture* RpeNoisePass::draw(gl::Texture& scene, const std::vector<game::RpeN
     const bool visible = std::any_of(areas.begin(), areas.end(), [&](const auto& area) {
       return area.layerId == layer.id && seconds >= area.appear && seconds < area.disappear;
     });
-    auto& raw = timelines_->entries[layer.id].update(touches, seconds, touchReleaseSeconds(resource, layer));
+    auto& timeline = timelines_->entries[layer.id];
+    const auto& raw = timeline.update(touches, seconds, touchReleaseSeconds(resource, layer), false);
     if (!visible && raw.empty() && layer.skin.empty() &&
         std::none_of(channel.targets.begin(), channel.targets.end(), [](const auto& target) { return target.second.noClear; })) continue;
     const int px = std::max(0, static_cast<int>(std::ceil(channel.paddingPixels + fieldWidth_ * channel.paddingWidth)));
@@ -733,7 +807,29 @@ gl::Texture* RpeNoisePass::draw(gl::Texture& scene, const std::vector<game::RpeN
     resource.maskFrame = noiseTargetFrame(fieldWidth_, fieldHeight_, channel.blockMaskScaleX, channel.blockMaskScaleY, px, py);
     if (!geometryMask(resource, areas, layer.id, seconds, px, py,
             !layer.skin.empty() || singleInversion, camera, cameraViewScale)) continue;
-    auto samples = raw;
+    resource.filteredTouches.clear();
+    const double displayScale = std::max(stageWidth / 1350.0, stageHeight / 900.0);
+    const bool single = !layer.skin.empty() || singleInversion;
+    for (const auto& touch : touches) {
+      if (timeline.contains(touch.id)) { resource.filteredTouches.push_back(touch); continue; }
+      const double x = stageX + stageWidth * 0.5 + (touch.x - left - outputWidth * 0.5) / scale;
+      const double y = stageY + stageHeight * 0.5 + (touch.y - top - outputHeight * 0.5) / scale;
+      game::RpeNoisePoint point{(x - stageX - stageWidth * 0.5) / displayScale,
+          (stageY + stageHeight * 0.5 - y) / displayScale};
+      if (camera != nullptr && camera->active) {
+        const auto projected = camera->planeAt(x - stageX, y - stageY, stageWidth, stageHeight, cameraViewScale);
+        if (!projected) continue;
+        point = {(*projected)[0] * cameraViewScale / displayScale, (*projected)[1] * cameraViewScale / displayScale};
+      }
+      bool normal = false;
+      int inversions = 0;
+      for (const auto& [index, sample] : resource.hitAreas) {
+        if (!game::rpeNoiseContains(areas[index], sample, point)) continue;
+        if (areas[index].invert) ++inversions; else normal = true;
+      }
+      if (normal != (single ? inversions == 1 : (inversions & 1) != 0)) resource.filteredTouches.push_back(touch);
+    }
+    auto samples = timeline.update(resource.filteredTouches, seconds, touchReleaseSeconds(resource, layer));
     for (auto& point : samples) {
       point.x = (point.x - left) / outputWidth;
       point.y = 1.0F - (point.y - top) / outputHeight;

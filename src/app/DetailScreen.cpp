@@ -783,7 +783,7 @@ void drawDetailScreen(AppContext& context) {
   // The large copy decodes on the worker; until it lands, the card-sized copy the list
   // already uploaded keeps the page from opening on an empty frame.
   std::uint64_t cover = coverTexture(context, *record, 2048);
-  if (cover == 0) cover = coverTexture(context, *record, 1024);
+  if (cover == 0) cover = coverBackdropTexture(context, *record);
   if (cover != 0) {
     const int coverWidth = static_cast<int>(context.textures.width(cover));
     const int coverHeight = static_cast<int>(context.textures.height(cover));

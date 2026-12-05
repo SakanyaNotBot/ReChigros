@@ -1241,6 +1241,10 @@ void AudioEngine::setPlaybackSpeed(float speed) {
   impl_->playbackSpeed_.store(mixer::clampSpeed(speed), std::memory_order_release);
 }
 
+float AudioEngine::playbackSpeed() const {
+  return impl_->playbackSpeed_.load(std::memory_order_acquire);
+}
+
 void AudioEngine::setMusicLooping(bool looping) {
   impl_->musicLooping_.store(looping, std::memory_order_release);
 }

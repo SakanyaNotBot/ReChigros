@@ -90,6 +90,7 @@ public:
       const std::vector<game::JudgementEvent>* events = nullptr);
 
   void clear() noexcept;
+  void rescalePositions(float scaleX, float scaleY) noexcept;
 
   // Draws the spritesheet frames and the particle debris. `whiteTexture` must be a
   // 1x1 opaque white texture used for the debris quads. `mirrorU` swaps the sheet's
@@ -102,7 +103,7 @@ public:
   // hold is active), so the timing loop lives there and this only reproduces the look.
   void spawnHoldBody(game::Chart& chart, const game::HoldBodyBurst& burst,
       double chartTimeSec, double visualTimeSec, float stageX, float stageY, float stageWidth,
-      float stageHeight, float noteWidth);
+      float stageHeight, float noteWidth, float musicSpeed = 1.0F);
 
   // Spawns the burst for a hold head hit at the position the renderer resolved for the
   // judged frame (where the head was when it was hit, which is above the line for an early
