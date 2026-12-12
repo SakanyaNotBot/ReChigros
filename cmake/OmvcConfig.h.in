@@ -1,0 +1,6 @@
+#pragma once
+#define PACKAGE_VERSION "2.7.0"
+#define RELEASE_VERSION "2"
+#define HAVE_PTHREAD_H 1
+#define HAVE_SYS_TYPES_H 1
+@OMVC_POSIX_HEADERS@

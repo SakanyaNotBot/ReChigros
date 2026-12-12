@@ -1,0 +1,11 @@
+/node_modules
+/oh_modules
+**/oh_modules
+/local.properties
+/.idea
+/.hvigor
+**/build
+**/.cxx
+**/.preview
+**/.test
+/entry/src/main/resources/rawfile/assets
