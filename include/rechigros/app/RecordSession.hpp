@@ -126,6 +126,7 @@ private:
   VideoEncoder encoder_;
   int renderedFrames_{};
   int totalFrames_{};
+  bool chartEndJudged_{};
   std::vector<std::uint8_t> framePixels_;
 
   // Encoder thread. A bound on the queue keeps a fast renderer from growing it without limit; when

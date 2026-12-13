@@ -205,7 +205,7 @@ game::PlayResult representativeResult(int totalNotes, double stdDevMs) {
   // count and timing deviation follow the chart the capture was taken on.
   game::PlayResult result;
   result.score = 1000000;
-  result.accuracy = 1.0;
+  result.accuracy = 100.0;
   result.maxCombo = totalNotes;
   result.totalNotes = totalNotes;
   result.perfect = totalNotes;

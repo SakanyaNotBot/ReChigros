@@ -28,7 +28,7 @@ struct ChartRecord {
   std::string difficulty;
   int chartOffsetMs{};
   int bestScore{};
-  // Best accuracy scaled by 10000 (987600 = 98.76%), or -1 when never played.
+  // Best accuracy scaled by 10000 (987600 = 98.76%), or -1 without a ranked result.
   int bestAcc{-1};
   std::int64_t lastPlayedAtMs{};
   std::int64_t modifiedAtMs{};
@@ -137,8 +137,8 @@ private:
 
 // Formats one score with the fixed seven digit width used throughout the UI.
 [[nodiscard]] std::string formatScore(int score);
-// Formats an accuracy fraction as "98.76%".
-[[nodiscard]] std::string formatAccuracy(double accuracy);
+// Formats an accuracy percentage as "98.76%".
+[[nodiscard]] std::string formatAccuracy(double percent);
 // Maps a run result to the grade artwork index.
 [[nodiscard]] int gradeIndexForScore(int score, bool fullCombo);
 

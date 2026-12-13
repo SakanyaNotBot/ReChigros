@@ -194,6 +194,7 @@ bool RecordSession::start(AppContext& context, const Settings& settings, std::st
       0.1, kIntroLeadSec + contentSeconds + kOutroTailSec + kHudExitSec);
   totalFrames_ = std::max(1, static_cast<int>(std::ceil(duration * settings_.fps)));
   renderedFrames_ = 0;
+  chartEndJudged_ = false;
 
   // The audio track is the chart's music, decoded once and written as raw samples for the encoder.
   // It starts after the opening transition, so the first beat lands on the first note.
@@ -371,13 +372,11 @@ bool RecordSession::step(AppContext& context) {
         ? static_cast<float>(playhead - outroAt)
         : 0.0F;
 
-    // The session advances with the chart clock so the judgement state matches the picture.
-    // The session advances only while the chart clock is inside the chart. Past its end the picture
-    // keeps drawing the exit, but nothing is left to judge: advancing there would only spend work on
-    // a chart that cannot change any more.
-    if (!inIntro && chartTime >= 0.0 && chartTime <= chartEnd) {
-      // The session integrates in chart time, so the frame delta is scaled the same way.
-      context.game.session.update(chartTime, static_cast<float>(frameDuration * speed));
+    // A video frame can step past the last note. Sample the exact endpoint once so every
+    // note due there contributes its judgement and effects before the HUD is drawn.
+    if (!inIntro && chartTime >= 0.0 && !chartEndJudged_) {
+      context.game.session.update(std::min(chartTime, chartEnd), static_cast<float>(frameDuration * speed));
+      chartEndJudged_ = chartTime >= chartEnd;
       (void)context.game.session.takeSoundEvents();
     }
     input.judgementEvents = context.game.session.takeJudgementEvents();
@@ -397,7 +396,9 @@ bool RecordSession::step(AppContext& context) {
     input.hud.playheadSec = chartTime;
     input.hud.totalDurationSec = chartEnd;
     input.hud.showAccuracy = context.settings.realtimeAccuracy;
-    input.hud.scoreJumpEffect = context.settings.scoreJumpEffect;
+    // Show the settled score as the HUD moves offscreen, even when the last hit and the
+    // music end on the same frame.
+    input.hud.scoreJumpEffect = context.settings.scoreJumpEffect && !inOutro;
     input.hud.comboLabel = settings_.comboLabel.empty() ? "RECORD" : settings_.comboLabel;
     // The offset indicator follows the play setting, but stays suppressed for the same reason it
     // is suppressed during an autoplay run: there is no hit offset to report when nothing is

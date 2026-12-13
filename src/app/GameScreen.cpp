@@ -363,12 +363,9 @@ void finishGame(AppContext& context) {
     meta.audioOffsetMs = context.play.audioOffsetMs;
     context.lastReplayMeta = meta;
   }
-  if (!context.play.replayMode) {
-    if (!context.play.chartId.empty()) {
-      const bool keepBest = !game.autoplay && !game.challenge && !game.practice;
-      context.library.recordResult(context.play.chartId, nowMilliseconds(),
-          keepBest ? &context.lastResult : nullptr);
-    }
+  if (!context.play.replayMode && !context.play.chartId.empty()) {
+    context.library.recordResult(context.play.chartId, nowMilliseconds(),
+        game.eligibleForBest ? &context.lastResult : nullptr);
   }
   context.savedReplayId.clear();
   game.session.cancelInputs();
@@ -1587,6 +1584,8 @@ std::string chartCacheKey(const std::filesystem::path& path, bool storyMode,
 
 } // namespace
 
+static void startAttempt(AppContext& context);
+
 // Everything a run needs once its chart has been parsed. Split from the load itself so the
 // loading screen can hand the chart over when its worker finishes.
 bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
@@ -1638,11 +1637,45 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   if (context.play.hasUseAttachUiFix) {
     game.chart->useAttachUiFix = context.play.useAttachUiFix;
   }
+  if (context.audio != nullptr) {
+    if (!installedMusic.has_value()) {
+      context.audio->loadSoundEffects(platform::assetRoot(), skinDirectory);
+      std::unordered_set<std::string> seenHitSounds;
+      for (const auto* note : game.chart->allNotesSorted) {
+        if (note->hitSound.empty() || !seenHitSounds.insert(note->hitSound).second) continue;
+        context.audio->loadHitSound(platform::pathFromUtf8(note->hitSound));
+      }
+      installedMusic = !context.play.musicFile.empty() && context.audio->loadMusic(context.play.musicFile);
+    }
+    context.audio->bindLiveHitBanks(*game.chart);
+    if (*installedMusic) {
+      game.musicLoaded = true;
+      game.musicDurationSec = context.audio->getMusicDurationSeconds();
+    }
+  }
+  if (context.play.replayMode) {
+    auto replay = readReplayFile(context.play.replayFile);
+    if (!replay) {
+      context.loadError = "回放文件损坏";
+      gameLeave(context);
+      game = GameRuntime{};
+      return false;
+    }
+    game.playback = std::move(*replay);
+  }
+  startAttempt(context);
+  return true;
+}
+
+// Both a fresh load and a restart enter here with the chart, audio and replay already in memory.
+static void startAttempt(AppContext& context) {
+  auto& game = context.game;
   game.loaded = true;
   game.started = true;
   game.autoplay = context.play.autoplay;
   game.challenge = context.play.challenge;
   game.practice = context.play.practice;
+  game.eligibleForBest = !game.autoplay && !game.practice && !game.challenge && !context.play.replayMode;
   game.mirrorX = context.play.mirrorX;
   // The practice window override starts neutral on every attempt; the player arms it by
   // moving a slider, so an untouched practice run judges exactly like a normal one.
@@ -1697,37 +1730,8 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   game.session.judgement().setReplayPlayback(context.play.replayMode);
   syncGameplayViewport(context);
 
-  if (context.audio != nullptr) {
-    context.audio->setLowPassEnabled(false);
-    context.audio->setMusicLooping(false);
-    context.audio->setPlaybackSpeed(game.musicSpeed);
-    context.audio->setMusicVolume(context.settings.musicVolume);
-    context.audio->setSoundEffectVolume(context.settings.soundEffectVolume);
-    if (!installedMusic.has_value()) {
-      context.audio->loadSoundEffects(platform::assetRoot(), skinDirectory);
-      std::unordered_set<std::string> seenHitSounds;
-      for (const auto* note : game.chart->allNotesSorted) {
-        if (note->hitSound.empty() || !seenHitSounds.insert(note->hitSound).second) continue;
-        context.audio->loadHitSound(platform::pathFromUtf8(note->hitSound));
-      }
-      installedMusic = !context.play.musicFile.empty() && context.audio->loadMusic(context.play.musicFile);
-    }
-    context.audio->bindLiveHitBanks(*game.chart);
-    if (*installedMusic) {
-      game.musicLoaded = true;
-      game.musicDurationSec = context.audio->getMusicDurationSeconds();
-    }
-  }
-
+  startAudio(context, false);
   if (context.play.replayMode) {
-    const auto replay = readReplayFile(context.play.replayFile);
-    if (!replay) {
-      context.loadError = "回放文件损坏";
-      gameLeave(context);
-      game = GameRuntime{};
-      return false;
-    }
-    game.playback = *replay;
     game.replayPlayback = true;
     game.recording = false;
     // A judgement-entry replay is re-applied by the session itself; only a legacy
@@ -1763,7 +1767,6 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   // an ongoing hold is already held when the opening buffer finishes.
   reseatHeldInputs(context);
   game.presentation.reset(*game.chart, game.session.judgement());
-  return true;
 }
 
 bool gameEnter(AppContext& context) {
@@ -2812,6 +2815,7 @@ void gameToggleAutoplay(AppContext& context) {
   auto& game = context.game;
   if (!game.loaded) return;
   game.autoplay = !game.autoplay;
+  game.eligibleForBest = false;
   game.session.setAutoplay(game.autoplay);
   reseatHeldKeys(context);
   game.session.judgement().indicator().reset();
@@ -2820,11 +2824,46 @@ void gameToggleAutoplay(AppContext& context) {
   game.chartTimeSec = game.judgementPlayhead() - game.chartOffsetSec - game.userOffsetSec;
 }
 
+static bool canRestartInPlace(const AppContext& context) {
+  const auto& game = context.game;
+  if (!game.loaded || !game.chart || gRunChartKey.empty()) return false;
+  if (gRunChartKey != chartCacheKey(context.play.chartFile, context.settings.storyMode,
+          context.play.rpeDialect, context.play.chartRoot)) return false;
+  if (context.audio == nullptr) return true;
+  if (context.audio->playbackOutputState(game.outputTicket) != audio::OutputPreparation::State::Ready) {
+    return false;
+  }
+  return context.play.musicFile.empty()
+      || (game.musicLoaded && context.audio->hasMusicFile(context.play.musicFile));
+}
+
 void gameRestart(AppContext& context) {
-  // Restart goes through the loading panel too: a large skin is decoded on a worker instead of
-  // freezing the result screen while the chart and textures are read again.
-  gameEnterWithLoading(context);
   context.screen = Screen::Game;
+  if (!canRestartInPlace(context)) {
+    gameEnterWithLoading(context);
+    return;
+  }
+
+  // Keep the prepared resources and physical presses. All clocks, judgements and recorded
+  // input belong to the new attempt, including the first frame of its intro.
+  auto& game = context.game;
+  if (context.audio != nullptr) {
+    if (game.musicLoaded) context.audio->restartPaused();
+    else context.audio->stop();
+  }
+  if (context.renderer != nullptr) {
+    context.renderer->resetJudgementEffects(game.chart.get());
+    context.renderer->resetHudDisplay();
+  }
+  gCaptureFrameInput.reset();
+  GameRuntime next;
+  next.chart = std::move(game.chart);
+  next.playback = std::move(game.playback);
+  next.outputTicket = game.outputTicket;
+  next.musicLoaded = game.musicLoaded;
+  next.musicDurationSec = game.musicDurationSec;
+  game = std::move(next);
+  startAttempt(context);
 }
 
 void gameQuitToMenu(AppContext& context) {

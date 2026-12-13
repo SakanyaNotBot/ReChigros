@@ -172,6 +172,8 @@ struct GameRuntime {
   int lastCounts[4]{};
   bool hudVisible{true};
   bool debugOverlay{};
+  // Only an entirely manual, standard attempt can set a personal best.
+  bool eligibleForBest{};
   bool autoplay{};
   bool challenge{};
   bool practice{};

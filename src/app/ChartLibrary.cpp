@@ -553,8 +553,8 @@ std::string formatScore(int score) {
   return buffer;
 }
 
-std::string formatAccuracy(double accuracy) {
-  const int hundredths = static_cast<int>(std::lround(std::clamp(accuracy, 0.0, 1.0) * 10000.0));
+std::string formatAccuracy(double percent) {
+  const int hundredths = static_cast<int>(std::lround(std::clamp(percent, 0.0, 100.0) * 100.0));
   char buffer[32];
   std::snprintf(buffer, sizeof(buffer), "%d.%02d%%", hundredths / 100, hundredths % 100);
   return buffer;
