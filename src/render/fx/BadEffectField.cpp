@@ -4,6 +4,7 @@
 #include "rechigros/render/gl/Texture.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace rechigros::render::fx {
 
@@ -29,9 +30,10 @@ void BadEffectField::rescalePositions(float scaleX, float scaleY) noexcept {
 }
 
 void BadEffectField::spawn(double visualTimeSec, float x, float y, float width, float height,
-    float rotationDeg, float u0, float v0, float u1, float v1, const gl::Texture* texture) {
+    float rotationDeg, float u0, float v0, float u1, float v1, const gl::Texture* texture,
+    float shear) {
   if (texture == nullptr || !texture->valid()) return;
-  if (!(width > 0.0F) || !(height > 0.0F)) return;
+  if (!std::isfinite(width) || !std::isfinite(height) || width == 0.0F || height == 0.0F) return;
 
   // Keep the newest copies; drop the oldest when the pool is full.
   if (static_cast<int>(effects_.size()) >= MAX_EFFECTS) {
@@ -44,6 +46,7 @@ void BadEffectField::spawn(double visualTimeSec, float x, float y, float width, 
   effect.width = width;
   effect.height = height;
   effect.rotationDeg = rotationDeg;
+  effect.shear = shear;
   effect.u0 = u0;
   effect.v0 = v0;
   effect.u1 = u1;
@@ -73,9 +76,9 @@ void BadEffectField::draw(batch::SpriteBatch& out, const math::Mat4& projection,
       if (current != nullptr) out.flush(projection, *current, nullptr);
       current = effect.texture;
     }
-    out.addQuad(effect.x, effect.y, effect.width, effect.height, effect.rotationDeg, TINT_RED,
-        TINT_GREEN, TINT_BLUE, alpha, mirrorU ? effect.u1 : effect.u0, effect.v0,
-        mirrorU ? effect.u0 : effect.u1, effect.v1);
+    out.addQuadSheared(effect.x, effect.y, effect.width, effect.height, effect.rotationDeg,
+        effect.shear, TINT_RED, TINT_GREEN, TINT_BLUE, alpha, mirrorU ? effect.u1 : effect.u0,
+        effect.v0, mirrorU ? effect.u0 : effect.u1, effect.v1);
   }
   if (current != nullptr) out.flush(projection, *current, nullptr);
   (void)fallback;

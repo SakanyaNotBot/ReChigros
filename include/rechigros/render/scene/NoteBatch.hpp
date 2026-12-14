@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rechigros/game/JudgeLine.hpp"
 #include "rechigros/render/batch/SpriteBatch.hpp"
 #include "rechigros/render/math/Mat4.hpp"
 #include "rechigros/render/scene/LineFrame.hpp"
@@ -112,6 +113,18 @@ struct NoteHeadPose {
 };
 [[nodiscard]] NoteHeadPose noteHeadPose(const game::Note& note, const LineFrame& frame,
     const NotePassParams& params);
+
+// Signed local dimensions preserve flips. Shear is applied before rotation.
+struct NoteHeadGeometry {
+  float width{};
+  float height{};
+  float shear{};
+};
+
+// Sample the head at the judgement's line state, even when presentation is delayed.
+[[nodiscard]] NoteHeadGeometry noteHeadGeometry(const game::Note& note,
+    const game::JudgeLine::State& state, const NotePassParams& params, bool highlightVariant,
+    float textureWidth, float textureHeight);
 
 // Writes every note-head sprite of one texture bucket into the batch. Notes whose
 // type differs from `noteType`, or whose highlight variant differs from

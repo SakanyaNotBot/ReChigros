@@ -466,6 +466,8 @@ struct GameRenderer::Impl {
       const game::JudgementEngine* judgement, const scene::StageLayout& layout,
       const scene::RevealCameraState& reveal,
       int minZ = std::numeric_limits<int>::min(), int maxZ = std::numeric_limits<int>::max());
+  [[nodiscard]] scene::NotePassParams notePassParams(const scene::StageLayout& layout,
+      const RenderFrameInput& input, const game::Chart& chart) const;
   void drawNotePasses(const scene::StageLayout& layout, const RenderFrameInput& input,
       game::Chart* chart, const scene::RevealCameraState& reveal, int parts = 3);
   void drawBadEffects(const scene::StageLayout& layout, const RenderFrameInput& input,
@@ -1142,19 +1144,24 @@ void GameRenderer::Impl::drawLinePass(const RenderFrameInput& input, game::Chart
   batch.flush(projection, textures.white(), nullptr);
 }
 
-void GameRenderer::Impl::drawBadEffects(const scene::StageLayout& layout,
-    const RenderFrameInput& input, game::Chart* chart) {
-  if (chart == nullptr || lineFrames.size() != chart->judgeLineList.size()) return;
-
+scene::NotePassParams GameRenderer::Impl::notePassParams(const scene::StageLayout& layout,
+    const RenderFrameInput& input, const game::Chart& chart) const {
   scene::NotePassParams params;
   params.stageWidth = layout.stage.width;
   params.stageHeight = layout.stage.height;
   const float keyScale = input.keyScale > 0.0F ? input.keyScale : 1.0F;
-  // The native ClickBad keeps local scale 0.18 while CreateNote scales the note itself by
-  // noteScale * min(aspect/(16/9), 1); on narrow stages the copy is therefore relatively
-  // larger than the note. Its base is the 16:9 note width, not the shrunken one.
-  params.noteWidthBase = layout.stage.width * kNoteWidthBaseRatio * keyScale;
+  params.noteWidthBase = params.stageWidth * noteWidthRatio(params.stageWidth, params.stageHeight) * keyScale;
   params.noteWidthScale = noteWidthScale;
+  params.scrollSpeed = input.scrollSpeed;
+  params.officialFormat = chart.formatVersion > 0;
+  params.multiPressHighlight = input.multiPressHighlight;
+  return params;
+}
+
+void GameRenderer::Impl::drawBadEffects(const scene::StageLayout& layout,
+    const RenderFrameInput& input, game::Chart* chart) {
+  if (chart == nullptr || lineFrames.size() != chart->judgeLineList.size()) return;
+  const auto params = notePassParams(layout, input, *chart);
 
   // Fading copies of notes that were just judged bad. A note is spawned once, the first
   // frame it is seen judged, so a note never produces two copies.
@@ -1176,26 +1183,10 @@ void GameRenderer::Impl::drawBadEffects(const scene::StageLayout& layout,
     const auto& frame = lineFrames[static_cast<std::size_t>(lineIndex)];
     if (!frame.valid || judged.master == nullptr) return;
     const int type = std::clamp(judged.type, 0, 4);
-    // The official noteBad prefab keeps the normal note sheet even when the note itself
-    // uses the multi-press highlight variant.
-    int variant = 0;
-    gl::Texture* texture = noteHeads[type][0];
-    if (texture == nullptr) {
-      variant = 1;
-      texture = noteHeads[type][1];
-    }
+    // BAD uses the normal artwork when both variants are available.
+    const bool highlight = noteHeads[type][0] == nullptr;
+    gl::Texture* texture = noteHeads[type][highlight ? 1 : 0];
     if (texture == nullptr) return;
-    const float widthScale = params.widthScaleFor(type, variant == 1);
-    const float size = (!std::isfinite(judged.size) || judged.size == 0.0F) ? 1.0F : judged.size;
-    const float xScale =
-        (!std::isfinite(judged.xScale) || judged.xScale == 0.0F) ? 1.0F : judged.xScale;
-    const float baseWidth = params.noteWidthBase * size * widthScale;
-    const float noteWidth = baseWidth * xScale;
-    const float noteHeight =
-        (baseWidth / static_cast<float>(texture->width())) * static_cast<float>(texture->height());
-    // ClickBad is authored at local scale 0.18 while the note prefab is 0.22, and the
-    // native judge parents the copy without copying the note's scale.
-    constexpr float kBadEffectScale = 0.18F / 0.22F;
     const double judgedAt = std::isfinite(judged.judgeTimeSec) ? judged.judgeTimeSec : judged.sect;
     const float stageAspect = params.stageHeight > 1.0e-6F
         ? params.stageWidth / params.stageHeight : 16.0F / 9.0F;
@@ -1203,8 +1194,10 @@ void GameRenderer::Impl::drawBadEffects(const scene::StageLayout& layout,
     const auto pose = game::resolveNoteHeadEffectPose(judged, *judged.master, state, judgedAt,
         input.scrollSpeed, layout.stage.x, layout.stage.y, params.stageWidth, params.stageHeight);
     if (!pose.valid) return;
-    badEffects.spawn(input.visualTimeSec, pose.x, pose.y, noteWidth * kBadEffectScale,
-        noteHeight * kBadEffectScale, pose.rotationDeg, 0.0F, 0.0F, 1.0F, 1.0F, texture);
+    const auto geometry = scene::noteHeadGeometry(judged, state, params, highlight,
+        static_cast<float>(texture->width()), static_cast<float>(texture->height()));
+    badEffects.spawn(input.visualTimeSec, pose.x, pose.y, geometry.width, geometry.height,
+        pose.rotationDeg, 0.0F, 0.0F, 1.0F, 1.0F, texture, geometry.shear);
   };
   if (input.judgementEventsAuthoritative) {
     std::vector<std::size_t> indices;
@@ -1232,23 +1225,13 @@ void GameRenderer::Impl::drawNotePasses(const scene::StageLayout& layout,
   if (chart == nullptr || lineFrames.size() != chart->judgeLineList.size()) return;
   const auto projection = layout.stageProjection();
 
-  scene::NotePassParams params;
+  auto params = notePassParams(layout, input, *chart);
   params.chartTimeSec = input.chartTimeSec;
   params.presentedNotes = input.presentedNotes;
   params.visibilityIndex = &noteVisibility;
   params.chartGlobalBeat = chart->bpmTimeline != nullptr
       ? chart->bpmTimeline->secToBeat(input.chartTimeSec)
       : std::numeric_limits<double>::quiet_NaN();
-  params.stageWidth = layout.stage.width;
-  params.stageHeight = layout.stage.height;
-  // A non-positive key scale would collapse or invert the notes, so it falls back to 1.
-  const float keyScale = input.keyScale > 0.0F ? input.keyScale : 1.0F;
-  params.noteWidthBase =
-      layout.stage.width * noteWidthRatio(layout.stage.width, layout.stage.height) * keyScale;
-  params.noteWidthScale = noteWidthScale;
-  params.scrollSpeed = input.scrollSpeed;
-  params.officialFormat = chart->formatVersion > 0;
-  params.multiPressHighlight = input.multiPressHighlight;
   // Chart reveal draws the hidden notes that the authored chart keeps out of view.
   params.revealHiddenObjects = reveal.hiddenObjects;
   params.revealHiddenFloorAlpha = reveal.hiddenFloorAlpha;
@@ -2128,8 +2111,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       batch.setScissor(true, layout.stage.x, layout.stage.y,
           layout.stage.x + layout.stage.width, layout.stage.y + layout.stage.height);
     }
-    // The native ClickBad copies live on the Background sorting layer, under the judge line
-    // and under every note sprite, so they are submitted before the line pass.
+    // BAD copies sit behind the judge lines and live notes.
     if (!blockNotes) drawBadEffects(sceneLayout, input, chart);
     gl::logErrors("scene.badEffects");
     const bool interleaved = chart->rpeDialect == game::RpeDialect::Next && !input.transition.inIntro

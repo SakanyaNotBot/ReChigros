@@ -304,6 +304,7 @@ bool SpriteBatch::addQuadSelect(float centerX, float centerY, float width, float
   instance.blue = blue;
   instance.alpha = alpha;
   instance.textureSelect = textureSelect;
+  instance.shear = 0.0F;
   return true;
 }
 

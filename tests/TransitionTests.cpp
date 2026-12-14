@@ -870,6 +870,48 @@ int main() {
         "an active hold head keeps its speed-scaled y offset");
   }
 
+  // --- note dimensions at BAD judgement ---------------------------------------
+  {
+    using namespace rechigros::game;
+    JudgeLine line;
+    Note note;
+    note.master = &line;
+    note.type = NOTE_TAP;
+    note.size = 1.25F;
+    note.xScale = 0.8F;
+    NotePassParams params;
+    params.stageWidth = 1600.0F;
+    params.stageHeight = 900.0F;
+    params.noteWidthBase = 100.0F;
+    params.noteWidthScale[NOTE_TAP][1] = 1.2F;
+    JudgeLine::State state;
+    const auto head = [&](bool highlight = false) {
+      return noteHeadGeometry(note, state, params, highlight, 500.0F, 100.0F);
+    };
+    require(close(head().width, 100) && close(head().height, 25),
+        "a BAD copy uses the entire head and xScale only stretches its width");
+    require(close(head(true).width, 120) && close(head(true).height, 30),
+        "the canvas correction follows the selected texture variant");
+    line.noteScaleControls = {{0, 0.5F, 0}, {90, 1.5F, 0}};
+    note.yOffset = 0.1F;
+    params.officialFormat = true;
+    state.inclineSinr = 0.5F;
+    require(close(head().width, 131.25F) && close(head().height, 32.8125F),
+        "the judgement samples size control and incline from the same line state");
+    params.officialFormat = false;
+    line.rpeDialect = RpeDialect::Next;
+    note.xScale = -0.8F;
+    require(close(head().width, -150) && close(head().height, 37.5F),
+        "modern heads preserve signed width and their own scale control");
+    note.xScale = 0.0F;
+    require(head().width == 0.0F, "a collapsed RPE head has no BAD copy");
+    line.rpeDialect = RpeDialect::Auto;
+    note.size = 0.0F;
+    line.noteScaleControls = {{0, 0, 0}, {90, 0, 0}};
+    require(close(head().width, 100) && close(head().height, 20),
+        "plain heads treat zero scale values as unit scale");
+  }
+
   // --- bad effect lifetime ----------------------------------------------------
   {
     using rechigros::render::fx::BadEffectField;
@@ -1365,12 +1407,13 @@ int main() {
         0.49884492F * 0.5F + 1.6398785F * 0.125F
             + 0.6941143F * 0.5F - 1.0415096F * -0.125F, 1e-6),
         "particle size preserves both native tangents at the midpoint");
-    require(close(hitEffectFrameScale(0), 1.35F / 2.1758F * 0.87847755F, 1e-6),
-        "the first hit sprite uses its rect and the native scale chain");
-    require(close(hitEffectFrameScale(29), 1.35F / 2.1758F * 2.4784775F, 1e-6),
-        "the last hit sprite uses its own rect, not a constant fitted scale");
-    require(close(hitEffectFrameScale(-1), hitEffectFrameScale(0)), "frame scale clamps low");
-    require(close(hitEffectFrameScale(30), hitEffectFrameScale(29)), "frame scale clamps high");
+    const float canvasRatio = 256.0F / 100.0F * 1.35F / (9.89F * 0.22F);
+    require(close(hitEffectCanvasWidth(1.0F, 1.0F, 1.0F), canvasRatio, 1e-6F),
+        "a hit canvas spans the full atlas cell in note widths");
+    require(close(hitEffectCanvasWidth(158.0F, 1.0F, 0.95F), 158.0F * canvasRatio * 0.95F),
+        "the built-in hit scale applies once to the canvas");
+    require(close(hitEffectCanvasWidth(80.0F, 1.25F, 0.7F), 70.0F * canvasRatio),
+        "note width, sprite scale and skin scale multiply independently");
     const HitEffectSkin skin;
     require(close(skin.perfectGreen, 0.92704993F) && close(skin.perfectAlpha, 0.88235295F),
         "perfect sprite tint and alpha match the prefab");

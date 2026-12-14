@@ -70,6 +70,9 @@ void ClickEffectField::draw(game::Chart& chart, batch::SpriteBatch& out,
   auto& effects = chart.clickEffectsSorted;
   if (effects.empty() || !sheet.valid()) return;
 
+  const float effectSize = hitEffectCanvasWidth(noteWidth, style.spriteScale, style.sizeScale);
+  const float halfU = 0.5F / static_cast<float>(sheet.width());
+  const float halfV = 0.5F / static_cast<float>(sheet.height());
   const int frames = std::max(1, atlas.frames());
   const int columns = std::max(1, atlas.columns);
   const int rows = std::max(1, atlas.rows);
@@ -99,10 +102,6 @@ void ClickEffectField::draw(game::Chart& chart, batch::SpriteBatch& out,
     frame = std::clamp(frame, 0, frames - 1);
     const int column = frame % columns;
     const int row = frame / columns;
-    const float effectSize = noteWidth * style.spriteScale * style.sizeScale
-        * hitEffectFrameScale(static_cast<int>(std::floor(progress * 30.0F)));
-    const float halfU = 0.5F / static_cast<float>(sheet.width());
-    const float halfV = 0.5F / static_cast<float>(sheet.height());
     const float u0 = static_cast<float>(column) / static_cast<float>(columns) + halfU;
     const float u1 = static_cast<float>(column + 1) / static_cast<float>(columns) - halfU;
     const float v0 = static_cast<float>(row) / static_cast<float>(rows) + halfV;

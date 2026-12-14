@@ -5,26 +5,19 @@
 
 namespace rechigros::render::fx {
 
-// ScoreControl.Perfect/Good call set_localScale(noteScale * 1.35), which replaces the
-// prefab's 1.5 scale; 2.1758 is the note prefab width (9.89 * 0.22).
+// One unit of effect motion in note widths. The unit note spans 9.89 * 0.22.
 inline constexpr float kHitEffectPrefabToNoteWidth = 1.35F / 2.1758F;
 inline constexpr float kHitEffectParticleSize = 0.3F * kHitEffectPrefabToNoteWidth;
-inline constexpr std::array<float, 30> kHitEffectFrameWidths{{
-    87.847755F, 141.84775F, 179.84775F, 199.78885F, 211.84775F,
-    217.84775F, 221.84775F, 225.84775F, 227.84775F, 227.84775F,
-    229.84775F, 231.84775F, 231.7013F, 233.84775F, 233.7013F,
-    235.84775F, 235.7013F, 237.84775F, 237.84775F, 237.84775F,
-    239.84775F, 239.84775F, 241.84775F, 241.84775F, 243.84775F,
-    243.84775F, 245.84775F, 247.84775F, 247.84775F, 247.84775F,
-}};
+
+// Each cell represents a full 256 px square at 100 px per unit. Its transparent
+// margins animate the visible outline within a fixed canvas.
+[[nodiscard]] constexpr float hitEffectCanvasWidth(float noteWidth, float spriteScale,
+    float hitFxScale) noexcept {
+  return noteWidth * (256.0F / 100.0F * kHitEffectPrefabToNoteWidth) * spriteScale * hitFxScale;
+}
 
 [[nodiscard]] inline float hitEffectProgress(float value) noexcept {
   return std::clamp(value, 0.0F, 1.0F);
-}
-
-[[nodiscard]] inline float hitEffectFrameScale(int frame) noexcept {
-  return kHitEffectPrefabToNoteWidth * kHitEffectFrameWidths[static_cast<std::size_t>(
-      std::clamp(frame, 0, 29))] * 0.01F;
 }
 
 [[nodiscard]] inline float particleDragIntegral(float u) noexcept {

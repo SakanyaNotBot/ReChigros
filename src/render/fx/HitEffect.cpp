@@ -246,6 +246,7 @@ void HitEffectField::draw(batch::SpriteBatch& out, const math::Mat4& projection,
 
   // Spritesheet animation.
   out.begin();
+  const float effectSize = hitEffectCanvasWidth(noteWidth_, style_.spriteScale, style_.sizeScale);
   const float halfU = 0.5F / static_cast<float>(sheet.width());
   const float halfV = 0.5F / static_cast<float>(sheet.height());
   for (const auto& effect : effects_) {
@@ -257,8 +258,6 @@ void HitEffectField::draw(batch::SpriteBatch& out, const math::Mat4& projection,
     frame = std::clamp(frame, 0, frames - 1);
     const int column = frame % atlas_.columns;
     const int row = frame / atlas_.columns;
-    const float effectSize = noteWidth_ * style_.spriteScale * style_.sizeScale
-        * hitEffectFrameScale(static_cast<int>(std::floor(progress * 30.0F)));
 
     const float u0 = static_cast<float>(column) / static_cast<float>(atlas_.columns) + halfU;
     const float u1 =

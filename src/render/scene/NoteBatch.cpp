@@ -121,6 +121,44 @@ float evalControl(const game::JudgeLine& line, int type, float controlHeight) {
   return line.calcNoteControl(controlHeight, type, fallback);
 }
 
+struct HeadControls {
+  float scale{1.0F};
+  float incline{1.0F};
+  float shear{};
+};
+
+HeadControls headControls(const game::Note& note, const game::JudgeLine& line,
+    const NotePassParams& params, float stageAspect, float inclineSinr, float baseFpPx,
+    float controlHeight, const game::RpeNotePlacement& modern) {
+  if (line.rpeDialect == game::RpeDialect::Next) return {modern.sizeControl, 1.0F, modern.shear};
+  HeadControls controls;
+  controls.scale = evalControl(line, kControlScale, controlHeight);
+  const float skew = evalControl(line, kControlSkew, controlHeight);
+  if (params.officialFormat) {
+    const float sine = combineInclineSinr(inclineSinr, skew);
+    if (isFinite(sine)) {
+      controls.incline = game::calcInclineValue(sine, baseFpPx, note.yOffset * params.stageHeight,
+          stageAspect, params.stageHeight);
+    }
+  } else {
+    controls.shear = std::tan(note.positionX * 75.375F * skew * kPi / 180.0F);
+  }
+  return controls;
+}
+
+NoteHeadGeometry headGeometry(const game::Note& note, const game::JudgeLine& line,
+    const NotePassParams& params, bool highlightVariant, float textureWidth, float textureHeight,
+    const HeadControls& controls) {
+  const bool zeroIsDefault = line.rpeDialect == game::RpeDialect::Auto;
+  const auto scale = [zeroIsDefault](float value) {
+    return !isFinite(value) || (zeroIsDefault && value == 0.0F) ? 1.0F : value;
+  };
+  const float widthScale = params.widthScaleFor(note.type, highlightVariant && params.multiPressHighlight);
+  const float baseWidth = params.noteWidthBase * scale(note.size) * widthScale *
+      scale(controls.scale) * controls.incline;
+  return {baseWidth * scale(note.xScale), (baseWidth / textureWidth) * textureHeight, controls.shear};
+}
+
 struct LocalPlacement {
   float controlHeight{};
   float visualFp{};
@@ -364,6 +402,31 @@ NoteHeadPose noteHeadPose(const game::Note& note, const LineFrame& frame,
   return pose;
 }
 
+NoteHeadGeometry noteHeadGeometry(const game::Note& note, const game::JudgeLine::State& state,
+    const NotePassParams& params, bool highlightVariant, float textureWidth, float textureHeight) {
+  if (!note.master || !(textureWidth > 0.0F) || !(textureHeight > 0.0F) ||
+      !(params.stageHeight > 1.0e-6F)) return {};
+  const auto& line = *note.master;
+  const float aspect = params.stageWidth / params.stageHeight;
+  const double bpm = line.bpm > 0.0 ? line.bpm : 120.0;
+  const double beatScale = game::PGR_HEIGHT * (kBeatSeconds / bpm) * params.stageHeight;
+  const double speed = note.speed * params.scrollSpeed;
+  const float baseFpPx = static_cast<float>((note.floorPosition - state.floorPosition) * beatScale * speed);
+  game::RpeNotePlacement modern;
+  if (line.rpeDialect == game::RpeDialect::Next) {
+    modern = game::resolveRpeNotePlacement(note, line, state.floorPosition, bpm, params.scrollSpeed,
+        params.stageWidth, params.stageHeight, state.inclineRadians);
+  }
+  const float controlHeight = game::rpeControlHeightFromBasePx(baseFpPx, note.yOffset, speed,
+      aspect, params.stageHeight);
+  const float yControl = params.officialFormat || note.isHold
+      ? 1.0F : evalControl(line, kControlY, controlHeight);
+  const float baseFpWithControl = game::applyYControlScale(baseFpPx, yControl);
+  const auto controls = headControls(note, line, params, aspect, state.inclineSinr,
+      baseFpWithControl, controlHeight, modern);
+  return headGeometry(note, line, params, highlightVariant, textureWidth, textureHeight, controls);
+}
+
 void NoteVisibilityIndex::clear() noexcept {
   chart_ = nullptr;
   lines_.clear();
@@ -466,7 +529,6 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
     const bool hasNoteControls = !line.noteAlphaControls.empty() || !line.noteScaleControls.empty()
         || !line.noteXControls.empty() || !line.noteYControls.empty() || !line.noteSkewControls.empty();
     const bool nextDialect = line.rpeDialect == game::RpeDialect::Next;
-    const bool rpeDialect = line.rpeDialect != game::RpeDialect::Auto;
     // Parented modern notes scale their local space by max(W/1350, H/900), so the root-space
     // floor bound would mis-cull them; only the cheap block/fast cull is disabled for them.
     const bool parentedModern = nextDialect && line.father >= 0;
@@ -617,29 +679,11 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         continue;
       }
 
-      const float size = (!isFinite(note.size) || (!rpeDialect && note.size == 0.0F)) ? 1.0F : note.size;
-      const float xScale = (!isFinite(note.xScale) || (!rpeDialect && note.xScale == 0.0F)) ? 1.0F : note.xScale;
-      float scaleControl = nextDialect ? modern.sizeControl
-          : (hasNoteControls ? evalControl(line, kControlScale, controlHeight) : 1.0F);
-      if (!isFinite(scaleControl) || (!rpeDialect && scaleControl == 0.0F)) scaleControl = 1.0F;
-      // A zero horizontal scale hides the note in the RPE dialects; official/PEC/plain keep
-      // the historical zero-as-default fallback.
-      if (rpeDialect && (xScale == 0.0F || scaleControl == 0.0F)) continue;
-      const float skewControl = hasNoteControls ? evalControl(line, kControlSkew, controlHeight) : 0.0F;
-      const float inclineSinr = combineInclineSinr(frame.inclineSinr, skewControl);
-      float inclineValue = 1.0F;
-      if (!nextDialect && params.officialFormat && isFinite(inclineSinr)) {
-        inclineValue =
-            game::calcInclineValue(inclineSinr, baseFpWithControl, transYPx, stageAspect, params.stageHeight);
-      }
-
-      // A highlight texture carries a different canvas size, so its width ratio restores
-      // the note to the same drawn size as the normal variant.
-      const float widthScale = params.widthScaleFor(note.type, highlightVariant && params.multiPressHighlight);
-      const float baseWidth =
-          params.noteWidthBase * size * widthScale * scaleControl * inclineValue;
-      const float noteWidth = baseWidth * xScale;
-      const float noteHeight = (baseWidth / textureWidth) * textureHeight;
+      const auto controls = headControls(note, line, params, stageAspect, frame.inclineSinr,
+          baseFpWithControl, controlHeight, modern);
+      const auto geometry = headGeometry(note, line, params, highlightVariant, textureWidth,
+          textureHeight, controls);
+      if (geometry.width == 0.0F || geometry.height == 0.0F) continue;
 
       float offsetX = nextDialect ? modern.alongLinePx
           : static_cast<float>(note.positionX * game::PGR_WIDTH * params.stageWidth);
@@ -649,7 +693,7 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
         offsetX -= shift * visualFp * (above ? 1.0F : -1.0F);
       }
       const float xControl = hasNoteControls ? evalControl(line, kControlX, controlHeight) : 1.0F;
-      if (!nextDialect && params.officialFormat) offsetX *= inclineValue;
+      if (!nextDialect && params.officialFormat) offsetX *= controls.incline;
       if (!nextDialect && isFinite(xControl) && (xControl != 0.0F || !params.officialFormat)) offsetX *= xControl;
       const float noteAtX = frame.x + offsetX * frame.cosLine;
       const float noteAtY = frame.y + offsetX * frame.sinLine;
@@ -661,17 +705,14 @@ void buildHeadBatch(batch::SpriteBatch& out, const std::vector<LineFrame>& frame
       const float headX = noteAtX + visualFp * dirX;
       const float headY = noteAtY + visualFp * dirY;
       const float drawRotation = frame.rotateDeg + (above ? 0.0F : 180.0F);
-      const float shear = nextDialect ? modern.shear
-          : (params.officialFormat
-              ? 0.0F : std::tan(note.positionX * 75.375F * skewControl * kPi / 180.0F));
       if (!isNoteRectInArea(headX, headY,
-              std::abs(noteWidth) + std::abs(noteHeight * shear), std::abs(noteHeight),
-              cullCosAbs, cullSinAbs, params.cullBounds)) {
+              std::abs(geometry.width) + std::abs(geometry.height * geometry.shear),
+              std::abs(geometry.height), cullCosAbs, cullSinAbs, params.cullBounds)) {
         continue;
       }
       float u0 = params.flipU ? 1.0F : 0.0F;
       const float u1 = params.flipU ? 0.0F : 1.0F;
-      out.addQuadSheared(headX, headY, noteWidth, noteHeight, drawRotation, shear,
+      out.addQuadSheared(headX, headY, geometry.width, geometry.height, drawRotation, geometry.shear,
           tintComponent(note.hasTint, note.tintR), tintComponent(note.hasTint, note.tintG),
           tintComponent(note.hasTint, note.tintB), noteAlpha, u0, 0.0F, u1, 1.0F);
     }

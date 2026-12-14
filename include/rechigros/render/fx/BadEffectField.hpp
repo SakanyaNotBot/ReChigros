@@ -9,13 +9,8 @@ namespace rechigros::render::gl { class Texture; }
 
 namespace rechigros::render::fx {
 
-// The fading copy of a note head that appears when a note is judged bad.
-//
-// A bad note leaves a copy behind at the position and rotation it had when it was judged,
-// tinted dark red, and fades out over 25 frames at 60 Hz. The native ClickBad prefab is
-// authored at local scale 0.18 against the 0.22 note prefab, and the judge does not copy
-// the note's scale, so on the 16:9 stage the copy is 9/11 of the note size.
-// Misses do not produce one: only a bad judgement does.
+// A BAD copy keeps the note head's pose and full drawing dimensions at judgement.
+// Its dark red tint fades over 25 frames at 60 Hz on the visual clock.
 class BadEffectField final {
 public:
   // How long one copy lives, in visual seconds.
@@ -34,7 +29,8 @@ public:
   void rescalePositions(float scaleX, float scaleY) noexcept;
   // Records one copy. `visualTimeSec` is the clock the fade runs on.
   void spawn(double visualTimeSec, float x, float y, float width, float height,
-      float rotationDeg, float u0, float v0, float u1, float v1, const gl::Texture* texture);
+      float rotationDeg, float u0, float v0, float u1, float v1, const gl::Texture* texture,
+      float shear = 0.0F);
 
   // Drops expired copies, then draws the rest, flushing once per texture change.
   // `mirrorU` swaps the horizontal UVs so a mirrored play field keeps the note artwork
@@ -52,6 +48,7 @@ private:
     float width{};
     float height{};
     float rotationDeg{};
+    float shear{};
     float u0{};
     float v0{};
     float u1{1.0F};

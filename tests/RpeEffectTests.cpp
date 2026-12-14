@@ -1,3 +1,7 @@
+#include "rechigros/game/Chart.hpp"
+#include "rechigros/render/batch/SpriteBatch.hpp"
+#include "rechigros/render/fx/BadEffectField.hpp"
+#include "rechigros/render/fx/ClickEffectField.hpp"
 #include "rechigros/render/fx/RpeNoisePass.hpp"
 #include "rechigros/render/fx/PrprChain.hpp"
 #include "rechigros/render/fx/FullscreenPass.hpp"
@@ -152,6 +156,80 @@ void lightKernelTests(const std::string& source) {
   require(glGetError() == GL_NO_ERROR, "light regression leaves no GL error");
 }
 
+void hitCanvasTests() {
+  using namespace rechigros;
+  using namespace rechigros::render;
+  // One opaque texel per cell makes the canvas edges and the selected frame observable.
+  std::array<std::uint8_t, 5 * 6 * 4> pixels{};
+  for (int frame = 0; frame < 30; ++frame) {
+    pixels[frame * 4] = static_cast<std::uint8_t>(8 * (frame + 1));
+    pixels[frame * 4 + 3] = 255;
+  }
+  gl::Texture sheet;
+  gl::Framebuffer target;
+  require(sheet.uploadRgba(5, 6, pixels.data()) && target.resize(64, 64),
+      "hit atlas and canvas allocate");
+  target.bind();
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+  glClearColor(0, 0, 0, 0);
+  const auto projection = math::Mat4::orthoTopLeft(64, 64);
+  batch::SpriteBatch batch;
+  game::Chart chart;
+  game::JudgeLine line;
+  line.eventLayers.emplace_back();
+  game::Note note;
+  note.master = &line;
+  note.judgeResult = 1;
+  chart.allNotesSorted.push_back(&note);
+  std::mt19937 random(7);
+  chart.clickEffectsSorted.emplace_back(&note, 0.0, random);
+  fx::HitEffectField manual;
+  fx::ClickEffectField autoplay;
+  manual.setAtlas({5, 6});
+  manual.setStyle({1.25F, 0.6F, 0.5F, false, false, false});
+  fx::HitEffectSkin skin;
+  skin.perfectAlpha = skin.goodAlpha = 1.0F;
+  manual.setSkin(skin);
+  manual.update(chart, {}, 0, 0, 64, 64, 20);
+  autoplay.advance(chart, 0, 0, 0.5);
+
+  // The BAD and the first hit sprite reuse slot zero in consecutive batches.
+  fx::BadEffectField bad;
+  bad.spawn(0, 32, 32, 24, 16, 0, 0, 0, 1, 1, &sheet, 0.5F);
+  glClear(GL_COLOR_BUFFER_BIT);
+  batch.begin();
+  bad.draw(batch, projection, 0, sheet);
+  // At screen y = 38.5 the left edge is x = 20 + 0.5 * 6.5 = 23.25.
+  std::array<std::uint8_t, 2 * 4> edge{};
+  glReadPixels(22, 25, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, edge.data());
+  require(edge[3] == 0 && edge[7] == 255, "BAD keeps its explicit shear");
+
+  // 20 * (2.56 * 1.35 / 2.1758) * 1.25 * 0.6 covers 24 centred pixel columns and rows.
+  for (int frame = 0; frame < 30; ++frame) {
+    const double age = (frame + 0.5) / 60.0;
+    for (bool automatic : {false, true}) {
+      glClear(GL_COLOR_BUFFER_BIT);
+      if (automatic) {
+        autoplay.draw(chart, batch, projection, sheet, sheet, age, age, 0, 0, 64, 64, 20,
+            manual.atlas(), manual.style(), skin, false);
+      } else {
+        manual.draw(batch, projection, sheet, sheet, age);
+      }
+      std::array<std::uint8_t, 64 * 64 * 4> actual{};
+      glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+      for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+        const bool inside = x >= 20 && x < 44 && y >= 20 && y < 44;
+        const int at = (y * 64 + x) * 4;
+        require(actual[at + 3] == (inside ? 255 : 0) &&
+            std::abs(actual[at] - (inside ? pixels[frame * 4] : 0)) <= 1,
+            "manual Good and autoplay Perfect select each cell on the same fixed canvas");
+      }
+    }
+  }
+  require(glGetError() == GL_NO_ERROR, "hit canvas draws leave no GL error");
+}
+
 int glTests(const std::string& lightSource = {}) {
   using namespace rechigros::render;
   if (!SDL_Init(SDL_INIT_VIDEO)) { std::cerr << SDL_GetError() << '\n'; return 77; }
@@ -256,6 +334,7 @@ int glTests(const std::string& lightSource = {}) {
           "the actual shader receives rect-sized physical screenSize and origin-relative fragment coordinates");
     }
     rpeNoiseIntegrationTests();
+    hitCanvasTests();
     if (!lightSource.empty()) lightKernelTests(lightSource);
   }
   SDL_GL_DestroyContext(context);
