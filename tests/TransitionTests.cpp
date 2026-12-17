@@ -733,6 +733,8 @@ int main() {
     require(close(revealLineAlpha(0.0F,true,false,0.20F),0.0F),
         "hidden line stays transparent without reveal");
 
+    require(close(LINE_WIDTH_EDITOR, LINE_WIDTH_OFFICIAL),
+        "RPE and PhiEdit plain lines use the official default stroke width");
     LineFrame line;
     line.x = layout.stage.right();
     line.y = layout.centerY();

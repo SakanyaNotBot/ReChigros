@@ -3,6 +3,7 @@
 #include "rechigros/audio/Decoder.hpp"
 #include "rechigros/audio/Mixer.hpp"
 #include "rechigros/audio/MusicBlock.hpp"
+#include "rechigros/audio/OutputAnchorState.hpp"
 #include "rechigros/audio/OutputClockSnapshot.hpp"
 #include "rechigros/audio/PlaybackSeek.hpp"
 #include "rechigros/audio/PlaybackTimeline.hpp"
@@ -543,6 +544,56 @@ void testOutputClockSnapshot() {
   const auto newSeek = seek.read();
   require(newSeek.generation == oldSeek.generation + 1 && newSeek.seconds == 2.125 && effects == 2,
       "a seek invalidates pending effects and publishes a new position in rate-independent seconds");
+}
+
+void testOutputAnchorState() {
+  using rechigros::audio::OutputAnchorState;
+
+  OutputAnchorState anchor;
+  const auto first = anchor.begin();
+  require(first != 0, "a new output instance has a nonzero token");
+  require(!anchor.ready(first) && !anchor.lost(first),
+      "a started instance is not ready before its first callback");
+  anchor.pulled(first);
+  require(anchor.ready(first) && !anchor.lost(first),
+      "the first callback marks the instance ready");
+  anchor.failed(first);
+  require(!anchor.ready(first) && anchor.lost(first),
+      "a reported error overrides a ready instance");
+
+  const auto second = anchor.begin();
+  anchor.failed(second);
+  anchor.pulled(second);
+  require(!anchor.ready(second) && anchor.lost(second),
+      "a callback after failure cannot make the instance ready again");
+
+  const auto third = anchor.begin();
+  anchor.pulled(second);
+  anchor.failed(second);
+  require(!anchor.ready(third) && !anchor.lost(third),
+      "old-token callbacks and errors cannot contaminate a replacement stream");
+  anchor.pulled(third);
+  require(anchor.ready(third) && !anchor.lost(third),
+      "the replacement stream still becomes ready from its own callback");
+
+  const auto retired = anchor.begin();
+  anchor.pulled(retired);
+  anchor.retire();
+  require(!anchor.ready(retired) && !anchor.lost(retired),
+      "a retired instance is neither ready nor failed");
+  anchor.pulled(retired);
+  anchor.failed(retired);
+  require(!anchor.ready(retired) && !anchor.lost(retired),
+      "late callbacks after retirement have no effect");
+
+  const auto next = anchor.begin();
+  anchor.pulled(retired);
+  anchor.failed(retired);
+  require(!anchor.ready(next) && !anchor.lost(next),
+      "a retired token cannot be reported into the next stream");
+  anchor.pulled(next);
+  require(anchor.ready(next) && !anchor.lost(next),
+      "the next stream waits for its own first callback");
 }
 
 void testEffectContinuity() {
@@ -1210,6 +1261,7 @@ int main() {
   testLoopWrap();
   testPlaybackTimeline();
   testOutputClockSnapshot();
+  testOutputAnchorState();
   testEffectContinuity();
   testScheduledEffects();
   testOutputTiming();

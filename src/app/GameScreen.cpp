@@ -2242,7 +2242,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
     game.visualTimeSec += delta;
     if (context.audio != nullptr && game.musicLoaded) {
       const auto position = context.audio->playbackPosition();
-      game.presentationPlayheadSec = position.audibleSec;
+      game.presentationPlayheadSec = position.generatedSec;
       game.audioOutputDelaySec = position.outputDelaySec;
       game.audioDeviceClock = position.deviceClock;
     }
@@ -2267,7 +2267,7 @@ void gameUpdate(AppContext& context, float frameDeltaSec) {
     if (context.audio->isPlaying()) {
       const auto position = context.audio->playbackPosition();
       game.playheadSec = position.generatedSec;
-      game.presentationPlayheadSec = position.audibleSec;
+      game.presentationPlayheadSec = position.generatedSec;
       game.audioOutputDelaySec = position.outputDelaySec;
       game.audioDeviceClock = position.deviceClock;
     } else {
@@ -2367,9 +2367,9 @@ void gameRender(AppContext& context) {
   auto& game = context.game;
   if (!game.loaded || !game.chart || context.renderer == nullptr) return;
   render::RenderFrameInput input;
-  // The play field is drawn from the smoothed clock, which hides the audio callback's reporting
-  // interval. Judgement already ran this frame against the unsmoothed playhead, so a note's drawn
-  // position never changes when it will be judged.
+  // The play field is drawn from the smoothed generated callback clock, which hides the audio
+  // callback's reporting interval. Judgement already ran this frame against the same timeline, so
+  // a note's drawn position never changes when it will be judged.
   input.chartTimeSec = game.musicLoaded
       ? game.smoothedPlayheadSec - game.chartOffsetSec - game.userOffsetSec
       : game.chartTimeSec;

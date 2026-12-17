@@ -17,7 +17,8 @@ namespace rechigros::render::scene {
 inline constexpr float LINE_WIDTH_OFFICIAL = 0.0075F;
 inline constexpr float LINE_LENGTH_OFFICIAL = 2.88F;
 inline constexpr float LINE_LENGTH_EDITOR = 4000.0F / 1350.0F / 2.0F;
-inline constexpr float LINE_WIDTH_EDITOR = 1.0F / 180.0F;
+// RPE and PhiEdit plain lines use the same default stroke as official charts.
+inline constexpr float LINE_WIDTH_EDITOR = LINE_WIDTH_OFFICIAL;
 
 // Colour and alpha assigned to plain judge lines; the AP/FC indicator reuses it.
 struct LineTint {

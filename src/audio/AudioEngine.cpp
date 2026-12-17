@@ -5,6 +5,7 @@
 #include "rechigros/audio/Mixer.hpp"
 #include "rechigros/audio/MusicBlock.hpp"
 #include "rechigros/audio/OutputClockSnapshot.hpp"
+#include "rechigros/audio/OutputAnchorState.hpp"
 #include "rechigros/audio/PlaybackSeek.hpp"
 #include "rechigros/audio/PlaybackTimeline.hpp"
 #include "rechigros/audio/ScheduledEffects.hpp"
@@ -101,6 +102,7 @@ struct AaudioShape {
   std::int32_t sharingMode{-1};
   std::int32_t performanceMode{-1};
   std::int32_t callbackFrames{-1};
+  std::int32_t spatializationBehavior{-1};
   std::int32_t deviceId{};
 };
 
@@ -128,10 +130,13 @@ AaudioShape queryAaudioShape(const ma_device& device) noexcept {
   }
   const auto getId = reinterpret_cast<GetInt32>(dlsym(library, "AAudioStream_getDeviceId"));
   const auto getCallback = reinterpret_cast<GetInt32>(dlsym(library, "AAudioStream_getFramesPerDataCallback"));
+  const auto getSpatialization = reinterpret_cast<GetInt32>(
+      dlsym(library, "AAudioStream_getSpatializationBehavior"));
   if (getId != nullptr) shape.deviceId = getId(native);
   if (getSharing != nullptr) shape.sharingMode = getSharing(native);
   if (getPerformance != nullptr) shape.performanceMode = getPerformance(native);
   if (getCallback != nullptr) shape.callbackFrames = getCallback(native);
+  if (getSpatialization != nullptr) shape.spatializationBehavior = getSpatialization(native);
   dlclose(library);
   return shape;
 }
@@ -200,7 +205,7 @@ struct AudioEngine::Impl final {
   // -- device lifecycle ------------------------------------------------
 
 #if defined(__ANDROID__)
-  bool openAndroidOutput(ma_device_config& config, std::uint64_t revision) {
+  bool openAndroidOutput(ma_device_config& config, std::uint64_t revision, bool allowAaudio) {
     const auto current = [&] {
       return !revision || (!suspended_.load(std::memory_order_acquire)
           && outputRequests_.current().revision == revision);
@@ -209,9 +214,18 @@ struct AudioEngine::Impl final {
       if (!current()) return false;
       config.playback.format = format;
       config.dataCallback = format == ma_format_s16 ? &Impl::integerDataCallback : &Impl::dataCallback;
-      return ma_device_init_ex(&backend, 1, nullptr, &config, &device_) == MA_SUCCESS;
+      if (ma_context_init(&backend, 1, nullptr, &context_) != MA_SUCCESS) return false;
+      configureDeviceOutput(context_);
+      if (current() && ma_device_init(&context_, &config, &device_) == MA_SUCCESS) {
+        contextOpen_ = true;
+        return true;
+      }
+      ma_context_uninit(&context_);
+      return false;
     };
-    if (open(ma_backend_aaudio, ma_format_f32) || open(ma_backend_aaudio, ma_format_s16)) return true;
+    if (allowAaudio
+        && (open(ma_backend_aaudio, ma_format_f32) || open(ma_backend_aaudio, ma_format_s16))) return true;
+    if (allowAaudio) closeAndroidAnchor();
     if (!current()) return false;
 
     // OpenSL requires a period before it can create its two-entry queue.
@@ -221,8 +235,13 @@ struct AudioEngine::Impl final {
     return open(ma_backend_opensl, ma_format_s16);
   }
 
-  /// The AAudio entry points the anchor stream needs, resolved at run time so the build does
-  /// not have to link the library.
+  struct AnchorCallbacks {
+    OutputAnchorState& state;
+    std::atomic<bool>& ready;
+    std::uint64_t instance;
+  };
+
+  /// Resolved at run time because the minimum API level predates AAudio.
   struct AaudioApi {
     void* library{};
     bool loaded{};
@@ -235,6 +254,7 @@ struct AudioEngine::Impl final {
     void (*setChannelCount)(AAudioStreamBuilder*, std::int32_t){};
     void (*setFormat)(AAudioStreamBuilder*, aaudio_format_t){};
     void (*setDataCallback)(AAudioStreamBuilder*, AAudioStream_dataCallback, void*){};
+    void (*setErrorCallback)(AAudioStreamBuilder*, AAudioStream_errorCallback, void*){};
     aaudio_result_t (*openStream)(AAudioStreamBuilder*, AAudioStream**){};
     aaudio_result_t (*start)(AAudioStream*){};
     aaudio_result_t (*requestStop)(AAudioStream*){};
@@ -243,6 +263,7 @@ struct AudioEngine::Impl final {
     std::int32_t (*getPerformanceMode)(AAudioStream*){};
     std::int32_t (*getSharingMode)(AAudioStream*){};
     std::int32_t (*getFramesPerBurst)(AAudioStream*){};
+    aaudio_stream_state_t (*getState)(AAudioStream*){};
   };
 
   bool loadAaudio() {
@@ -265,11 +286,10 @@ struct AudioEngine::Impl final {
     bind("AAudioStreamBuilder_delete", aaudio_.deleteBuilder);
     bind("AAudioStreamBuilder_setSharingMode", aaudio_.setSharingMode);
     bind("AAudioStreamBuilder_setPerformanceMode", aaudio_.setPerformanceMode);
-    bind("AAudioStreamBuilder_setUsage", aaudio_.setUsage);
-    bind("AAudioStreamBuilder_setContentType", aaudio_.setContentType);
     bind("AAudioStreamBuilder_setChannelCount", aaudio_.setChannelCount);
     bind("AAudioStreamBuilder_setFormat", aaudio_.setFormat);
     bind("AAudioStreamBuilder_setDataCallback", aaudio_.setDataCallback);
+    bind("AAudioStreamBuilder_setErrorCallback", aaudio_.setErrorCallback);
     bind("AAudioStreamBuilder_openStream", aaudio_.openStream);
     bind("AAudioStream_requestStart", aaudio_.start);
     bind("AAudioStream_requestStop", aaudio_.requestStop);
@@ -278,8 +298,15 @@ struct AudioEngine::Impl final {
     bind("AAudioStream_getPerformanceMode", aaudio_.getPerformanceMode);
     bind("AAudioStream_getSharingMode", aaudio_.getSharingMode);
     bind("AAudioStream_getFramesPerBurst", aaudio_.getFramesPerBurst);
+    bind("AAudioStream_getState", aaudio_.getState);
+    // Usage and content type setters were added in API 28.
+    aaudio_.setUsage = reinterpret_cast<decltype(aaudio_.setUsage)>(
+        dlsym(library, "AAudioStreamBuilder_setUsage"));
+    aaudio_.setContentType = reinterpret_cast<decltype(aaudio_.setContentType)>(
+        dlsym(library, "AAudioStreamBuilder_setContentType"));
     if (!complete) {
       dlclose(library);
+      aaudio_ = {};
       return false;
     }
     aaudio_.library = library;
@@ -287,64 +314,94 @@ struct AudioEngine::Impl final {
     return true;
   }
 
-  /// A silent power-saving stream that stays open beside the game stream. A device-wide
-  /// processing chain anchors to the output it was attached to when it was created, and a
-  /// software chain on the primary output takes the low-latency path away from every stream
-  /// created on that output afterwards. A power-saving request lands on the deep-buffer output,
-  /// so a client opened there first keeps such a chain off the primary output and the game
-  /// stream created after it can still be granted the low-latency path.
+  // The power-saving output holds device-wide processing before the interactive stream opens.
   bool openAndroidAnchor() {
-    if (anchorStream_ != nullptr) return true;
-    if (!loadAaudio()) {
-      logAudio("[audio] anchor unavailable: libaaudio entry points missing\n");
-      return false;
-    }
+    if (anchorStream_ != nullptr && !androidAnchorLost()) return true;
+    if (anchorStream_ != nullptr) closeAndroidAnchor();
+    if (!loadAaudio()) return false;
+    const auto revision = outputRequests_.current().revision;
+    const auto current = [&] {
+      return !suspended_.load(std::memory_order_acquire)
+          && outputRequests_.current().revision == revision;
+    };
+    if (!current()) return false;
     AAudioStreamBuilder* builder = nullptr;
     if (aaudio_.createBuilder(&builder) != AAUDIO_OK || builder == nullptr) {
       logAudio("[audio] anchor builder failed\n");
       return false;
     }
-    aaudio_.setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    anchorCallbacks_ = std::make_unique<AnchorCallbacks>(
+        AnchorCallbacks{anchorState_, anchorReady_, anchorState_.begin()});
+    aaudio_.setSharingMode(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
     aaudio_.setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_POWER_SAVING);
-    aaudio_.setUsage(builder, AAUDIO_USAGE_GAME);
-    aaudio_.setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+    if (aaudio_.setUsage) aaudio_.setUsage(builder, AAUDIO_USAGE_GAME);
+    if (aaudio_.setContentType) aaudio_.setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
     aaudio_.setChannelCount(builder, static_cast<std::int32_t>(kOutputChannels));
     aaudio_.setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-    aaudio_.setDataCallback(builder, &Impl::anchorCallback, nullptr);
-    AAudioStream* stream = nullptr;
-    const aaudio_result_t opened = aaudio_.openStream(builder, &stream);
+    aaudio_.setDataCallback(builder, &Impl::anchorCallback, anchorCallbacks_.get());
+    aaudio_.setErrorCallback(builder, &Impl::anchorErrorCallback, anchorCallbacks_.get());
+    const auto opened = aaudio_.openStream(builder, &anchorStream_);
     aaudio_.deleteBuilder(builder);
-    if (opened != AAUDIO_OK || stream == nullptr) {
+    if (opened != AAUDIO_OK || anchorStream_ == nullptr) {
       logAudio("[audio] anchor open failed: %d\n", static_cast<int>(opened));
+      closeAndroidAnchor();
       return false;
     }
-    const aaudio_result_t started = aaudio_.start(stream);
-    if (started != AAUDIO_OK) {
-      logAudio("[audio] anchor start failed: %d\n", static_cast<int>(started));
-      aaudio_.close(stream);
-      return false;
+    const auto started = aaudio_.start(anchorStream_);
+    const auto state = aaudio_.getState(anchorStream_);
+    if (started == AAUDIO_OK && current() && !anchorState_.lost(anchorCallbacks_->instance)
+        && state != AAUDIO_STREAM_STATE_DISCONNECTED && state != AAUDIO_STREAM_STATE_CLOSED) {
+      anchorReady_.store(true, std::memory_order_release);
+      anchorDeviceId_ = aaudio_.getDeviceId(anchorStream_);
+      logAudio("[audio] anchor start requested state=%d route=%d performance=%d sharing=%s burst=%d\n",
+          static_cast<int>(state), anchorDeviceId_, aaudio_.getPerformanceMode(anchorStream_),
+          aaudioSharingModeName(aaudio_.getSharingMode(anchorStream_)),
+          aaudio_.getFramesPerBurst(anchorStream_));
+      return true;
     }
-    anchorStream_ = stream;
-    logAudio("[audio] anchor route=%d performance=%d sharing=%s burst=%d\n",
-        aaudio_.getDeviceId(stream), aaudio_.getPerformanceMode(stream),
-        aaudioSharingModeName(aaudio_.getSharingMode(stream)), aaudio_.getFramesPerBurst(stream));
-    return true;
+    logAudio("[audio] anchor start rejected: start=%d state=%d cancelled=%d\n",
+        static_cast<int>(started), static_cast<int>(state), !current());
+    closeAndroidAnchor();
+    return false;
+  }
+
+  bool androidAnchorLost() const {
+    if (anchorStream_ == nullptr) return false;
+    const auto route = aaudio_.getDeviceId(anchorStream_);
+    const auto state = aaudio_.getState(anchorStream_);
+    const auto gameRoute = outputDeviceId_.load(std::memory_order_acquire);
+    return anchorState_.lost(anchorCallbacks_->instance)
+        || state == AAUDIO_STREAM_STATE_DISCONNECTED || state == AAUDIO_STREAM_STATE_CLOSED
+        || (anchorDeviceId_ > 0 && route > 0 && route != anchorDeviceId_)
+        || (outputUsesAaudio_.load(std::memory_order_acquire) && anchorDeviceId_ > 0
+            && gameRoute > 0 && gameRoute != anchorDeviceId_);
   }
 
   void closeAndroidAnchor() {
-    if (anchorStream_ == nullptr) return;
-    AAudioStream* stream = anchorStream_;
-    anchorStream_ = nullptr;
-    aaudio_.requestStop(stream);
-    aaudio_.close(stream);
+    anchorReady_.store(false, std::memory_order_release);
+    anchorState_.retire();
+    if (auto* stream = std::exchange(anchorStream_, nullptr)) {
+      aaudio_.requestStop(stream);
+      aaudio_.close(stream);
+    }
+    anchorCallbacks_.reset();
+    anchorDeviceId_ = 0;
   }
 
-  static std::int32_t anchorCallback(AAudioStream*, void*, void* audioData, std::int32_t frameCount) {
+  static std::int32_t anchorCallback(AAudioStream*, void* user, void* audioData, std::int32_t frameCount) {
     if (audioData != nullptr && frameCount > 0) {
       std::memset(audioData, 0,
           static_cast<std::size_t>(frameCount) * kOutputChannels * sizeof(float));
+      auto& callback = *static_cast<AnchorCallbacks*>(user);
+      callback.state.pulled(callback.instance);
     }
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
+  }
+
+  static void anchorErrorCallback(AAudioStream*, void* user, aaudio_result_t) {
+      auto& callback = *static_cast<AnchorCallbacks*>(user);
+      callback.ready.store(false, std::memory_order_release);
+      callback.state.failed(callback.instance);
   }
 
 #endif
@@ -371,7 +428,7 @@ struct AudioEngine::Impl final {
     // One stream for both music and chords, always asking for low-latency delivery.
     const bool interactive = work.liveHits;
     deviceLiveHits_ = interactive;
-    config.playback.shareMode = ma_share_mode_shared;
+    config.playback.shareMode = ma_share_mode_exclusive;
     config.performanceProfile = ma_performance_profile_low_latency;
     config.aaudio.allowSetBufferCapacity = MA_FALSE;
     config.aaudio.noAutoStartAfterReroute = MA_TRUE;
@@ -394,8 +451,11 @@ struct AudioEngine::Impl final {
 #if defined(__ANDROID__)
     // The anchor has to exist before the game stream is created: the low-latency path is only
     // granted to a stream created on an output that no software device chain is attached to.
-    openAndroidAnchor();
-    if (!openAndroidOutput(config, work.revision)) return false;
+    const bool anchorReady = openAndroidAnchor();
+    if (!anchorReady) {
+      logAudio("[audio] low-latency AAudio output unavailable without a ready anchor; trying OpenSL\n");
+    }
+    if (!openAndroidOutput(config, work.revision, anchorReady)) return false;
     StreamAccess stream(device_);
     if (!stream) {
       ma_device_uninit(&device_);
@@ -444,8 +504,42 @@ struct AudioEngine::Impl final {
     if (ma_device_init(&context_, &config, &device_) != MA_SUCCESS) return false;
 #endif
 
+#if defined(__ANDROID__)
+    if (device_.pContext->backend == ma_backend_aaudio && anchorReady) {
+      const auto shape = queryAaudioShape(device_);
+      if (anchorDeviceId_ > 0 && shape.deviceId > 0 && shape.deviceId != anchorDeviceId_) {
+        logAudio("[audio] anchor/game route mismatch anchor=%d game=%d\n",
+            anchorDeviceId_, shape.deviceId);
+        ma_device_uninit(&device_);
+        if (contextOpen_) {
+          ma_context_uninit(&context_);
+          contextOpen_ = false;
+        }
+        closeAndroidAnchor();
+        return false;
+      }
+    }
+#endif
+
     deviceInitialized_ = true;
+    outputBackend_.store(static_cast<int>(device_.pContext->backend), std::memory_order_release);
     deviceClock_.open(device_, primaryPeriod);
+#if defined(__ANDROID__)
+    if (device_.pContext->backend == ma_backend_aaudio) {
+      const auto shape = queryAaudioShape(device_);
+      outputUsesAaudio_.store(true, std::memory_order_release);
+      outputDeviceId_.store(shape.deviceId, std::memory_order_release);
+      outputSharingMode_.store(shape.sharingMode, std::memory_order_release);
+      outputPerformanceMode_.store(shape.performanceMode, std::memory_order_release);
+      outputSpatialization_.store(shape.spatializationBehavior, std::memory_order_release);
+    } else {
+      outputUsesAaudio_.store(false, std::memory_order_release);
+      outputDeviceId_.store(0, std::memory_order_release);
+      outputSharingMode_.store(-1, std::memory_order_release);
+      outputPerformanceMode_.store(-1, std::memory_order_release);
+      outputSpatialization_.store(-1, std::memory_order_release);
+    }
+#endif
     {
       std::lock_guard<std::mutex> state{stateMutex_};
       const auto newRate = device_.sampleRate != 0 ? device_.sampleRate : 48000U;
@@ -463,7 +557,7 @@ struct AudioEngine::Impl final {
           period = shape.callbackFrames > 0 ? static_cast<ma_uint32>(shape.callbackFrames) : shape.burst;
           if (nativeFrames > 0.0) periods = static_cast<ma_uint32>(std::ceil(nativeFrames / period));
         }
-        logAudio("[audio] request=shared/%s selected route=%d performance=%d sharing=%s stream_burst=%u callback=%d primary_period=%d active=%.0f frames (%.2f ms at %u Hz)\n",
+        logAudio("[audio] request=exclusive/%s selected route=%d performance=%d sharing=%s stream_burst=%u callback=%d primary_period=%d active=%.0f frames (%.2f ms at %u Hz)\n",
             interactive ? "interactive" : "default",
             shape.deviceId, shape.performanceMode, aaudioSharingModeName(shape.sharingMode),
             shape.burst, shape.callbackFrames, primaryPeriod, nativeFrames, workingFrames * 1000.0 / newRate, newRate);
@@ -499,10 +593,16 @@ struct AudioEngine::Impl final {
     deviceOpen_.store(false, std::memory_order_release);
     if (deviceInitialized_) {
       deviceInitialized_ = false;
+      outputBackend_.store(-1, std::memory_order_release);
       if (ma_device_is_started(&device_)) ma_device_stop(&device_);
       deviceClock_.prepareClose();
       ma_device_uninit(&device_);
 #if defined(__ANDROID__)
+      outputUsesAaudio_.store(false, std::memory_order_release);
+      outputDeviceId_.store(0, std::memory_order_release);
+      outputSharingMode_.store(-1, std::memory_order_release);
+      outputPerformanceMode_.store(-1, std::memory_order_release);
+      outputSpatialization_.store(-1, std::memory_order_release);
       outputProbe_.close();
 #endif
       deviceClock_.close();
@@ -678,7 +778,16 @@ struct AudioEngine::Impl final {
 #endif
         const bool stopped = work.start && streamWarm_ && !interrupted_.load(std::memory_order_acquire)
             && (!running_.load(std::memory_order_acquire) || !ma_device_is_started(&device_));
-        if (deviceLost_.load(std::memory_order_acquire) || stopped) {
+#if defined(__ANDROID__)
+        const bool anchorLost = androidAnchorLost();
+        if (anchorLost) {
+          anchorReady_.store(false, std::memory_order_release);
+          logAudio("[audio] anchor route lost; rebuilding the playback output\n");
+        }
+#else
+        const bool anchorLost = false;
+#endif
+        if (deviceLost_.load(std::memory_order_acquire) || stopped || anchorLost) {
           outputRequests_.recover(work);
         } else if (running_.load(std::memory_order_acquire)) {
           sampleOutputClock();
@@ -1135,6 +1244,7 @@ struct AudioEngine::Impl final {
   WasapiRouteMonitor routeMonitor_;
 #endif
   std::atomic<bool> deviceOpen_{false};
+  std::atomic<std::int32_t> outputBackend_{-1};
   bool deviceInitialized_{};
   bool contextOpen_{};
   bool streamWarm_{};
@@ -1157,6 +1267,13 @@ struct AudioEngine::Impl final {
   bool deviceLiveHits_{};
   AaudioApi aaudio_{};
   AAudioStream* anchorStream_{};
+  OutputAnchorState anchorState_;
+  std::atomic<bool> anchorReady_{false};
+  std::unique_ptr<AnchorCallbacks> anchorCallbacks_;
+  std::int32_t anchorDeviceId_{};
+  std::atomic<std::int32_t> outputDeviceId_{0}, outputSharingMode_{-1},
+      outputPerformanceMode_{-1}, outputSpatialization_{-1};
+  std::atomic<bool> outputUsesAaudio_{false};
   OutputPcmProbe outputProbe_;
   std::filesystem::path hitPcmProbePath_;
 #endif
@@ -1725,18 +1842,27 @@ double AudioEngine::outputLatencySeconds() const {
 }
 
 std::string AudioEngine::outputPathLabel() const {
-  if (!impl_->deviceInitialized_) return "none";
-  std::string label = ma_get_backend_name(impl_->device_.pContext->backend);
+  const auto backend = impl_->outputBackend_.load(std::memory_order_acquire);
+  if (backend < 0) return "none";
+  std::string label = ma_get_backend_name(static_cast<ma_backend>(backend));
 #if defined(__ANDROID__)
-  if (impl_->device_.pContext->backend == ma_backend_aaudio) {
-    const auto shape = queryAaudioShape(impl_->device_);
-    label += std::string(" ") + aaudioSharingModeName(shape.sharingMode);
-    switch (shape.performanceMode) {
+  if (impl_->outputUsesAaudio_.load(std::memory_order_acquire)) {
+    const auto sharing = impl_->outputSharingMode_.load(std::memory_order_acquire);
+    const auto performance = impl_->outputPerformanceMode_.load(std::memory_order_acquire);
+    label += sharing == AAUDIO_SHARING_MODE_SHARED ? " shared" : " exclusive/unknown";
+    switch (performance) {
       case AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: label += " low-latency"; break;
       case AAUDIO_PERFORMANCE_MODE_POWER_SAVING: label += " power-saving"; break;
       case AAUDIO_PERFORMANCE_MODE_NONE: label += " performance=none"; break;
-      default: label += " performance=" + std::to_string(shape.performanceMode); break;
+      default: label += " performance=" + std::to_string(performance); break;
     }
+    label += " route=" + std::to_string(impl_->outputDeviceId_.load(std::memory_order_acquire));
+    const auto spatialization = impl_->outputSpatialization_.load(std::memory_order_acquire);
+    if (spatialization == 2) label += " spatialization=never";
+    else if (spatialization == 1) label += " spatialization=auto";
+    else label += " spatialization=unknown";
+    label += impl_->anchorReady_.load(std::memory_order_acquire)
+        ? " anchor=ready" : " anchor=unavailable";
   }
 #endif
   return label;

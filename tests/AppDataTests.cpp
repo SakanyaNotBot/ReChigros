@@ -1463,7 +1463,7 @@ void testScheduledPresentationPerNote() {
 
 void testImmediateManualFeedback() {
   using namespace rechigros;
-  for (const double delay : {0.0, 0.05, 0.12, 0.25, 0.75}) {
+  for (const double outputDelay : {0.0, 0.05, 0.12, 0.25, 0.75}) {
     for (const auto result : {game::JudgementEngine::Judgement::Perfect,
              game::JudgementEngine::Judgement::Good, game::JudgementEngine::Judgement::Bad,
              game::JudgementEngine::Judgement::Miss}) {
@@ -1476,12 +1476,14 @@ void testImmediateManualFeedback() {
       game::JudgementEngine judgement(1);
       app::GameplayPresentation view;
       view.reset(chart, judgement);
-      const double heard = note.sect, generated = heard + delay;
-      const double manual = view.judgementPlayhead(generated, heard, false);
-      require(manual == heard && view.judgementPlayhead(generated, heard, true) == generated,
-          "a live strike follows the heard beat while scheduled playback retains its lead");
+      const double generated = note.sect;
+      const double audible = generated - outputDelay;
+      const double manual = view.judgementPlayhead(generated);
+      require(audible <= generated && manual == generated,
+          "the gameplay clock stays on the generated callback timeline while output catches up");
       require(judgement.calculate(game::NOTE_TAP, std::abs(note.sect - manual))
-              == game::JudgementEngine::Judgement::Perfect, "output latency does not penalize a live hit");
+              == game::JudgementEngine::Judgement::Perfect,
+          "the output queue is not treated as a second manual timing offset");
       judgement.setVisualTime(manual);
       judgement.commit(note, result, 0.0, manual);
       view.publish(chart, manual, judgement, {{0, static_cast<int>(result)}}, {}, {}, false);

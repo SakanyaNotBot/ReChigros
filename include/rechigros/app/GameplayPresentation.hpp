@@ -18,10 +18,9 @@ namespace rechigros::app {
 // the session remains the sole authority for judgement, replay recording and sound events.
 class GameplayPresentation final {
 public:
-  [[nodiscard]] static double judgementPlayhead(double generated, double audible,
-      bool scheduled) noexcept {
-    return scheduled ? generated : audible;
-  }
+  // Judgement, chart motion and live hit sounds share the generated callback timeline. The
+  // device's audible cursor remains diagnostic data and does not move the gameplay clock.
+  [[nodiscard]] static double judgementPlayhead(double generated) noexcept { return generated; }
 
   void reset(const game::Chart& chart, const game::JudgementEngine& judgement) {
     pending_.clear();

@@ -73,7 +73,8 @@ struct GameRuntime {
   // Reused by gameRender while its frame input owns the touch positions.
   std::vector<std::array<float, 2>> blockedTouchPositionsScratch;
   GameplayPresentation presentation;
-  // Music position at the output, shared by the play field and manual judgement.
+  // Music position generated into the shared output callback, used by the play field and manual
+  // judgement. The device's audible position is kept separately for diagnostics.
   double presentationPlayheadSec{};
   double audioOutputDelaySec{};
   bool audioDeviceClock{};
@@ -129,7 +130,7 @@ struct GameRuntime {
   double playheadSec{};
   [[nodiscard]] bool scheduledFeedback() const noexcept { return autoplay || replayPlayback; }
   [[nodiscard]] double judgementPlayhead() const noexcept {
-    return GameplayPresentation::judgementPlayhead(playheadSec, presentationPlayheadSec, scheduledFeedback());
+    return GameplayPresentation::judgementPlayhead(playheadSec);
   }
   // The drawing clock smooths the cadence of device position reports.
   double smoothedPlayheadSec{};

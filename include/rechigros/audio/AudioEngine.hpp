@@ -147,7 +147,8 @@ public:
   /// Every bank's label on one line, for logging a run's effect setup once.
   [[nodiscard]] std::string soundEffectSourcesLabel() const;
 
-  /// Interpolated mix position for scheduling. The live play field follows audibleSec.
+  /// Interpolated mix position for scheduling. Gameplay follows generatedSec; output timing remains
+  /// available separately for diagnostics.
   [[nodiscard]] double cursorSeconds() const;
   /// Same as `cursorSeconds`.
   [[nodiscard]] double getPlayheadSeconds() const;
