@@ -11,7 +11,6 @@ struct RpeFormatInfo {
   bool isRpe{};
   bool ambiguous{};
   bool hasNextFeatures{};
-  bool hasAttachUi{};
   bool hasRootEffects{};
   int version{};
 

@@ -17,6 +17,11 @@ struct PlayResult {
   double stdDevMs{};
   std::array<int, JUDGEMENT_DETAIL_BIN_COUNT> judgementOffsetBins{};
 
+  [[nodiscard]] double judgedAccuracyPercent() const noexcept {
+    if (totalNotes <= 0) return accuracy;
+    return 100.0 * (static_cast<double>(perfect) + 0.65 * static_cast<double>(good))
+        / static_cast<double>(totalNotes);
+  }
   [[nodiscard]] bool isFullCombo() const noexcept { return bad == 0 && miss == 0 && totalNotes > 0; }
   [[nodiscard]] bool isAllPerfect() const noexcept { return good == 0 && bad == 0 && miss == 0 && totalNotes > 0; }
 };

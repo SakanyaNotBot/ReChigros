@@ -22,6 +22,7 @@ struct ScreenSize {
 [[nodiscard]] ui::Point designPosition(ui::Point size, float scale, float x, float y);
 
 // Texture for an asset stored below `assets/`, e.g. "res/start.png".
+[[nodiscard]] std::uint64_t whiteIconTexture(const char* relativePath);
 [[nodiscard]] std::uint64_t assetTexture(AppContext& context, const std::string& relativePath,
     int maxSize = 0);
 [[nodiscard]] std::uint64_t coverTexture(AppContext& context, const ChartRecord& record,

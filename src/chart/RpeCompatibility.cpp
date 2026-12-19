@@ -139,17 +139,6 @@ bool nonemptyObjects(std::string_view value) {
   return found;
 }
 
-bool attachUi(std::string_view value) {
-  const auto parsed = json::parse(value, nullptr, false);
-  if (parsed.is_number_integer()) return parsed >= 1 && parsed <= 7;
-  if (!parsed.is_string()) return false;
-  auto name = parsed.get<std::string>();
-  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return name == "pause" || name == "combonumber" || name == "combo_number" || name == "combo" || name == "score"
-      || name == "bar" || name == "name" || name == "level"
-      || (name.size() == 1 && name[0] >= '1' && name[0] <= '7');
-}
-
 int versionNumber(std::string_view text) {
   const auto parsed = json::parse(text, nullptr, false);
   if (!parsed.is_number_integer()) return 0;
@@ -188,16 +177,11 @@ game::RpeFormatInfo RpeChartParser::inspect(std::string_view text) {
         || key == "judgeLinesList" || key == "lines") {
       linesPresent = true;
       if (key == "JudgeLineList") header = true;
-      const bool inspectLines = value.find("attachUI") != std::string_view::npos
-          || value.find("attachUi") != std::string_view::npos || value.find("attach_ui") != std::string_view::npos
-          || value.find("customEasing") != std::string_view::npos || value.find("trajectory") != std::string_view::npos
+      const bool inspectLines = value.find("customEasing") != std::string_view::npos || value.find("trajectory") != std::string_view::npos
           || value.find("paintEvents") != std::string_view::npos || value.find("\\u") != std::string_view::npos;
       if (!inspectLines) return;
       elements(value, [&](std::string_view line) {
         members(line, [&](std::string_view lineKey, std::string_view lineValue) {
-          if (lineKey == "attachUI" || lineKey == "attachUi" || lineKey == "attach_ui") {
-            info.hasAttachUi |= attachUi(lineValue);
-          }
           if (lineKey == "eventLayers" || lineKey == "EventLayers" || lineKey == "layers"
               || lineKey == "extended" || lineKey == "Extended") {
             if (!info.hasNextFeatures) info.hasNextFeatures = extendedTrack(lineValue);

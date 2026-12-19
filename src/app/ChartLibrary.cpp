@@ -931,7 +931,7 @@ bool ChartLibrary::updateInfo(const std::string& id, const std::string& name,
 }
 
 bool ChartLibrary::updateLocalSettings(const std::string& id, int chartOffsetMs,
-    const std::string& rpeDialect, std::optional<bool> useAttachUiFix) {
+    const std::string& rpeDialect) {
   finishWarmUp();
   auto record = loadRecordInternal(id);
   if (!record) return false;
@@ -941,10 +941,6 @@ bool ChartLibrary::updateLocalSettings(const std::string& id, int chartOffsetMs,
   info.chartOffsetMs = chartOffsetMs;
   info.hasChartOffset = true;
   info.rpeDialect = rpeDialect;
-  if (useAttachUiFix.has_value()) {
-    info.useAttachUiFix = *useAttachUiFix;
-    info.hasUseAttachUiFix = true;
-  }
   if (!writeInfoJson(record->rootDir / "info.json", info)) return false;
   // Refresh the cached record in place so the detail page and the next run see the new values
   // without rescanning the whole library.

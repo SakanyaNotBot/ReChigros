@@ -27,10 +27,6 @@ constexpr float kDesignHeight = 540.0F;
 constexpr double kSettlementSeconds = 3.5;
 constexpr float kSlideUnits = 1200.0F; // design canvas widths
 constexpr float kBackgroundDim = 1.0F - render::scene::OUTRO_BG_TRANSMISSION;
-// The corner layer margins are plain density pixels while the plates scale with
-// the canvas, so the margin in design units is smaller than its density value.
-constexpr float kBaseDensity = 1.75F;
-
 // Glyph sizes: the labels live inside the scaled 960 x 540 canvas, so their pixel size is the
 // layout value multiplied by the canvas scale. ui::TextStyle sizes are density units, hence the
 // conversion.
@@ -55,9 +51,6 @@ constexpr float kDifficultyTextSize = 8.8F;
 constexpr float kModeTagTextSize = 11.5F;
 
 constexpr std::uint32_t kPanelFill = 0x80000000U;
-constexpr std::uint32_t kMenuButtonFill = 0x9A222A35U;
-constexpr std::uint32_t kMenuButtonStroke = 0x96FFFFFFU;
-
 // ---------------------------------------------------------------------------
 // animation curves (the settlement easings)
 // ---------------------------------------------------------------------------
@@ -100,8 +93,7 @@ struct Settlement {
   float middleAlpha{1.0F};
   float lowerAlpha{1.0F};
   float tagsAlpha{1.0F};
-  float retryDx{};
-  float cornerDx{};
+  float buttonTravel{};
 };
 
 Settlement settlementAt(float p) {
@@ -117,9 +109,7 @@ Settlement settlementAt(float p) {
   s.middleAlpha = delayedSquare(p - 0.02F, 0.25F);
   s.lowerAlpha = delayedSquare(p - 0.04F, 0.25F);
   s.tagsAlpha = delayedSquare(p - 0.03F, 0.1875F);
-  const float button = buttonEase(p * 4.5F - 0.95F);
-  s.retryDx = -102.0F * (1.0F - button);
-  s.cornerDx = 272.0F * (1.0F - button);
+  s.buttonTravel = 1.0F - buttonEase(p * 4.5F - 0.95F);
   return s;
 }
 
@@ -232,64 +222,6 @@ void drawPanelScrim(ui::Paint* drawList, const ui::Canvas& canvas, const ui::Box
     const int alpha = static_cast<int>(std::lround(alphaAt((t0 + t1) * 0.5F) * 255.0F));
     if (alpha <= 0) continue;
     drawList->fillPolygon(points, 4, ui::color(0, 0, 0, alpha));
-  }
-}
-
-// The bundled corner glyphs are dark masks that are white-tinted at runtime. Immediate
-// mode blending cannot recolour a texture, so the same shapes are drawn as white vector glyphs.
-void drawTintedGlyph(ui::Paint* drawList, const ui::PxRect& rect, int shape, ui::Color color) {
-  const float width = rect.max.x - rect.min.x;
-  const float height = rect.max.y - rect.min.y;
-  if (width <= 1.0F || height <= 1.0F) return;
-  const ui::Point center((rect.min.x + rect.max.x) * 0.5F, (rect.min.y + rect.max.y) * 0.5F);
-  float radius = std::min(width, height) * 0.5F;
-  if (shape == 0) radius *= 0.78F; // restart ring is drawn smaller than its plate padding
-  if (shape == 1) radius *= 0.88F; // continue triangle
-  switch (shape) {
-    case 0: { // restart: a ring with an arrow head, opened on the right
-      const float thickness = std::max(1.0F, radius * 0.22F);
-      drawList->arc(center, radius - thickness * 0.5F, 1.05F, 5.60F, 40);
-      ui::drawPathStroke(drawList, color, thickness);
-      const ui::Point tip(center.x + radius * 0.90F, center.y - radius * 0.55F);
-      drawList->triangle(ui::Point(tip.x - radius * 0.34F, tip.y - radius * 0.18F),
-          ui::Point(tip.x + radius * 0.20F, tip.y + radius * 0.30F),
-          ui::Point(tip.x - radius * 0.10F, tip.y + radius * 0.66F), color);
-      break;
-    }
-    case 1: { // continue: a right pointing triangle
-      drawList->triangle(ui::Point(center.x - radius * 0.54F, center.y - radius * 0.80F),
-          ui::Point(center.x + radius * 0.86F, center.y),
-          ui::Point(center.x - radius * 0.54F, center.y + radius * 0.80F), color);
-      break;
-    }
-    case 2: { // replay: a ring with an arrow head on the left
-      const float thickness = std::max(1.0F, radius * 0.20F);
-      drawList->arc(center, radius - thickness * 0.5F, -0.60F, 3.95F, 40);
-      ui::drawPathStroke(drawList, color, thickness);
-      const ui::Point tip(center.x - radius * 0.78F, center.y + radius * 0.28F);
-      drawList->triangle(ui::Point(tip.x + radius * 0.10F, tip.y - radius * 0.50F),
-          ui::Point(tip.x + radius * 0.38F, tip.y + radius * 0.18F),
-          ui::Point(tip.x - radius * 0.22F, tip.y + radius * 0.24F), color);
-      break;
-    }
-    default: { // save: a tray with a downward arrow
-      const float thickness = std::max(1.0F, radius * 0.16F);
-      const float left = rect.min.x + width * 0.14F;
-      const float right = rect.max.x - width * 0.14F;
-      const float top = rect.min.y + height * 0.14F;
-      const float bottom = rect.max.y - height * 0.12F;
-      ui::drawLine(drawList, ui::Point(left, top), ui::Point(left, bottom), color, thickness);
-      ui::drawLine(drawList, ui::Point(right, top), ui::Point(right, bottom), color, thickness);
-      ui::drawLine(drawList, ui::Point(left, bottom), ui::Point(right, bottom), color, thickness);
-      ui::drawLine(drawList, ui::Point(left, top), ui::Point(left + width * 0.24F, top), color, thickness);
-      ui::drawLine(drawList, ui::Point(right - width * 0.24F, top), ui::Point(right, top), color, thickness);
-      ui::drawLine(drawList, ui::Point(center.x, rect.min.y + height * 0.02F),
-          ui::Point(center.x, rect.min.y + height * 0.50F), color, thickness);
-      drawList->triangle(ui::Point(center.x - width * 0.22F, rect.min.y + height * 0.40F),
-          ui::Point(center.x + width * 0.22F, rect.min.y + height * 0.40F),
-          ui::Point(center.x, rect.min.y + height * 0.68F), color);
-      break;
-    }
   }
 }
 
@@ -639,7 +571,10 @@ void drawResultScreen(AppContext& context) {
   const auto px = [&](float x, float y) { return content.point(x, y); };
 
   // ---- illustration panel ----
-  const ui::Box cardBox = box(53.0F, 114.0F, 500.0F, 312.0F);
+  const ui::Box upper = shifted(box(526.0F, 114.0F, 389.0F, 156.0F), settlement.upperDx);
+  const ui::Box middle = shifted(box(505.0F, 292.0F, 362.0F, 64.0F), settlement.middleDx);
+  const ui::Box lower = shifted(box(485.0F, 372.0F, 362.0F, 64.0F), settlement.lowerDx);
+  const ui::Box cardBox = box(53.0F, upper.y0, 500.0F, lower.y1 - upper.y0);
   const ui::Box cardPixels = shifted(cardBox, settlement.cardDx);
   {
     ui::PanelStyle style =
@@ -673,7 +608,7 @@ void drawResultScreen(AppContext& context) {
 
   // ---- upper board: score, rule and grade ----
   {
-    const ui::Box board = shifted(box(526.0F, 114.0F, 389.0F, 156.0F), settlement.upperDx);
+    const ui::Box& board = upper;
     ui::PanelStyle style =
         ui::glassPanel(ui::argb(kPanelFill), ui::argb(0x00000000U));
     style.strokeWidthDp = 0.0F;
@@ -698,7 +633,7 @@ void drawResultScreen(AppContext& context) {
 
   // ---- middle board: max combo, standard deviation, accuracy ----
   {
-    const ui::Box board = shifted(box(505.0F, 292.0F, 362.0F, 64.0F), settlement.middleDx);
+    const ui::Box& board = middle;
     ui::PanelStyle style =
         ui::glassPanel(ui::argb(kPanelFill), ui::argb(0x00000000U));
     style.strokeWidthDp = 0.0F;
@@ -736,7 +671,7 @@ void drawResultScreen(AppContext& context) {
         ui::VAlign::Bottom, false, true);
     ui::drawLabel(drawList, content,
         shifted(box(737.0F, 288.25F, 104.5F, 30.0F), settlement.middleDx),
-        formatAccuracy(result.accuracy), accuracy, context.nowSec);
+        formatAccuracy(result.judgedAccuracyPercent()), accuracy, context.nowSec);
     ui::TextStyle accuracyLabel = boardText(kAccLabelSize, labelColor, ui::HAlign::Right,
         ui::VAlign::Middle, false, true);
     ui::drawLabel(drawList, content,
@@ -746,7 +681,7 @@ void drawResultScreen(AppContext& context) {
 
   // ---- lower board: judgement counts, early/late ----
   {
-    const ui::Box board = shifted(box(485.0F, 372.0F, 362.0F, 64.0F), settlement.lowerDx);
+    const ui::Box& board = lower;
     ui::PanelStyle style =
         ui::glassPanel(ui::argb(kPanelFill), ui::argb(0x00000000U));
     style.strokeWidthDp = 0.0F;
@@ -763,7 +698,7 @@ void drawResultScreen(AppContext& context) {
     };
     const CountEntry entries[] = {
         {"PERFECT", result.perfect, 495.0F, 72.0F},
-        {"GOOD", result.goodEarly + result.goodLate, 571.0F, 56.0F},
+        {"GOOD", result.good, 571.0F, 56.0F},
         {"BAD", result.bad, 625.0F, 50.0F},
         {"MISS", result.miss, 676.0F, 50.0F},
     };
@@ -850,33 +785,27 @@ void drawResultScreen(AppContext& context) {
   }
 
   // ---- corner controls ----
-  const float cornerMargin = 14.0F * kBaseDensity / std::max(0.01F, content.scale);
-  const ui::PanelStyle cornerBase = ui::glassPanel(ui::argb(kMenuButtonFill),
-      ui::argb(kMenuButtonStroke));
-  ui::PanelStyle retryStyle = cornerBase;
-  retryStyle.strokeWidthDp = kCanvasTextScale;
-  retryStyle.straightLeft = true;
-  retryStyle.accentEdge = 2;
-  retryStyle.accent = whiteAlpha(1.0F);
-  retryStyle.accentWidthDp = 2.0F * kCanvasTextScale;
-  ui::PanelStyle exitStyle = cornerBase;
-  exitStyle.strokeWidthDp = kCanvasTextScale;
-  exitStyle.straightRight = true;
-  exitStyle.accentEdge = 1;
-  exitStyle.accent = whiteAlpha(1.0F);
-  exitStyle.accentWidthDp = 2.0F * kCanvasTextScale;
-
-  const ui::Box retryBox = box(0.0F, cornerMargin + settlement.retryDx, 102.0F, 78.0F);
-  const ui::Box exitBox = box(kDesignWidth - 102.0F + settlement.cornerDx,
-      kDesignHeight - cornerMargin - 78.0F, 102.0F, 78.0F);
+  ui::Canvas host = ui::canvas();
+  host.origin = {0.0F, 0.0F};
+  const float width = viewport.x / host.scale;
+  const float height = viewport.y / host.scale;
+  constexpr float plateWidth = 78.0F * ui::kDensityRatio;
+  constexpr float plateHeight = 48.0F * ui::kDensityRatio;
+  constexpr float gap = 8.0F * ui::kDensityRatio;
+  const bool replayActions = context.lastRunHasReplay && !context.play.replayMode;
+  const float travel = replayActions ? 3 * plateWidth + 2 * gap : plateWidth;
+  const auto button = [&](const char* id, const char* icon, const ui::Box& bounds,
+                          const ui::PanelStyle& style) {
+    const auto action = ui::panelInteraction(id, host, bounds, style);
+    ui::drawIconPlate(drawList, host, bounds, style, whiteIconTexture(icon), 1, 1,
+        16.0F, 10.0F, style.straightLeft ? -3.0F : style.straightRight ? 3.0F : 0.0F);
+    return action.pressed;
+  };
+  const ui::Box retryBox = box(-plateWidth * settlement.buttonTravel, gap, plateWidth, plateHeight);
+  const ui::Box exitBox = box(width - plateWidth + travel * settlement.buttonTravel,
+      height - gap - plateHeight, plateWidth, plateHeight);
   if (!context.play.replayMode) {
-    const ui::Interaction retry =
-        ui::panelInteraction("##result_retry", content, retryBox, retryStyle);
-    ui::drawPanelShape(drawList, content, retryBox, retryStyle);
-    const ui::PxRect iconRect = ui::toPixels(content, shifted(box(36.0F, 27.0F, 25.0F, 25.0F),
-        settlement.retryDx, cornerMargin));
-    drawTintedGlyph(drawList, iconRect, 0, whiteAlpha(1.0F));
-    if (retry.pressed) {
+    if (button("##result_retry", "res/retry.png", retryBox, ui::edgePlate(true))) {
       const PlaySetup setup = context.play;
       if (!setup.chartId.empty()) {
         startChartWithLoading(context, setup.practice);
@@ -887,37 +816,14 @@ void drawResultScreen(AppContext& context) {
       }
     }
   }
-  const bool exitPressed =
-      ui::panelInteraction("##result_exit", content, exitBox, exitStyle).pressed;
-  ui::drawPanelShape(drawList, content, exitBox, exitStyle);
-  {
-    const ui::PxRect iconRect = ui::toPixels(content, shifted(box(
-        kDesignWidth - 102.0F + 41.0F, kDesignHeight - cornerMargin - 78.0F + 27.0F, 25.0F, 25.0F),
-        settlement.cornerDx));
-    drawTintedGlyph(drawList, iconRect, 1, whiteAlpha(1.0F));
-  }
-
-  // Replay actions: the two small chips left of the exit plate when the run was recorded.
-  if (context.lastRunHasReplay && !context.play.replayMode) {
-    ui::PanelStyle chip = cornerBase;
-    chip.strokeWidthDp = kCanvasTextScale;
-    const float chipsRight = kDesignWidth - 106.0F;
-    const float chipsY = kDesignHeight - cornerMargin - 78.0F + 26.0F;
-    const ui::Box playBox = box(chipsRight - 146.0F + settlement.cornerDx, chipsY, 70.0F, 40.0F);
-    const ui::Box saveBox =
-        box(chipsRight - 70.0F + settlement.cornerDx, chipsY, 70.0F, 40.0F);
-    const bool playPressed =
-        ui::panelInteraction("##result_play_replay", content, playBox, chip).pressed;
-    ui::drawPanelShape(drawList, content, playBox, chip);
-    drawTintedGlyph(drawList,
-        ui::toPixels(content, box(playBox.x0 + 24.0F, playBox.y0 + 9.0F, 22.0F, 22.0F)), 2,
-        whiteAlpha(1.0F));
-    const bool savePressed =
-        ui::panelInteraction("##result_save_replay", content, saveBox, chip).pressed;
-    ui::drawPanelShape(drawList, content, saveBox, chip);
-    drawTintedGlyph(drawList,
-        ui::toPixels(content, box(saveBox.x0 + 24.0F, saveBox.y0 + 9.0F, 22.0F, 22.0F)), 3,
-        whiteAlpha(1.0F));
+  const bool exitPressed = button("##result_exit", "res/continue.png", exitBox, ui::edgePlate(false));
+  if (replayActions) {
+    ui::PanelStyle chip = ui::edgePlate(false);
+    chip.straightRight = false;
+    const ui::Box saveBox = shifted(exitBox, -plateWidth - gap);
+    const ui::Box playBox = shifted(saveBox, -plateWidth - gap);
+    const bool playPressed = button("##result_play_replay", "res/replay.png", playBox, chip);
+    const bool savePressed = button("##result_save_replay", "res/save.png", saveBox, chip);
     if (playPressed) playReplay(context);
     if (savePressed) saveReplay(context);
   }
@@ -941,9 +847,9 @@ void drawResultScreen(AppContext& context) {
     } else {
       // Tapping the illustration or any of the three boards reveals the overlay.
       const ui::Box targets[] = {histogramBox,
-          shifted(box(526.0F, 114.0F, 389.0F, 156.0F), settlement.upperDx),
-          shifted(box(505.0F, 292.0F, 362.0F, 64.0F), settlement.middleDx),
-          shifted(box(485.0F, 372.0F, 362.0F, 64.0F), settlement.lowerDx)};
+          upper,
+          middle,
+          lower};
       for (std::size_t index = 0; index < std::size(targets); ++index) {
         const std::string id = "##result_histogram_toggle" + std::to_string(index);
         if (ui::panelInteraction(id.c_str(), content, targets[index], hitStyle).pressed) {

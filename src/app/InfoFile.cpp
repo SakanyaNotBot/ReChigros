@@ -324,18 +324,6 @@ void assignFromKeyValues(ChartInfo& info, const std::unordered_map<std::string, 
     }
   }
 
-  const std::string attachFix = find({"useattachuifix", "use_attach_ui_fix"});
-  if (!attachFix.empty()) {
-    const std::string lowered = toLower(attachFix);
-    if (lowered == "true" || lowered == "1") {
-      info.useAttachUiFix = true;
-      info.hasUseAttachUiFix = true;
-    } else if (lowered == "false" || lowered == "0") {
-      info.useAttachUiFix = false;
-      info.hasUseAttachUiFix = true;
-    }
-  }
-
   info.rpeDialect = normalizeRpeDialect(find({"rpedialect", "rpe_dialect"}));
 }
 
@@ -557,39 +545,6 @@ ChartInfo readJsonInfo(const std::filesystem::path& file) {
       }
     }
   }
-  // The boolean reader accepts booleans, numbers (non-zero is true) and the
-  // textual forms "true"/"1"/"false"/"0".
-  for (const char* key : {"useAttachUiFix", "use_attach_ui_fix"}) {
-    const auto iterator = root.find(key);
-    if (iterator == root.end() || iterator->is_null()) continue;
-    if (iterator->is_boolean()) {
-      info.useAttachUiFix = iterator->get<bool>();
-      info.hasUseAttachUiFix = true;
-      break;
-    }
-    if (iterator->is_number()) {
-      info.useAttachUiFix = !(iterator->get<double>() == 0.0);
-      info.hasUseAttachUiFix = true;
-      break;
-    }
-    if (iterator->is_string()) {
-      std::string text = iterator->get<std::string>();
-      const auto first = text.find_first_not_of(" \t\r\n");
-      const auto last = text.find_last_not_of(" \t\r\n");
-      if (first == std::string::npos) continue;
-      text = toLower(text.substr(first, last - first + 1));
-      if (text == "true" || text == "1") {
-        info.useAttachUiFix = true;
-        info.hasUseAttachUiFix = true;
-        break;
-      }
-      if (text == "false" || text == "0") {
-        info.useAttachUiFix = false;
-        info.hasUseAttachUiFix = true;
-        break;
-      }
-    }
-  }
   for (const char* key : {"rpeDialect", "rpe_dialect"}) {
     const auto iterator = root.find(key);
     if (iterator == root.end() || iterator->is_null()) continue;
@@ -784,7 +739,6 @@ bool writeInfoJson(const std::filesystem::path& file, const ChartInfo& info) {
   root["charter"] = info.charter;
   root["illustrator"] = info.illustrator;
   root["chartOffsetMs"] = info.chartOffsetMs;
-  if (info.hasUseAttachUiFix) root["useAttachUiFix"] = info.useAttachUiFix;
   if (!info.rpeDialect.empty()) root["rpeDialect"] = info.rpeDialect;
   return platform::writeTextFile(file, root.dump(2));
 }

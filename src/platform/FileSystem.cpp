@@ -186,11 +186,13 @@ std::filesystem::path publicVideoDisplayDirectory() {
 }
 
 std::filesystem::path recordingWorkspace() {
-  // A recording is written into a real directory, and on a release that forbids writing the
-  // shared library by path there is no such directory to write to. The private staging folder
-  // stands in for it; publishMedia hands the finished file over to the platform afterwards.
+#if defined(__ANDROID__)
+  // Keep the encoder output separate from the public file and request the legacy grant early.
+  if (SDL_GetAndroidSDKVersion() < 29) (void)sharedMediaDirectory("Movies");
+#else
   auto shared = publicVideoDirectory();
   if (directoryIsWritable(shared)) return shared;
+#endif
   std::error_code error;
   const auto staging = userDataRoot() / "staging";
   std::filesystem::create_directories(staging, error);
@@ -219,13 +221,13 @@ std::filesystem::path publishMedia(const std::filesystem::path& file, const char
   if (file.empty()) return file;
 #if defined(__ANDROID__)
   JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
-  if (env == nullptr) return file;
+  if (env == nullptr) return {};
   jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
-  if (activity == nullptr) return file;
+  if (activity == nullptr) return {};
   jclass cls = env->GetObjectClass(activity);
   env->DeleteLocalRef(activity);
-  if (cls == nullptr) return file;
-  std::filesystem::path published = file;
+  if (cls == nullptr) return {};
+  std::filesystem::path published;
   const jmethodID method = env->GetStaticMethodID(cls, "publishMediaFile",
       "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
   if (method != nullptr) {

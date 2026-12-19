@@ -418,7 +418,6 @@ void testInfoFileFormats() {
       "designer: Charter\n"
       "illustrator: Illustrator\n"
       "chart_offset_ms: -120\n"
-      "use_attach_ui_fix: 1\n"
       "music_volume: 10\n");
   const auto yaml = readInfoFile(directory / "info.yml");
   requireEqual(yaml.name, "YAML Song", "yml name alias");
@@ -430,7 +429,6 @@ void testInfoFileFormats() {
   requireEqual(yaml.charter, "Charter", "yml designer alias for charter");
   requireEqual(yaml.illustrator, "Illustrator", "yml illustrator");
   require(yaml.hasChartOffset && yaml.chartOffsetMs == -120, "yml offset alias is read");
-  require(yaml.hasUseAttachUiFix && yaml.useAttachUiFix, "yml attach-ui flag is read");
   require(yaml.difficulty.empty(), "an unknown key does not fill difficulty");
 
   // The key/value reader must not accept the JSON-only aliases: a pack that relies on one
@@ -470,7 +468,7 @@ void testInfoFileFormats() {
   writeText(directory / "info.json",
       R"({"songName":"JSON Song","Chart":"json-chart.json","audio":"json.ogg",
 "Image":"json.png","Level":"AT 16","Artist":"JComposer","Designer":"JCharter",
-"Illustrator":"JIllustrator","chart_offset_ms":12.9,"use_attach_ui_fix":1})");
+"Illustrator":"JIllustrator","chart_offset_ms":12.9})");
   const auto json = readInfoFile(directory / "info.json");
   requireEqual(json.name, "JSON Song", "json songName alias");
   requireEqual(json.chart, "json-chart.json", "json Chart alias");
@@ -482,7 +480,6 @@ void testInfoFileFormats() {
   requireEqual(json.illustrator, "JIllustrator", "json Illustrator alias");
   require(json.hasChartOffset && json.chartOffsetMs == 12,
       "a fractional json offset truncates like the integer reader");
-  require(json.hasUseAttachUiFix && json.useAttachUiFix, "a numeric attach-ui flag is true");
 
   // Value nodes become text for string fields, exactly like the string reader.
   writeText(directory / "numeric.json", R"({"name":12345,"composer":true,"illustrator":1.5})");
@@ -493,11 +490,10 @@ void testInfoFileFormats() {
 
   // Typed fields accept textual forms and fall through to the next alias when unparseable.
   writeText(directory / "typed.json",
-      R"({"useAttachUiFix":"false","chartOffsetMs":"bad","offsetMs":-7})");
+      R"({"chartOffsetMs":"bad","offsetMs":-7})");
   const auto typed = readInfoFile(directory / "typed.json");
   require(typed.hasChartOffset && typed.chartOffsetMs == -7,
       "an unparseable offset falls through to the next alias");
-  require(typed.hasUseAttachUiFix && !typed.useAttachUiFix, "a textual boolean flag is read");
 
   // The JSON reader enables unquoted field names.
   writeText(directory / "loose.json", "{name: \"Loose\", music: \"loose.ogg\", level: \"IN 12\"}");
@@ -905,8 +901,31 @@ void testNestedArchiveImport() {
       "the UTF-8 nested archive reloads completely after a restart");
 }
 
-// The per-chart play settings persist on their own: a save changes the delay, dialect and
-// attach-UI flag without touching the name, difficulty or credits, refreshes the indexed record,
+void testManualSettlementAccuracy() {
+  using namespace rechigros;
+  using Judge = game::JudgementEngine;
+  Judge judge(1310);
+  for (int i = 0; i < 1310; ++i) {
+    game::Note note;
+    note.type = game::NOTE_TAP;
+    const auto value = i < 1171 ? Judge::Judgement::Perfect
+        : i < 1295 ? Judge::Judgement::Good : Judge::Judgement::Miss;
+    require(judge.commit(note, value, 0.0, 1.0), "manual judgement committed");
+  }
+  require(app::formatAccuracy(judge.result().accuracy) == "95.54%", "manual settlement accuracy");
+  require(app::formatAccuracy(0.65) == "0.65%", "sub-percent accuracy keeps percentage units");
+  game::PlayResult settlement;
+  settlement.accuracy = 100.0;
+  settlement.totalNotes = 1310;
+  settlement.perfect = 1171;
+  settlement.good = 124;
+  settlement.miss = 15;
+  require(app::formatAccuracy(settlement.judgedAccuracyPercent()) == "95.54%",
+      "settlement accuracy follows the final judgement counts");
+}
+
+// The per-chart play settings persist on their own: a save changes the delay and dialect
+// without touching the name, difficulty or credits, refreshes the indexed record,
 // and survives a fresh index. The local delay is not limited to the global calibration band.
 void testLocalSettingsPersistence() {
   using namespace rechigros::app;
@@ -936,12 +955,10 @@ void testLocalSettingsPersistence() {
   require(record.has_value(), "the local pack is indexed");
   const std::string difficultyBefore = record ? record->difficulty : "";
 
-  require(library.updateLocalSettings("local", 123456, "next", true), "positive large delay saves");
+  require(library.updateLocalSettings("local", 123456, "next"), "positive large delay saves");
   record = library.find("local");
   require(record && record->chartOffsetMs == 123456, "the indexed delay refreshes in place");
   require(record && record->info.rpeDialect == "next", "the indexed dialect refreshes");
-  require(record && record->info.hasUseAttachUiFix && record->info.useAttachUiFix,
-      "the attach-UI flag is stored");
   require(record && record->songName == "Local Song" && record->info.composer == "Composer X"
           && record->info.charter == "Charter Y" && record->info.illustrator == "Illustrator Z"
           && record->difficulty == difficultyBefore,
@@ -949,23 +966,18 @@ void testLocalSettingsPersistence() {
 
   ChartLibrary reopened(packs, work / "scores.txt");
   auto persisted = reopened.loadRecord("local");
-  require(persisted && persisted->chartOffsetMs == 123456 && persisted->info.rpeDialect == "next"
-          && persisted->info.useAttachUiFix,
+  require(persisted && persisted->chartOffsetMs == 123456 && persisted->info.rpeDialect == "next",
       "the local settings survive a fresh index");
 
-  require(library.updateLocalSettings("local", -98765, "legacy", false), "negative large delay saves");
+  require(library.updateLocalSettings("local", -98765, "legacy"), "negative large delay saves");
   persisted = reopened.loadRecord("local");
   require(persisted && persisted->chartOffsetMs == -98765, "a large negative delay is not clamped");
   require(persisted && persisted->info.rpeDialect == "legacy", "the dialect updates to legacy");
-  require(persisted && persisted->info.hasUseAttachUiFix && !persisted->info.useAttachUiFix,
-      "the attach-UI flag turns off");
 
-  require(library.updateLocalSettings("local", 0, "", std::nullopt), "delay-only save");
+  require(library.updateLocalSettings("local", 0, ""), "delay-only save");
   persisted = reopened.loadRecord("local");
   require(persisted && persisted->chartOffsetMs == 0 && persisted->info.rpeDialect.empty(),
       "a delay-only save resets the delay and the dialect to auto");
-  require(persisted && persisted->info.hasUseAttachUiFix && !persisted->info.useAttachUiFix,
-      "a disengaged attach-UI optional keeps the stored flag");
 
   const auto dialectFile = work / "dialect.json";
   writeText(dialectFile, R"({"rpeDialect":"next"})");
@@ -1003,44 +1015,6 @@ void testOffsetInputValidation() {
   require(parseChartOffsetMs("2000000000", value) && value == 2000000000,
       "the limit itself is accepted");
   require(!parseChartOffsetMs("2000000001", value), "beyond the limit is rejected");
-}
-
-// A pack that never declared the attach-UI flag keeps it unset through a delay-only save; the
-// effective default (on) is a play-time concern, not a stored value. Only an explicit choice
-// declares the flag.
-void testLocalSettingsAttachDefault() {
-  using namespace rechigros::app;
-  const auto work = rechigros::test::scratchDirectory("app-data-attach-default");
-  std::filesystem::remove_all(work);
-  const auto packs = work / "packs";
-  const auto pack = packs / "unset";
-  std::filesystem::create_directories(pack);
-  writeText(pack / "chart.json", chartJson("Unset Song", "HD Lv.8", "cover.png", "music.ogg"));
-  writeText(pack / "music.ogg", "OggS");
-  writeText(pack / "cover.png", "PNG");
-  ChartInfo seed;
-  seed.name = "Unset Song";
-  seed.chart = "chart.json";
-  seed.music = "music.ogg";
-  seed.illustration = "cover.png";
-  seed.chartOffsetMs = 0;
-  seed.hasChartOffset = true;
-  require(writeInfoJson(pack / "info.json", seed), "seed without an attach flag is written");
-  ChartLibrary library(packs, work / "scores.txt");
-  auto record = library.find("unset");
-  require(record && !record->info.hasUseAttachUiFix, "the attach flag starts unset");
-  require(library.updateLocalSettings("unset", 30, "", std::nullopt), "delay-only save on unset pack");
-  record = library.find("unset");
-  require(record && record->chartOffsetMs == 30 && !record->info.hasUseAttachUiFix,
-      "a delay-only save leaves the attach flag unset");
-  ChartLibrary reopened(packs, work / "scores.txt");
-  auto persisted = reopened.loadRecord("unset");
-  require(persisted && !persisted->info.hasUseAttachUiFix,
-      "the attach flag stays unset across a reload");
-  require(library.updateLocalSettings("unset", 30, "", false), "an explicit attach choice saves");
-  persisted = reopened.loadRecord("unset");
-  require(persisted && persisted->info.hasUseAttachUiFix && !persisted->info.useAttachUiFix,
-      "an explicit attach choice declares the flag");
 }
 
 #ifdef _WIN32
@@ -1773,9 +1747,9 @@ int main() {
   testLibraryScoreUpdatesAndWarmUpLifetime();
   testNestedArchiveImport();
   testIncompleteMetadataNestedArchive();
+  testManualSettlementAccuracy();
   testLocalSettingsPersistence();
   testOffsetInputValidation();
-  testLocalSettingsAttachDefault();
 #ifdef _WIN32
   testFoldTransientOccupation();
 #endif

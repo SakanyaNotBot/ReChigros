@@ -193,8 +193,6 @@ void populatePlay(AppContext& context, const std::string& chartId) {
   context.play.chartFile = record->chartFile;
   context.play.chartRoot = record->rootDir;
   context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
-  context.play.useAttachUiFix = record->info.useAttachUiFix;
-  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.musicFile = record->musicFile;
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
@@ -387,8 +385,6 @@ void setupCaptureScreen(AppContext& context, const std::string& spec, float aspe
     context.play.chartFile = record->chartFile;
     context.play.chartRoot = record->rootDir;
     context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
-    context.play.useAttachUiFix = record->info.useAttachUiFix;
-    context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
     context.play.musicFile = record->musicFile;
     context.play.bgFile = record->bgFile;
     context.play.chartOffsetMs = record->chartOffsetMs;

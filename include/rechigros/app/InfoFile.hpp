@@ -30,8 +30,6 @@ struct ChartInfo {
   std::string illustrator;
   int chartOffsetMs{};
   bool hasChartOffset{};
-  bool useAttachUiFix{};
-  bool hasUseAttachUiFix{};
   // Per-chart RPE dialect choice: "auto", "legacy" or "next". Empty means not declared here
   // and resolves to auto; an unrecognised value read from a file also falls back to auto.
   std::string rpeDialect;

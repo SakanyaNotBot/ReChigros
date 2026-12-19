@@ -475,10 +475,6 @@ bool Application::initialize() {
       app_->textures.prefetch(platform::assetRoot() / asset, 96);
     }
     app_->textures.prefetch(platform::assetRoot() / "res/checked.png", 64);
-    app_->textures.prefetch(platform::assetRoot() / "res/click.png", 512);
-    // res/hit_fx.png is a 4095x4914 effect sheet. Uploading it at launch costs a large texture
-    // allocation for an image only the calibration screen and gameplay use; those paths request
-    // it when they open, where a few extra frames of decode are expected.
     for (const char* grade : {"F", "C", "B", "A", "S", "V", "FC", "AP"}) {
       app_->textures.prefetch(platform::assetRoot() / "grades" / (std::string(grade) + ".png"),
           128);

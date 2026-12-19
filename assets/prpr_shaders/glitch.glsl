@@ -1,5 +1,6 @@
 #ifdef GL_ES
-precision mediump float;
+// The time hash exceeds the half-float range even at ordinary song times.
+precision highp float;
 #endif
 
 varying vec4 v_fragmentColor;

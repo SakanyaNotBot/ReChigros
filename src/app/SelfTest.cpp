@@ -1212,12 +1212,20 @@ int runSelfTest() {
       metrics.size = previousDisplaySize; ui::setMetrics(metrics);
     }
 
+    const auto startCalibration = [](AppContext& page) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      do {
+        drawScreenHeadless(page, drawCalibrationScreen);
+        if (page.calibration.audioLoaded || page.screen != Screen::Calibration) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      } while (std::chrono::steady_clock::now() < deadline);
+    };
     {
       AppContext loopContext(work / "calibration-loop");
       audio::AudioEngine loopAudio;
       loopContext.audio = &loopAudio;
       loopContext.screen = Screen::Calibration;
-      drawScreenHeadless(loopContext, drawCalibrationScreen);
+      startCalibration(loopContext);
 
       const bool deviceOpened = loopAudio.outputSampleRate() != 0;
       const bool screenLooping = deviceOpened && loopContext.screen == Screen::Calibration
@@ -1595,13 +1603,13 @@ int runSelfTest() {
         rateContext.calibrationAudioRate = actualRate;
         rateContext.calibrationAudio.path = music;
         rateContext.calibrationAudio.buffer = audio::Decoder::decodeFile(music, otherRate);
-        drawScreenHeadless(rateContext, drawCalibrationScreen);
+        startCalibration(rateContext);
         report(rateContext.calibrationAudio.buffer.sampleRate() == actualRate
                 && rateContext.screen == Screen::Calibration && rateAudio.musicLooping()
                 && std::abs(rateAudio.getMusicDurationSeconds() - 2.0) < 0.01,
             "calibration replaces PCM cached for another device sample rate");
       } else {
-        drawScreenHeadless(rateContext, drawCalibrationScreen);
+        startCalibration(rateContext);
         report(!rateContext.calibration.audioLoaded && rateContext.screen == Screen::Settings,
             "calibration returns cleanly when the output device is unavailable");
       }
@@ -2326,7 +2334,7 @@ int runSelfTest() {
       }
     };
     advanceSettlement(1.4F);
-    ui::enqueuePointerMotion(1220.0F, 647.0F);
+    ui::enqueuePointerMotion(1235.0F, 683.0F);
     drawScreenHeadless(context, drawResultScreen);
     ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawResultScreen);
@@ -2340,7 +2348,7 @@ int runSelfTest() {
     const auto settlementRecords = context.library.records();
     const auto pressSettlementExit = [&] {
       advanceSettlement(1.4F);
-      ui::enqueuePointerMotion(1220.0F, 647.0F);
+      ui::enqueuePointerMotion(1235.0F, 683.0F);
       drawScreenHeadless(context, drawResultScreen);
       ui::enqueuePointerButton(true);
       drawScreenHeadless(context, drawResultScreen);
@@ -2380,7 +2388,7 @@ int runSelfTest() {
     context.screen = Screen::Library;
     context.nowSec = 70.0;
     drawScreenHeadless(context, drawLibraryScreen);
-    ui::enqueuePointerMotion(1220.0F, 647.0F);
+    ui::enqueuePointerMotion(1235.0F, 683.0F);
     ui::enqueuePointerButton(true);
     drawScreenHeadless(context, drawLibraryScreen);
     context.screen = Screen::Result;
@@ -2449,8 +2457,8 @@ int runSelfTest() {
           drawScreenHeadless(result, drawResultScreen);
           result.nowSec += 0.25;
         }
-        const float x = (retry ? 111.0F : 733.0F) / frame.size.x;
-        const float y = (retry ? 53.0F : 337.0F) / frame.size.y;
+        const float x = (retry ? 24.0F : 820.0F) / frame.size.x;
+        const float y = (retry ? 20.0F : 370.0F) / frame.size.y;
         const SDL_FingerID id = 0x8000000000000042ULL;
         std::vector<SDL_Event> batch{fingerEvent(SDL_EVENT_FINGER_DOWN, id, x, y)};
         if (interrupt) batch.push_back(reset);

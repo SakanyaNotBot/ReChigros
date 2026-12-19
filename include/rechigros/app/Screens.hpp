@@ -55,8 +55,8 @@ bool updateRecording(AppContext& context);
 void drawRecordingProgress(AppContext& context);
 // Starts a CPU-only decode when the audio device has published its sample rate.
 void prefetchCalibrationAudio(AppContext& context);
-// Prepares the page's fixed artwork and glyphs while its caller is visible.
-void prepareCalibrationScreen(AppContext& context);
+// Prepare the selected skin and glyphs on settings frames. Returns true once the tap is ready.
+bool prepareCalibrationScreen(AppContext& context);
 void drawCalibrationScreen(AppContext& context);
 
 // Leaves the calibration page, optionally keeping the adjusted offset, and returns to the page it

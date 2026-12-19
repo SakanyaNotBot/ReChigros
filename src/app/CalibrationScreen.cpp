@@ -6,6 +6,9 @@
 #include "rechigros/platform/FileSystem.hpp"
 
 #include "rechigros/audio/AudioEngine.hpp"
+#include "rechigros/render/fx/HitEffectMotion.hpp"
+#include "rechigros/render/gl/Gl.hpp"
+#include "rechigros/render/skin/SkinConfig.hpp"
 
 #include "rechigros/app/Ui.hpp"
 
@@ -23,18 +26,20 @@
 // slider, the fine adjustment buttons and the navigation buttons. The stage and the panel
 // reproduce the calibration activity layout and drawing.
 namespace rechigros::app {
+
+struct CalibrationArtwork {
+  std::string selection;
+  std::filesystem::path tap, sheet;
+  render::skin::ResolvedMaterials materials;
+};
+
 namespace {
 
 constexpr double kLoopSeconds = 2.0;
 constexpr double kNoteHitSeconds = 1.0;
 constexpr double kNoteSpawnSeconds = 1.5;
 constexpr double kNoteFallSeconds = 1.5;
-constexpr double kHitEffectSeconds = 0.5;
-constexpr int kHitFxColumns = 5;
-constexpr int kHitFxRows = 6;
-constexpr std::uint32_t kPerfectColor = 0xFFFFEC9FU; // 255, 236, 160
 constexpr std::uint32_t kApIndicatorColor = 0xFFFEFFA9U; // 254, 255, 169
-constexpr float kPerfectAlpha = 0.882F; // 0xE1 / 255
 
 // Stage geometry of the calibration view.
 constexpr float kJudgeLineHeightFactor = 0.28F;
@@ -192,6 +197,7 @@ struct StageState {
   std::vector<HitEffect> hitEffects;
   std::vector<TouchMarker> touchMarkers;
   std::mt19937 random{0xC411B47EU};
+  render::skin::ResolvedMaterials materials;
   std::uint64_t hitFxTexture{};
   int hitFxWidth{};
   int hitFxHeight{};
@@ -356,10 +362,18 @@ void drawSlider(ui::Paint* drawList, const Metrics& m, float x, float y, float w
 void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, float noteWidth,
     double nowSec) {
   StageState& state = stageState();
-  const float effectSize = noteWidth * 1.375F * 1.12F;
-  const float particleScale = stageWidth / 4040.0F * 3.0F;
+  const auto& skin = state.materials;
+  const int columns = std::clamp(skin.hitFx[0], 1, std::max(1, state.hitFxWidth));
+  const int rows = std::clamp(skin.hitFx[1], 1, std::max(1, state.hitFxHeight));
+  const float effectSize = render::fx::hitEffectCanvasWidth(noteWidth, 1.0F, skin.hitFxScale);
+  const float particleScale = stageWidth / 4040.0F * 3.0F * skin.hitFxScale;
   const float baseParticleSize = particleScale * 30.0F;
-  const float duration = static_cast<float>(kHitEffectSeconds);
+  const float duration = std::max(0.001F, skin.hitFxDuration);
+  const auto colour = [&](bool tinted, float alpha) {
+    const auto& c = skin.perfect;
+    return ui::color(tinted ? std::lround(c.red * 255) : 255, tinted ? std::lround(c.green * 255) : 255,
+        tinted ? std::lround(c.blue * 255) : 255, std::lround(alpha * 255));
+  };
 
   for (auto iterator = state.hitEffects.begin(); iterator != state.hitEffects.end();) {
     const float p = static_cast<float>((nowSec - iterator->startSec) / duration);
@@ -373,23 +387,18 @@ void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, flo
     }
 
     if (state.hitFxTexture != 0 && state.hitFxWidth > 0 && state.hitFxHeight > 0) {
-      const int frameWidth = state.hitFxWidth / kHitFxColumns;
-      const int frameHeight = state.hitFxHeight / kHitFxRows;
+      const int frameWidth = state.hitFxWidth / columns;
+      const int frameHeight = state.hitFxHeight / rows;
       if (frameWidth > 2 && frameHeight > 2) {
-        int index = static_cast<int>(std::floor(p * kHitFxColumns * kHitFxRows));
-        index = std::clamp(index, 0, kHitFxColumns * kHitFxRows - 1);
-        const int column = index % kHitFxColumns;
-        const int row = index / kHitFxColumns;
-        const float u0 = static_cast<float>(column * frameWidth + 1)
-            / static_cast<float>(state.hitFxWidth);
-        const float v0 = static_cast<float>(row * frameHeight + 1)
-            / static_cast<float>(state.hitFxHeight);
-        const float u1 = static_cast<float>(column * frameWidth + frameWidth - 1)
-            / static_cast<float>(state.hitFxWidth);
-        const float v1 = static_cast<float>(row * frameHeight + frameHeight - 1)
-            / static_cast<float>(state.hitFxHeight);
-        const ui::Color tint = ui::color(255, 236, 160,
-            static_cast<int>(std::lround(kPerfectAlpha * 255.0F)));
+        int index = static_cast<int>(std::floor(p * columns * rows));
+        index = std::clamp(index, 0, columns * rows - 1);
+        const int column = index % columns;
+        const int row = index / columns;
+        const float u0 = (column + 0.5F / frameWidth) / columns;
+        const float v0 = (row + 0.5F / frameHeight) / rows;
+        const float u1 = (column + 1.0F - 0.5F / frameWidth) / columns;
+        const float v1 = (row + 1.0F - 0.5F / frameHeight) / rows;
+        const auto tint = colour(skin.hitFxTinted, skin.perfect.alpha);
         drawList->image(static_cast<std::uint64_t>(state.hitFxTexture),
             ui::Point(iterator->x - effectSize * 0.5F, iterator->y - effectSize * 0.5F),
             ui::Point(iterator->x + effectSize * 0.5F, iterator->y + effectSize * 0.5F),
@@ -401,9 +410,8 @@ void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, flo
     const float alpha = 1.0F - p;
     const float size = baseParticleSize
         * ((((0.2078F * p - 1.6524F) * p) + 1.6399F) * p + 0.4988F);
-    const ui::Color particleColor = ui::color(255, 236, 160,
-        static_cast<int>(std::lround(std::clamp(alpha, 0.0F, 1.0F) * 255.0F)));
-    for (int index = 0; index < 4; ++index) {
+    const ui::Color particleColor = colour(true, alpha);
+    for (int index = 0; !skin.hideParticles && index < 4; ++index) {
       const float particleRadius = particleScale * iterator->radiusBase[index] * k;
       const double radians = static_cast<double>(iterator->rotateDeg[index]) * 3.14159265358979
           / 180.0;
@@ -459,7 +467,7 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
       : 0.36F;
   const float noteHeight = noteWidth * noteAspect;
 
-  const auto position = context.audio != nullptr
+  const auto position = context.calibration.audioLoaded && context.audio != nullptr
       ? context.audio->playbackPosition() : audio::AudioEngine::PlaybackPosition{};
   const double offset = static_cast<double>(context.calibration.offsetMs) / 1000.0;
   const double loopTime = wrapLoop(position.audibleSec - offset);
@@ -494,10 +502,6 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
       drawList->image(static_cast<std::uint64_t>(state.noteTexture),
           ui::Point(centerX - noteWidth * 0.5F, y - noteHeight * 0.5F),
           ui::Point(centerX + noteWidth * 0.5F, y + noteHeight * 0.5F));
-    } else {
-      drawList->fillRect(ui::Point(centerX - noteWidth * 0.5F, y - noteHeight * 0.5F),
-          ui::Point(centerX + noteWidth * 0.5F, y + noteHeight * 0.5F), ui::argb(0xFF56D6C9U),
-          noteHeight * 0.5F);
     }
     state.wasBeforeHit = true;
   } else {
@@ -651,7 +655,8 @@ void prefetchCalibrationAudio(AppContext& context) {
         != std::future_status::ready) return;
     context.calibrationAudio = context.calibrationAudioLoad.get();
   }
-  if (context.calibrationAudioRate == rate) return;
+  if (context.calibrationAudioRate == rate && (context.calibrationAudio.buffer.empty()
+      || context.calibrationAudio.buffer.sampleRate() == rate)) return;
   context.calibrationAudio = {};
   context.calibrationAudioRate = rate;
   const auto root = platform::assetRoot();
@@ -661,10 +666,43 @@ void prefetchCalibrationAudio(AppContext& context) {
   });
 }
 
-void prepareCalibrationScreen(AppContext& context) {
+static bool prepareArtwork(AppContext& context) {
+  if (!render::gl::contextAvailable()) return true;
+  auto& artwork = context.calibrationArtwork;
+  if (!artwork || artwork->selection != context.settings.selectedSkin) {
+    artwork = std::make_shared<CalibrationArtwork>();
+    artwork->selection = context.settings.selectedSkin;
+    const auto directory = installedSkinDirectory(context);
+    const auto pack = render::skin::loadBuiltInPack(platform::assetRoot());
+    const auto skin = directory.empty() ? std::nullopt : render::skin::loadSkinConfig(directory);
+    artwork->materials = render::skin::resolveMaterials(pack, skin ? &*skin : nullptr);
+    artwork->tap = render::skin::resolveSkinFile(directory, "click.png");
+    artwork->sheet = render::skin::resolveSkinFile(directory, "hit_fx.png");
+  }
+  auto& state = stageState();
+  const auto fetch = [&](std::filesystem::path& path, const char* fallback) {
+    if (path.empty()) path = platform::assetRoot() / fallback;
+    auto id = context.textures.textureFor(path);
+    if (!id && context.textures.textureReady(path) && path != platform::assetRoot() / fallback) {
+      path = platform::assetRoot() / fallback;
+      id = context.textures.textureFor(path);
+    }
+    return id;
+  };
+  state.materials = artwork->materials;
+  state.noteTexture = fetch(artwork->tap, "res/click.png");
+  state.noteWidth = context.textures.width(state.noteTexture);
+  state.noteHeight = context.textures.height(state.noteTexture);
+  state.hitFxTexture = fetch(artwork->sheet, "res/hit_fx.png");
+  state.hitFxWidth = context.textures.width(state.hitFxTexture);
+  state.hitFxHeight = context.textures.height(state.hitFxTexture);
+  // Start both image decodes without delaying the settings transition or calibration's first frame.
+  return state.noteTexture != 0 || context.textures.textureReady(artwork->tap);
+}
+
+bool prepareCalibrationScreen(AppContext& context) {
   prefetchCalibrationAudio(context);
-  context.textures.prefetch(platform::assetRoot() / "res/click.png", 512);
-  context.textures.prefetch(platform::assetRoot() / "res/hit_fx.png");
+  const bool ready = prepareArtwork(context);
   const Metrics m = metrics();
   struct PreparedGlyphs {
     float density{};
@@ -676,7 +714,7 @@ void prepareCalibrationScreen(AppContext& context) {
   static PreparedGlyphs prepared;
   const auto texture = ui::fontCache().textureId();
   const float framebuffer = ui::metrics().framebufferScale.x;
-  if (texture == 0) return;
+  if (texture == 0) return ready;
   if (prepared.density != m.density || prepared.framebufferScale != framebuffer
       || prepared.texture != texture) {
     prepared = {m.density, framebuffer, texture};
@@ -708,111 +746,53 @@ void prepareCalibrationScreen(AppContext& context) {
     if (std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count() >= 0.5) break;
   }
+  return ready;
 }
 
 void drawCalibrationScreen(AppContext& context) {
   const Metrics m = metrics();
-
-  StageState& state = stageState();
-
-  // Load the calibration loop on the first frame. A missing audio device still draws one
-  // static frame (so the screen always produces content, including the headless self-test)
-  // and then leaves the screen with the previous offset unchanged.
-  bool loadFailed = false;
-  if (!context.calibration.audioLoaded) {
-    bool loaded = false;
-    bool outputReady = false;
-    if (context.audio) {
-      if (!context.calibration.outputTicket) {
-        context.calibration.outputTicket = context.audio->requestPlaybackOutputPreparation();
-      }
-#if defined(__ANDROID__)
-      const auto state = context.audio->playbackOutputState(context.calibration.outputTicket);
-      if (state == audio::OutputPreparation::State::Pending) {
-        drawStage(context, m, panelLayout(m), context.nowSec);
-        return;
-      }
-      outputReady = state == audio::OutputPreparation::State::Ready;
-#else
-      outputReady = context.audio->preparePlaybackOutput(context.calibration.outputTicket) != 0;
-#endif
-    }
-    if (outputReady) {
-      // Repair the device before choosing PCM: the device can reopen at another sample rate.
-      const auto rate = context.audio->outputSampleRate();
-      prefetchCalibrationAudio(context);
-      if (context.calibrationAudioLoad.valid()) {
-        context.calibrationAudio = context.calibrationAudioLoad.get();
-      }
-      const auto music = context.calibrationAudio.path.empty()
-          ? platform::AssetManager::materialize(platform::assetRoot(), "audio/calibration.wav")
-          : context.calibrationAudio.path;
-      context.audio->stop();
-      context.audio->setVolume(1.0F);
-      context.audio->setSoundEffectVolume(1.0F);
-      context.audio->setPlaybackSpeed(1.0F);
-      // Loading music replaces the buffer and turns looping off, so looping has to be enabled on
-      // the newly installed buffer rather than on the previous one.
-      if (rate != 0 && context.calibrationAudio.buffer.sampleRate() != rate) {
-        context.calibrationAudio.buffer = audio::Decoder::decodeFile(music, rate);
-        context.calibrationAudioRate = rate;
-      }
-      const bool cached = !context.calibrationAudio.buffer.empty()
-          && context.calibrationAudio.buffer.sampleRate() == rate;
-      if (cached ? context.audio->installDecodedMusic(context.calibrationAudio.buffer, music)
-                 : context.audio->loadMusic(music)) {
-        context.audio->setMusicLooping(true);
-        context.audio->play();
-        loaded = true;
-      }
-    }
-    context.calibration.audioLoaded = true;
-    context.calibration.markers.clear();
-    context.calibration.previousLoopTime = -1.0;
-    context.calibration.offsetMs = static_cast<float>(context.settings.audioOffsetMs);
-    resetStage();
-    if (!loaded) {
-      loadFailed = true;
-    } else {
-      state.noteTexture = assetTexture(context, "res/click.png", 512);
-      state.noteWidth = state.noteTexture != 0 ? context.textures.width(state.noteTexture) : 0;
-      state.noteHeight = state.noteTexture != 0 ? context.textures.height(state.noteTexture) : 0;
-      state.hitFxTexture = assetTexture(context, "res/hit_fx.png");
-      state.hitFxWidth = state.hitFxTexture != 0 ? context.textures.width(state.hitFxTexture) : 0;
-      state.hitFxHeight = state.hitFxTexture != 0 ? context.textures.height(state.hitFxTexture) : 0;
-    }
-  }
-
-  const PanelLayout panel = panelLayout(m);
-  if (loadFailed) {
-    // One frame of the stage and the panel surface, then report and return to the caller.
-    drawStage(context, m, panel, context.nowSec);
-    ui::paint()->fillRect(ui::Point(panel.x, 0.0F), ui::Point(m.width, m.height),
-        ui::argb(0xCC1B222DU));
-
-    notify(context, "校准音频加载失败");
-    exitCalibration(context, false);
-    return;
-  }
-
-  // The activity finishes with the current offset on the system back gesture.
+  const auto panel = panelLayout(m);
   if (ui::keyPressed(SDLK_ESCAPE)) {
     exitCalibration(context, true);
-
     return;
   }
-
-  // Textures are requested lazily and may still be queued on the first frames; retry until
-  // they resolve so the note and the hit effect use the bundled artwork.
-  if (state.noteTexture == 0) {
-    state.noteTexture = assetTexture(context, "res/click.png", 512);
-    state.noteWidth = state.noteTexture != 0 ? context.textures.width(state.noteTexture) : 0;
-    state.noteHeight = state.noteTexture != 0 ? context.textures.height(state.noteTexture) : 0;
-  }
-  if (state.hitFxTexture == 0) {
-    state.hitFxTexture = assetTexture(context, "res/hit_fx.png");
-    state.hitFxWidth = state.hitFxTexture != 0 ? context.textures.width(state.hitFxTexture) : 0;
-    state.hitFxHeight = state.hitFxTexture != 0 ? context.textures.height(state.hitFxTexture) : 0;
+  const bool tapReady = prepareArtwork(context);
+  auto& page = context.calibration;
+  if (!page.audioLoaded) {
+    auto* audio = context.audio;
+    if (audio && !page.outputTicket) {
+      resetStage();
+      page.outputTicket = audio->requestPlaybackOutputPreparation();
+    }
+    using State = audio::OutputPreparation::State;
+    const auto output = audio ? audio->playbackOutputState(page.outputTicket) : State::Failed;
+    prefetchCalibrationAudio(context);
+    if (output == State::Pending || (output == State::Ready &&
+        (context.calibrationAudioLoad.valid() || !tapReady))) {
+      drawStage(context, m, panel, context.nowSec);
+      drawPanel(context, m, panel, context.nowSec);
+      return;
+    }
+    auto& music = context.calibrationAudio;
+    if (output == State::Ready && !music.buffer.empty()) {
+      audio->stop();
+      audio->setVolume(1.0F);
+      audio->setSoundEffectVolume(1.0F);
+      audio->setPlaybackSpeed(1.0F);
+      if (audio->installDecodedMusic(music.buffer, music.path)) {
+        audio->setMusicLooping(true);
+        audio->play();
+        page.audioLoaded = true;
+      }
+    }
+    if (!page.audioLoaded) {
+      drawStage(context, m, panel, context.nowSec);
+      ui::paint()->fillRect(ui::Point(panel.x, 0.0F), ui::Point(m.width, m.height),
+          ui::argb(0xCC1B222DU));
+      notify(context, "校准音频加载失败");
+      exitCalibration(context, false);
+      return;
+    }
   }
 
   drawStage(context, m, panel, context.nowSec);

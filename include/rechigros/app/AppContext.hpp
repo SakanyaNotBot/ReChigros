@@ -52,10 +52,6 @@ struct PlaySetup {
   // Per-chart RPE dialect the run is parsed under. It is part of the chart cache identity, so a
   // change re-parses instead of reusing a chart built for the other dialect.
   game::RpeDialect rpeDialect{game::RpeDialect::Auto};
-  // Per-chart attach-UI correction. Applied to the loaded chart at run start so a toggle takes
-  // effect without re-parsing; only meaningful when the pack declared it.
-  bool useAttachUiFix{true};
-  bool hasUseAttachUiFix{};
   bool practice{};
   bool replayMode{};
   std::filesystem::path replayFile;
@@ -202,6 +198,8 @@ struct HeldPointer {
 
 // Calibration screen state. Audio is a two second loop; the falling note is a
 // pure function of the loop position, so entering the screen only loads audio.
+struct CalibrationArtwork;
+
 struct CalibrationRuntime {
   audio::OutputPreparation::Ticket outputTicket{};
   bool audioLoaded{};
@@ -295,6 +293,7 @@ struct AppContext {
   // Cancelled loads keep their worker-owned data alive without joining on a UI transition.
   std::vector<std::future<GameRuntime::LoadedRun>> retiredChartLoads;
   CalibrationRuntime calibration;
+  std::shared_ptr<CalibrationArtwork> calibrationArtwork;
   // The calibration loop is decoded for the current device rate before the page installs it.
   struct CalibrationAudio {
     std::filesystem::path path;

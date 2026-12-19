@@ -9,6 +9,12 @@
 #include "rechigros/platform/AssetManager.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
+#include "rechigros/render/asset/TextureCache.hpp"
+#include "rechigros/render/gl/Gl.hpp"
+#include "rechigros/render/gl/Texture.hpp"
+
+#include <memory>
+#include <unordered_map>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_log.h>
 
@@ -92,8 +98,6 @@ bool buildAdhocSetup(AppContext& context, const std::filesystem::path& chartFile
   context.play.difficulty = buildDifficultyLabel(info, chartFile);
   context.play.chartOffsetMs = info.hasChartOffset ? info.chartOffsetMs : 0;
   context.play.rpeDialect = game::rpeDialectFromName(info.rpeDialect);
-  context.play.useAttachUiFix = info.useAttachUiFix;
-  context.play.hasUseAttachUiFix = info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.autoplay = context.settings.autoplay;
   context.play.challenge = context.settings.challengeMode;
@@ -119,6 +123,38 @@ void startAdhocChart(AppContext& context, const std::filesystem::path& chartFile
 }
 
 } // namespace
+
+// These icons store their shape in alpha and use a dark RGB fill.
+std::uint64_t whiteIconTexture(const char* relativePath) {
+  static std::unordered_map<std::string, std::unique_ptr<rechigros::render::gl::Texture>> cache;
+  static std::unordered_map<std::string, bool> failed;
+  const std::string key = relativePath;
+  if (const auto found = cache.find(key); found != cache.end()) {
+    return found->second->id();
+  }
+  if (failed.find(key) != failed.end()) return 0;
+  if (!rechigros::render::gl::contextAvailable()) return 0;
+  const auto bytes = platform::AssetManager::readBinary(platform::assetRoot(), relativePath);
+  if (bytes.empty()) {
+    failed[key] = true;
+    return 0;
+  }
+  auto image = rechigros::render::asset::decodeImageMemory(bytes.data(), bytes.size());
+  if (!image.valid()) {
+    failed[key] = true;
+    return 0;
+  }
+  rechigros::render::asset::forceWhite(image);
+  auto texture = std::make_unique<rechigros::render::gl::Texture>();
+  if (!texture->uploadRgba(image.width, image.height, image.pixels.data())) {
+    failed[key] = true;
+    return 0;
+  }
+  texture->setFilter(true);
+  const auto id = texture->id();
+  cache.emplace(key, std::move(texture));
+  return id;
+}
 
 void startAdhocReplay(AppContext& context, const std::filesystem::path& chartFile,
     const std::filesystem::path& replayFile) {
@@ -256,8 +292,6 @@ bool prepareRenderChart(AppContext& context, std::string& error) {
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
   context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
-  context.play.useAttachUiFix = record->info.useAttachUiFix;
-  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.autoplay = true;
   context.play.practice = false;
@@ -321,8 +355,6 @@ void startChart(AppContext& context, bool practice) {
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
   context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
-  context.play.useAttachUiFix = record->info.useAttachUiFix;
-  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.practice = practice;
   context.play.autoplay = context.settings.autoplay;
@@ -362,8 +394,6 @@ void startChartWithLoading(AppContext& context, bool practice) {
   context.play.bgFile = record->bgFile;
   context.play.chartOffsetMs = record->chartOffsetMs;
   context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
-  context.play.useAttachUiFix = record->info.useAttachUiFix;
-  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.practice = practice;
   context.play.autoplay = context.settings.autoplay;
@@ -413,8 +443,6 @@ void startSavedReplay(AppContext& context, const std::string& replayId) {
   // in the replay are display-only.
   context.play.chartOffsetMs = record->chartOffsetMs;
   context.play.rpeDialect = game::rpeDialectFromName(record->info.rpeDialect);
-  context.play.useAttachUiFix = record->info.useAttachUiFix;
-  context.play.hasUseAttachUiFix = record->info.hasUseAttachUiFix;
   context.play.audioOffsetMs = context.settings.audioOffsetMs;
   context.play.musicSpeed = context.settings.musicSpeed;
   context.play.scrollSpeed = context.settings.scrollSpeed;

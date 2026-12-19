@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -192,16 +191,6 @@ void drawBackPlate(AppContext& context, ui::Paint* drawList, const ui::Canvas& c
   ui::drawImage(drawList, content, texture, textureWidth, textureHeight, ui::ImageFit::FitCenter);
 }
 
-ui::PanelStyle backPlateStyle() {
-  ui::PanelStyle style = ui::glassPanel(ui::argb(0x8610171DU), ui::argb(0x00FFFFFFU));
-  style.strokeWidthDp = 0.0F;
-  style.straightLeft = true;
-  style.accentEdge = 2;
-  style.accent = ui::argb(0xFFFFFFFFU);
-  style.accentWidthDp = 3.2F;
-  return style;
-}
-
 ui::PanelStyle topPlateStyle() {
   ui::PanelStyle style = ui::glassPanel(ui::argb(0x8610171DU), ui::argb(0x00FFFFFFU));
   style.strokeWidthDp = 0.0F;
@@ -211,16 +200,6 @@ ui::PanelStyle topPlateStyle() {
   style.accentEdge = 1;
   style.accent = ui::argb(0xFFFFFFFFU);
   style.accentWidthDp = 4.2F;
-  return style;
-}
-
-ui::PanelStyle sidePlateStyle() {
-  ui::PanelStyle style = ui::glassPanel(ui::argb(0x8610171DU), ui::argb(0x00FFFFFFU));
-  style.strokeWidthDp = 0.0F;
-  style.straightRight = true;
-  style.accentEdge = 1;
-  style.accent = ui::argb(0xFFFFFFFFU);
-  style.accentWidthDp = 3.2F;
   return style;
 }
 
@@ -459,14 +438,11 @@ struct LocalSettingsState {
   bool open{};
   bool justOpened{};
   bool offsetActive{};
-  bool restoreDefaults{};
   std::string chartId;
 
   int offsetMs{};
   bool offsetValid{true};
   std::string dialect;
-  bool attachUiFix{true};
-  bool attachEdited{};
   char offsetText[32]{};
 
   ChartTarget requested;
@@ -543,9 +519,6 @@ void openLocalSettings(LocalSettingsState& state, const ChartRecord& record) {
   state.offsetActive = false;
   state.dialect = record.info.rpeDialect;
   // An unset flag keeps the chart's effective default (on); only a declared value overrides it.
-  state.attachUiFix = record.info.hasUseAttachUiFix ? record.info.useAttachUiFix : true;
-  state.attachEdited = false;
-  state.restoreDefaults = false;
   if (state.inspectedFailed && !state.classifyFuture.valid()) state.inspected = {};
   syncOffsetText(state);
 
@@ -579,9 +552,8 @@ void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
 
   const bool done = state.classify == LocalSettingsState::Classify::Done;
   const bool showDialect = done && state.formatInfo.isRpe && state.formatInfo.ambiguous;
-  const bool showAttachUi = done && state.formatInfo.isRpe && state.formatInfo.hasAttachUi;
   constexpr float width = 440.0F;
-  const float height = 422.0F + (showDialect ? 64.0F : 0.0F) + (showAttachUi ? 64.0F : 0.0F);
+  const float height = 422.0F + (showDialect ? 64.0F : 0.0F);
   const ui::Point viewport = ui::metrics().size;
   const float scale = std::max(0.01F, std::min({
       std::clamp(ui::canvas().scale * 0.62F, 0.7F, 1.6F),
@@ -674,23 +646,12 @@ void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
     text(180.0F, cursor + 31.0F, 14.0F, secondary, "点击切换解析特性");
     cursor += 64.0F;
   }
-  if (showAttachUi) {
-    if (button("##detail_local_attach", state.attachUiFix ? "UI 绑定修正：开" : "UI 绑定修正：关",
-            18.0F, cursor, width - 36.0F, 36.0F, true, state.attachUiFix)) {
-      state.attachUiFix = !state.attachUiFix;
-      state.attachEdited = true;
-    }
-    text(18.0F, cursor + 40.0F, 13.0F, secondary, "修正绑定到暂停/连击/分数等 UI 的判定线");
-  }
 
   bool close = ui::keyPressed(SDLK_ESCAPE) || ui::keyPressed(SDLK_AC_BACK);
   // Defaults remain a draft until the player saves them.
   if (button("##detail_local_defaults", "恢复默认", 18.0F, height - 106.0F, actionWidth, 40.0F)) {
     state.offsetMs = 0;
     state.dialect.clear();
-    state.attachUiFix = true;
-    state.attachEdited = true;
-    state.restoreDefaults = true;
     syncOffsetText(state);
   }
   if (button("##detail_local_cancel", "取消", 18.0F + actionWidth + gap,
@@ -699,10 +660,7 @@ void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
   }
   if (button("##detail_local_save", "保存", 18.0F + (actionWidth + gap) * 2.0F,
           height - 106.0F, actionWidth, 40.0F, state.offsetValid)) {
-    // A delay-only save leaves a stored or unset attach flag untouched.
-    std::optional<bool> attach;
-    if ((showAttachUi && state.attachEdited) || state.restoreDefaults) attach = state.attachUiFix;
-    if (context.library.updateLocalSettings(record.id, state.offsetMs, state.dialect, attach)) {
+    if (context.library.updateLocalSettings(record.id, state.offsetMs, state.dialect)) {
       notify(context, "已保存谱面设置");
       close = true;
     } else {
@@ -756,7 +714,7 @@ void drawDetailScreen(AppContext& context) {
     ui::drawLabel(drawList, canvas, ui::Box{0.0F, 0.0F, viewport.x / canvas.scale,
                                       viewport.y / canvas.scale},
         "谱面不存在或已删除", message, context.nowSec);
-    const ui::PanelStyle backStyle = backPlateStyle();
+    const ui::PanelStyle backStyle = ui::edgePlate(true);
     const ui::Box backBox = hostBox(0.0F, 8.0F, 78.0F, 48.0F);
     const ui::Interaction back = ui::panelInteraction("##detail_back", canvas, backBox, backStyle);
     drawBackPlate(context, drawList, canvas, backBox, backStyle);
@@ -794,9 +752,9 @@ void drawDetailScreen(AppContext& context) {
   drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(ui::kDetailCoverShade));
 
   // Corner controls are real-pixel plates on the unscaled host.
-  const ui::PanelStyle backStyle = backPlateStyle();
+  const ui::PanelStyle backStyle = ui::edgePlate(true);
   const ui::PanelStyle topStyle = topPlateStyle();
-  const ui::PanelStyle sideStyle = sidePlateStyle();
+  const ui::PanelStyle sideStyle = ui::edgePlate(false);
   const ui::Box backBox = hostBox(0.0F, 8.0F, 78.0F, 48.0F);
   const ui::Box infoBox = ui::Box{contentWidth - 78.0F * kHostUnit, 18.0F * kHostUnit,
       contentWidth, 66.0F * kHostUnit};

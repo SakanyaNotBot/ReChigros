@@ -285,7 +285,6 @@ game::Chart parseRoot(const json& root) {
   // geometry. A document may still declare it, in which case the declaration wins.
   bindInteger(root, "formatVersion", chart.formatVersion);
   bindNumber(root, "offset", chart.offset);
-  bindBoolean(root, "useAttachUiFix", chart.useAttachUiFix);
   if (const json* indices = member(root, "attachUiLineIndex");
       indices != nullptr && indices->is_array()) {
     for (std::size_t index = 0; index < chart.attachUiLineIndex.size() && index < indices->size();

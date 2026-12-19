@@ -73,12 +73,12 @@ int main() {
       "judgeLineList":[{"attachUI":"score","extended":{"textEvents":[{"startTime":[0,0,1],
         "start":"customEasing trajectory globalEvents","end":"{\"trajectory\":{\"version\":1}}"}]},
         "notes":[{"startTime":[0,0,1],"customEasing":{"curve":{"version":1,"nodes":[{},{}]}}}]}]})");
-  require(text.ambiguous && text.hasAttachUi,
+  require(text.ambiguous,
       "text strings and unrelated note metadata cannot claim modern event features");
 
   const auto escaped = RpeChartParser::inspect(R"({"META":{"RPEVersion":170},"BPMList":[],
       "judgeLineList":[{"attach\u0055I":"pause"}]})");
-  require(escaped.isRpe && escaped.ambiguous && escaped.hasAttachUi, "inspection accepts JSON-escaped field names");
+  require(escaped.isRpe && escaped.ambiguous, "inspection accepts JSON-escaped field names");
   const auto escapedCurve = RpeChartParser::inspect(R"({"META":{"RPEVersion":170},"BPMList":[],
       "judgeLineList":[{"eventLayers":[{"rotateEvents":[{"startTime":[0,0,1],
         "custom\u0045asing":{"curve":{"version":1,"nodes":[{"x":0,"y":0},{"x":1,"y":1}]}}}]}]}]})");

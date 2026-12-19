@@ -98,6 +98,7 @@ struct PanelStyle {
   float accentWidthDp{};
 };
 
+[[nodiscard]] PanelStyle edgePlate(bool left);
 [[nodiscard]] PanelStyle glassPanel(ui::Color fill, ui::Color stroke);
 [[nodiscard]] PanelStyle rectPanel(ui::Color fill, ui::Color stroke);
 

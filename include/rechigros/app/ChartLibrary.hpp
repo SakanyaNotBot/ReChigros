@@ -70,13 +70,12 @@ public:
   bool updateInfo(const std::string& id, const std::string& name, const std::string& difficulty,
       int chartOffsetMs);
 
-  // Persists the per-chart play settings (delay, RPE dialect, attach-UI correction) without
+  // Persists the per-chart play settings (delay, RPE dialect) without
   // touching the name, difficulty or credits. On success the indexed record is refreshed so the
   // detail page and the next run read the new values. `rpeDialect` uses the stored spelling
-  // ("" = auto, "legacy", "next") and is always assigned. `useAttachUiFix` is only written when
-  // engaged; a disengaged optional leaves the stored flag untouched.
+  // ("" = auto, "legacy", "next") and is always assigned.
   bool updateLocalSettings(const std::string& id, int chartOffsetMs,
-      const std::string& rpeDialect, std::optional<bool> useAttachUiFix);
+      const std::string& rpeDialect);
 
   // Folds single-wrapper directories into `root`, the layout normalisation used by import.
   // Exposed so its behaviour under a transient file hold can be exercised deterministically.

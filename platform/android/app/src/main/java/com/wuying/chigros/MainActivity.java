@@ -7,6 +7,8 @@ import android.database.Cursor;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
@@ -388,7 +390,7 @@ public final class MainActivity extends SDLActivity {
     private static final int REQUEST_PICKER = 0x51D1;
     private static final int REQUEST_SHARED_STORAGE = 0x51D2;
 
-    private static MainActivity instance;
+    private static volatile MainActivity instance;
     // Which picker the pending request asked for, so its answer can be read correctly.
     private static int pendingPickerMode = PICKER_FILE;
 
@@ -465,67 +467,101 @@ public final class MainActivity extends SDLActivity {
         Log.i(TAG, "shared storage granted=" + granted);
     }
 
-    /**
-     * Copies a finished file into the shared media library and returns where it landed.
-     *
-     * <p>A recent release does not let an application create a file in the shared library by path:
-     * the folder exists and is readable, but every write is refused. The platform media service is
-     * the supported way in, so the finished file is handed to it here and the private copy removed.
-     * The returned path is the one the player sees, or null when the file could not be published and
-     * the caller should keep its own copy.
-     */
     public static String publishMediaFile(String sourcePath, String category) {
-        if (sourcePath == null) return null;
-        // The resolver belongs to the activity, and the caller arrives from the native side with no
-        // reference to it; the instance kept by onResume is the one that owns the application
-        // context this needs.
         final MainActivity activity = instance;
-        if (activity == null) return null;
-        final File source = new File(sourcePath);
+        if (activity == null || sourcePath == null) return null;
+        return publishMedia(activity.getApplicationContext(), new File(sourcePath), category);
+    }
+
+    static String publishMedia(Context context, File source, String category) {
         if (!source.isFile() || source.length() == 0) return null;
         final boolean movies = !"Download".equals(category);
-        final String collection = movies
-                ? android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI.toString()
-                : android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI.toString();
-        final String relativePath = (movies ? "Movies" : "Download") + "/Chigros";
+        final String relative = (movies ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_DOWNLOADS)
+                + "/Chigros/";
         final String mime = movies ? "video/mp4" : "application/octet-stream";
-        android.net.Uri uri = null;
+        final android.content.ContentResolver resolver = context.getContentResolver();
+        Uri uri = null;
         try {
+            if (Build.VERSION.SDK_INT < 29) {
+                final File directory = new File(Environment.getExternalStorageDirectory(), relative);
+                if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
+                    throw new IOException("Cannot create " + directory);
+                }
+                File target = new File(directory, source.getName());
+                if (!target.equals(source)) {
+                    final String name = source.getName();
+                    final int dot = name.lastIndexOf('.');
+                    final String stem = dot > 0 ? name.substring(0, dot) : name;
+                    final String extension = dot > 0 ? name.substring(dot) : "";
+                    for (int n = 1; !target.createNewFile(); ++n) {
+                        target = new File(directory, stem + " (" + n + ")" + extension);
+                    }
+                    try {
+                        copyMedia(source, new FileOutputStream(target));
+                    } catch (IOException | RuntimeException failure) {
+                        target.delete();
+                        throw failure;
+                    }
+                }
+                android.media.MediaScannerConnection.scanFile(context,
+                        new String[] {target.getAbsolutePath()}, new String[] {mime},
+                        (path, entry) -> Log.i(TAG, "media scan " + path + " => " + entry));
+                if (!target.equals(source)) source.delete();
+                return target.getAbsolutePath();
+            }
+
+            final Uri collection = movies
+                    ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
             final android.content.ContentValues values = new android.content.ContentValues();
-            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, source.getName());
-            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
-            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
-            // The entry stays hidden from other applications until the bytes are all in place, so
-            // a viewer never sees a half written recording.
-            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
-            uri = activity.getContentResolver().insert(android.net.Uri.parse(collection), values);
-            if (uri == null) {
-                Log.e(TAG, "media service refused the entry for " + source);
-                return null;
-            }
-            try (java.io.InputStream in = new java.io.FileInputStream(source);
-                    java.io.OutputStream out = activity.getContentResolver().openOutputStream(uri)) {
-                if (out == null) throw new IOException("no output stream for " + uri);
-                final byte[] buffer = new byte[1 << 16];
-                int read;
-                while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
-            }
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, source.getName());
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, relative);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = resolver.insert(collection, values);
+            if (uri == null) throw new IOException("MediaStore refused " + source);
+            copyMedia(source, resolver.openOutputStream(uri));
             values.clear();
-            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
-            activity.getContentResolver().update(uri, values, null, null);
-            //noinspection ResultOfMethodCallIgnored
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            if (resolver.update(uri, values, null, null) != 1) {
+                throw new IOException("Cannot publish " + uri);
+            }
+            // MediaStore can choose another display name when the requested one already exists.
+            String location = uri.toString();
+            try (Cursor row = resolver.query(uri, new String[] {MediaStore.MediaColumns.RELATIVE_PATH,
+                    MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                if (row != null && row.moveToFirst()) {
+                    location = new File(new File(Environment.getExternalStorageDirectory(),
+                            row.getString(0)), row.getString(1)).getAbsolutePath();
+                }
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Cannot resolve published name " + uri, error);
+            }
             source.delete();
-            Log.i(TAG, "published " + source.getName() + " to " + relativePath);
-            return relativePath + "/" + source.getName();
+            return location;
         } catch (IOException | RuntimeException error) {
             Log.e(TAG, "cannot publish " + source, error);
             if (uri != null) {
                 try {
-                    activity.getContentResolver().delete(uri, null, null);
+                    resolver.delete(uri, null, null);
                 } catch (RuntimeException ignored) {
                 }
             }
             return null;
+        }
+    }
+
+    private static void copyMedia(File source, java.io.OutputStream destination) throws IOException {
+        if (destination == null) throw new IOException("No media output stream");
+        try (java.io.OutputStream out = destination; FileInputStream in = new FileInputStream(source)) {
+            final byte[] buffer = new byte[1 << 16];
+            long copied = 0;
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+                copied += read;
+            }
+            if (copied != source.length()) throw new IOException("Incomplete media copy");
         }
     }
 
@@ -544,9 +580,9 @@ public final class MainActivity extends SDLActivity {
                     == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 return true;
             }
-            activity.requestPermissions(
+            activity.runOnUiThread(() -> activity.requestPermissions(
                     new String[] { android.Manifest.permission.WRITE_EXTERNAL_STORAGE },
-                    REQUEST_SHARED_STORAGE);
+                    REQUEST_SHARED_STORAGE));
             return false;
         } catch (RuntimeException error) {
             Log.e(TAG, "cannot request shared storage", error);

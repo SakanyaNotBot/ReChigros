@@ -310,7 +310,8 @@ bool updateRecording(AppContext& context) {
     if (recording.state() == RecordSession::State::Finished) {
       // The path is shown in the interface, which draws UTF-8. A narrow path is in the local code
       // page, so joining it here would show a mangled name for any folder outside ASCII.
-      notify(context, "渲染完成：" + platform::pathToUtf8(recording.outputPath()));
+      notify(context, (recording.error().empty() ? "渲染完成：" : recording.error())
+          + platform::pathToUtf8(recording.outputPath()));
     } else if (recording.state() == RecordSession::State::Failed) {
       notify(context, "渲染失败：" + recording.error());
     }

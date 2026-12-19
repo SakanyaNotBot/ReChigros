@@ -1456,7 +1456,6 @@ void GameRenderer::Impl::drawHudPass(const RenderFrameInput& input,
   // receive the seven element transforms in canvas space.
   scene::HudTransforms transforms;
   if (chart != nullptr) {
-    transforms.useFix = chart->useAttachUiFix;
     for (int element = 1; element < scene::kHudElementCount; ++element) {
       const int lineIndex = chart->attachUiLineIndex[static_cast<std::size_t>(element)];
       if (lineIndex < 0 || static_cast<std::size_t>(lineIndex) >= lineFrames.size()) continue;

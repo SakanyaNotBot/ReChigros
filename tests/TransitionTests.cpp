@@ -452,9 +452,6 @@ int main() {
         20.0F, transforms);
     require(close(rotated[0], 80.0F) && close(rotated[1], 100.0F),
         "the pause binding rotates about its top-left anchor");
-    transforms.useFix = false;
-    require(close(hudElementCentreForTest(HudElement::Name, 100.0F, 100.0F, 20.0F,
-        20.0F, transforms)[0], 100.0F), "the legacy centre-pivot setting remains available");
   }
   {
     using rechigros::render::fx::invertedNoiseCoveredForTest;

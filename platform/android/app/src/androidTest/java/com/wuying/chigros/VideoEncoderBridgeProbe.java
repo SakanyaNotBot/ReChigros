@@ -152,7 +152,22 @@ public final class VideoEncoderBridgeProbe extends Instrumentation {
         check(firstAudioPtsUs == 0, "first AAC PTS is " + firstAudioPtsUs);
         check(lastAudioPtsUs >= expectedAudioUs - 200_000L, "last AAC PTS is " + lastAudioPtsUs);
 
-        results.putString("output", output.getAbsolutePath());
+        final long sizeBytes = output.length();
+        final String published = MainActivity.publishMedia(getTargetContext(), output, "Movies");
+        check(published != null && new File(published).length() == sizeBytes,
+                "the recording was not published to Movies: " + published);
+        check(!output.exists(), "the staging file is still present");
+        final long deadline = System.nanoTime() + 10_000_000_000L;
+        while (true) {
+            try (android.database.Cursor row = getTargetContext().getContentResolver().query(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    new String[] {"_id"}, "_display_name=?", new String[] {new File(published).getName()}, null)) {
+                if (row != null && row.moveToFirst()) break;
+            }
+            check(System.nanoTime() < deadline, "the gallery did not index " + published);
+            Thread.sleep(100);
+        }
+        results.putString("output", published);
         results.putInt("pcmFrames", pcmFrames);
         results.putInt("videoFrames", videoFrames);
         results.putInt("audioPackets", audioPackets);
@@ -161,7 +176,7 @@ public final class VideoEncoderBridgeProbe extends Instrumentation {
         results.putLong("firstAudioPtsUs", firstAudioPtsUs);
         results.putLong("lastAudioPtsUs", lastAudioPtsUs);
         results.putInt("audioProgressSamples", progressSamples);
-        Log.i(TAG, "PASS output=" + output + " pcmFrames=" + pcmFrames
+        Log.i(TAG, "PASS output=" + published + " pcmFrames=" + pcmFrames
                 + " videoFrames=" + videoFrames + " audioPackets=" + audioPackets
                 + " audioBytes=" + audioBytes + " audioDurationUs=" + audioDurationUs
                 + " firstAudioPtsUs=" + firstAudioPtsUs + " lastAudioPtsUs=" + lastAudioPtsUs

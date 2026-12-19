@@ -41,7 +41,7 @@ void setAssetRootOverride(const std::filesystem::path& root);
 
 // Moves a finished file into the shared media library; `category` is "Movies" or "Download".
 // Returns where the file ended up, or describes no move by returning the input unchanged on a
-// platform that writes the shared folder directly. The caller keeps its file either way.
+// platform that writes the shared folder directly. An empty result signals publication failure and leaves the source intact.
 [[nodiscard]] std::filesystem::path publishMedia(const std::filesystem::path& file,
     const char* category);
 

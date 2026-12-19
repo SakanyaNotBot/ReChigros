@@ -592,40 +592,6 @@ void drawCountdownDigit(ui::Paint* drawList, std::string_view text, float textPx
   drawTextRun(drawList, run, inkX, inkY, 1.0F, ui::color(255, 255, 255, baseAlpha));
 }
 
-// The pause icon artwork stores the shape in its alpha channel with a dark RGB payload, so
-// it has to be recoloured to pure white before it is tinted. The screen keeps its own
-// uploads for that: the shared image cache preserves the source pixels.
-std::uint64_t whiteIconTexture(const char* relativePath) {
-  static std::unordered_map<std::string, std::unique_ptr<rechigros::render::gl::Texture>> cache;
-  static std::unordered_map<std::string, bool> failed;
-  const std::string key = relativePath;
-  if (const auto found = cache.find(key); found != cache.end()) {
-    return found->second->id();
-  }
-  if (failed.find(key) != failed.end()) return 0;
-  if (!rechigros::render::gl::contextAvailable()) return 0;
-  const auto bytes = platform::AssetManager::readBinary(platform::assetRoot(), relativePath);
-  if (bytes.empty()) {
-    failed[key] = true;
-    return 0;
-  }
-  auto image = rechigros::render::asset::decodeImageMemory(bytes.data(), bytes.size());
-  if (!image.valid()) {
-    failed[key] = true;
-    return 0;
-  }
-  rechigros::render::asset::forceWhite(image);
-  auto texture = std::make_unique<rechigros::render::gl::Texture>();
-  if (!texture->uploadRgba(image.width, image.height, image.pixels.data())) {
-    failed[key] = true;
-    return 0;
-  }
-  texture->setFilter(true);
-  const auto id = texture->id();
-  cache.emplace(key, std::move(texture));
-  return id;
-}
-
 // Pause button icon plate: the icon artwork is drawn stretched to the button
 // rect with the pixels forced to white. A missing texture falls back to a plain geometric
 // glyph.
@@ -1632,11 +1598,6 @@ bool beginRun(AppContext& context, std::unique_ptr<game::Chart> chart,
   game.loadingPanelPresentedAt = loadingPanelPresentedAt;
   game.loadingPanelPresented = loadingPanelPresented;
   game.chart = std::move(chart);
-  // The pack's attach-UI choice is applied here so a toggle takes effect on a cached chart
-  // without re-parsing it.
-  if (context.play.hasUseAttachUiFix) {
-    game.chart->useAttachUiFix = context.play.useAttachUiFix;
-  }
   if (context.audio != nullptr) {
     if (!installedMusic.has_value()) {
       context.audio->loadSoundEffects(platform::assetRoot(), skinDirectory);

@@ -229,8 +229,7 @@ struct PlacedText {
   float inkTop{};
 };
 
-std::array<float, 2> hudElementPivot(HudElement element, bool useFix) {
-  if (!useFix) return {0.5F, 0.5F};
+std::array<float, 2> hudElementPivot(HudElement element) {
   switch (element) {
     case HudElement::Pause: return {0.0F, 0.0F};
     case HudElement::Score: return {1.0F, 0.0F};
@@ -242,8 +241,8 @@ std::array<float, 2> hudElementPivot(HudElement element, bool useFix) {
 }
 
 std::array<float, 2> transformedHudCentre(float centerX, float centerY, float width, float height,
-    HudElement element, const HudElementTransform& transform, bool useFix) {
-  const auto pivot = hudElementPivot(element, useFix);
+    HudElement element, const HudElementTransform& transform) {
+  const auto pivot = hudElementPivot(element);
   const float pivotX = centerX + (pivot[0] - 0.5F) * width;
   const float pivotY = centerY + (pivot[1] - 0.5F) * height;
   const float scaleX = std::abs(transform.scaleX);
@@ -284,7 +283,7 @@ void drawElementQuad(batch::SpriteBatch& batch, const gl::Texture& texture,
   float vv1 = v1;
 
   if (transform.valid) {
-    const auto centre = transformedHudCentre(cx, cy, w, h, element, transform, transforms.useFix);
+    const auto centre = transformedHudCentre(cx, cy, w, h, element, transform);
     cx = centre[0];
     cy = centre[1];
     w *= std::abs(transform.scaleX);
@@ -399,7 +398,7 @@ void drawComposedLabel(batch::SpriteBatch& batch, const HudCanvas& canvas, HudEl
   float transformedWholeY = wholeCenterY;
   if (transform.valid) {
     const auto centre = transformedHudCentre(wholeCenterX, wholeCenterY, wholeWidth, wholeHeight,
-        element, transform, transforms.useFix);
+        element, transform);
     transformedWholeX = centre[0];
     transformedWholeY = centre[1];
   }
@@ -887,7 +886,7 @@ void drawFpsCounter(batch::SpriteBatch& batch, text::TextRenderer& text, const S
 std::array<float, 2> hudElementCentreForTest(HudElement element, float centerX, float centerY,
     float width, float height, const HudTransforms& transforms) {
   return transformedHudCentre(centerX, centerY, width, height, element,
-      transforms.element[static_cast<std::size_t>(element)], transforms.useFix);
+      transforms.element[static_cast<std::size_t>(element)]);
 }
 
 float hudUnit(const StageLayout& layout) noexcept {

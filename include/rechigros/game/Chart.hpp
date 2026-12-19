@@ -34,7 +34,6 @@ public:
   bool hasEmbeddedEffects{};
   std::vector<PrprVideo> prprVideos;
   std::array<int, 8> attachUiLineIndex{-1,-1,-1,-1,-1,-1,-1,-8};
-  bool useAttachUiFix{true};
   std::unordered_map<int, std::array<float,6>> uiTransforms;
   std::unordered_map<std::string,std::string> prprShaderSources;
   std::vector<std::unique_ptr<JudgeLine>> judgeLineList;

@@ -70,8 +70,6 @@ struct HudElementTransform {
 
 struct HudTransforms {
   std::array<HudElementTransform, kHudElementCount> element{};
-  // Charts from the fixed-format era place the scale pivot on the element centre.
-  bool useFix{true};
 };
 
 // Live values mirrored into the HUD widgets.

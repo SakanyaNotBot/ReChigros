@@ -1168,6 +1168,7 @@ void drawAction(const DrawContext& draw, const Block& block, float left, float t
       // the player leaves it. Overwriting that target here is what made the settings back action
       // land on the settings page again instead of the page it was opened from.
       context.calibration.returnTo = Screen::Settings;
+      (void)prepareCalibrationScreen(context);
       context.screen = Screen::Calibration;
       break;
     default:
@@ -1974,7 +1975,7 @@ void drawSettingsScreen(AppContext& context) {
 
   // First frame on the page: the tab plate is already at its target position.
   const int tab = std::clamp(context.settingsTab, 0, kTabCount - 1);
-  if (tab == 1) prepareCalibrationScreen(context);
+  if (tab == 1) (void)prepareCalibrationScreen(context);
   if (state.lastTab < 0 || state.tabStart < 0.0) {
     state.tabFrom = tab;
     state.tabTo = tab;

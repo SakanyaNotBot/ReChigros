@@ -246,6 +246,17 @@ PanelStyle glassPanel(ui::Color fill, ui::Color stroke) {
   return style;
 }
 
+PanelStyle edgePlate(bool left) {
+  PanelStyle style = glassPanel(argb(0x8610171DU), argb(0x00FFFFFFU));
+  style.strokeWidthDp = 0.0F;
+  style.straightLeft = left;
+  style.straightRight = !left;
+  style.accentEdge = left ? 2 : 1;
+  style.accent = argb(0xFFFFFFFFU);
+  style.accentWidthDp = 3.2F;
+  return style;
+}
+
 PanelStyle rectPanel(ui::Color fill, ui::Color stroke) {
   PanelStyle style = glassPanel(fill, stroke);
   style.skewDegrees = 0.0F;

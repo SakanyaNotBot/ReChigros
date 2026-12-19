@@ -833,7 +833,6 @@ int main() try {
     // untouched, no block areas.
     const std::string headerless = R"({
       "offset": 0.25,
-      "useAttachUiFix": false,
       "blockAreaList": [
         { "topRightPercentage": { "x": 1.0, "y": 1.0 },
           "bottomLeftPercentage": { "x": 0.0, "y": 0.0 },
@@ -860,7 +859,6 @@ int main() try {
       require(plain->formatVersion == 0,
           "a header-less chart keeps format version 0 instead of being coerced to 3");
       require(close(plain->offset, 0.25), "the plain offset binds without a unit conversion");
-      require(!plain->useAttachUiFix, "a plain chart can bind its own attach-UI flag");
       require(plain->blockAreaList.empty(),
           "a header-less chart does not parse block areas");
       require(plain->judgeLineList.size() == 1, "the plain chart binds its judge line");
@@ -910,69 +908,6 @@ int main() try {
     )json"));
     require(declared.formatVersion == 2, "a plain chart keeps a declared format version");
     require(close(declared.offset, -0.5), "a plain chart keeps a declared offset");
-  }
-
-  // --- attach-UI fix flag from the pack metadata ------------------------------
-  {
-    const auto packRoot = rechigros::test::scratchDirectory("attach-fix-pack");
-    const auto charts = packRoot / "charts";
-    std::filesystem::create_directories(charts);
-    const auto chartPath = charts / "chart.json";
-    {
-      std::ofstream out(chartPath, std::ios::binary);
-      const std::string chart = R"({
-        "formatVersion": 3,
-        "judgeLineList": [
-          { "bpm": 120.0, "notesAbove": [], "notesBelow": [], "speedEvents": [],
-            "judgeLineMoveEvents": [], "judgeLineRotateEvents": [],
-            "judgeLineDisappearEvents": [] }
-        ]
-      })";
-      out.write(chart.data(), static_cast<std::streamsize>(chart.size()));
-    }
-    const auto writeInfo = [&packRoot](const std::string& name, const std::string& text) {
-      const auto path = packRoot / name;
-      std::ofstream out(path, std::ios::binary);
-      out.write(text.data(), static_cast<std::streamsize>(text.size()));
-      out.close();
-      return path;
-    };
-
-    // No info file: the chart keeps the default (fix enabled).
-    const auto defaulted = rechigros::chart::ChartLoader::loadFromFile(chartPath);
-    require(defaulted != nullptr, "the pack chart loads without an info file");
-    if (defaulted != nullptr) {
-      require(defaulted->useAttachUiFix, "the attach-UI fix defaults to enabled");
-    }
-
-    // info.yml turns it off.
-    writeInfo("info.yml", "name: Test\nuseAttachUiFix: false\n");
-    const auto disabled = rechigros::chart::ChartLoader::loadFromFile(chartPath);
-    require(disabled != nullptr, "the pack chart loads with info.yml");
-    if (disabled != nullptr) {
-      require(!disabled->useAttachUiFix, "info.yml disables the attach-UI fix");
-    }
-
-    // A JSON metadata file with a lenient string value is understood as well.
-    std::filesystem::remove(packRoot / "info.yml");
-    writeInfo("info.json", R"({ "useAttachUiFix": "true" })");
-    const auto enabled = rechigros::chart::ChartLoader::loadFromFile(chartPath);
-    require(enabled != nullptr, "the pack chart loads with info.json");
-    if (enabled != nullptr) {
-      require(enabled->useAttachUiFix, "info.json re-enables the attach-UI fix");
-    }
-
-    // The nearest metadata file wins: one beside the chart overrides the pack root.
-    std::filesystem::remove(packRoot / "info.json");
-    writeInfo("info.yml", "useAttachUiFix: true\n");
-    writeInfo("charts/info.yml", "useAttachUiFix: false\n");
-    const auto nearest = rechigros::chart::ChartLoader::loadFromFile(chartPath);
-    require(nearest != nullptr, "the pack chart loads with nested metadata");
-    if (nearest != nullptr) {
-      require(!nearest->useAttachUiFix, "the nearest metadata file wins");
-    }
-    std::filesystem::remove(charts / "info.yml");
-    std::filesystem::remove(packRoot / "info.yml");
   }
 
   {

@@ -185,6 +185,13 @@ bool RecordSession::start(AppContext& context, const Settings& settings, std::st
   std::replace(name.begin(), name.end(), '/', '_');
   std::replace(name.begin(), name.end(), '\\', '_');
   std::filesystem::path file = settings_.outputDirectory / (name + ".mp4");
+#if defined(__ANDROID__)
+  // A previous publication failure may have left a complete recording in staging.
+  std::error_code existsError;
+  for (int n = 1; std::filesystem::exists(file, existsError); ++n) {
+    file = settings_.outputDirectory / (name + " (" + std::to_string(n) + ").mp4");
+  }
+#endif
   outputPath_ = file;
 
   const double contentSeconds = recordingContentSeconds(context);
@@ -280,6 +287,7 @@ bool RecordSession::step(AppContext& context) {
       if (!result.error.empty()) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[record] video is complete; publishing failed: %s",
             result.error.c_str());
+        error_ = std::move(result.error);
       }
       state_ = State::Finished;
       SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[record] finished %s frames=%d",
@@ -603,6 +611,7 @@ void RecordSession::finish(AppContext& context) {
         if (!finalizationCancelled_.load()) {
           const auto published = platform::publishMedia(output, "Movies");
           if (!published.empty()) result.path = published;
+          else result.error = "未能发布到公共目录，请检查存储权限和空间。视频保留在 ";
         }
       } catch (const std::exception& exception) {
         if (!result.success) {
