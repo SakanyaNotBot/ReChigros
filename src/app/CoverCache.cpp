@@ -51,6 +51,23 @@ std::uint64_t allocateTexture(int width, int height) {
   return texture;
 }
 
+void unpremultiply(std::vector<unsigned char>& pixels) {
+  if (pixels.empty() || pixels.size() % 4U != 0) return;
+  for (std::size_t index = 0; index < pixels.size(); index += 4U) {
+    const unsigned int alpha = pixels[index + 3];
+    if (alpha == 0) {
+      pixels[index] = pixels[index + 1] = pixels[index + 2] = 0;
+      continue;
+    }
+    if (alpha == 255) continue;
+    for (int channel = 0; channel < 3; ++channel) {
+      pixels[index + static_cast<std::size_t>(channel)] = static_cast<unsigned char>(
+          std::min(255U, (static_cast<unsigned int>(pixels[index + channel]) * 255U
+              + alpha / 2U) / alpha));
+    }
+  }
+}
+
 std::vector<unsigned char> downscale(const unsigned char* pixels, int width, int height,
     int maxSize, int& outWidth, int& outHeight) {
   outWidth = width;
@@ -182,6 +199,11 @@ TextureCache::Decoded TextureCache::decode(const Pending& task) {
     decoded.failed = true;
     return decoded;
   }
+  // The renderer's large-image sidecar may be premultiplied and stored as gray/alpha pairs.
+  // MVC uses straight-alpha blending, so normalize that representation before the UI uploads it.
+  if (image.dualChannel) render::asset::expandChannels(image);
+  if (image.premultiplied) unpremultiply(image.pixels);
+  image.premultiplied = false;
   if (task.settlementBlur) {
     decoded.width = std::max(1, image.width / 3);
     decoded.height = std::max(1, image.height / 3);

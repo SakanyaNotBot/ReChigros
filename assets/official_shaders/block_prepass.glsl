@@ -1,7 +1,7 @@
 #version 100
 // Block pre-passes: compose (both layers) and edge dilation.
 //   mode 0  compose -> enabled, disabled, ready, subtract fade at screen/8, Point
-//   mode 2  edge    -> effectRT.R at screen/4 (one dilate iteration)
+//   mode 2  edge    -> effectRT.R at full resolution (one dilate iteration)
 // Precision follows the shipped shaders: the displacement path is mediump.
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -49,17 +49,24 @@ vec2 disabledSubtract(vec2 value) {
     return clamp(vec2(coverage, value.y * coverage * 10.0), 0.0, 1.0);
 }
 
+float activeCoverage(vec2 p) {
+    // maskA is full resolution for the edge pass. Reapply the active subtract gate
+    // here instead of deriving the outline from the screen/8 compose target.
+    vec4 value = texture2D(maskA, p);
+    return abs(value.r - gate(value.g));
+}
+
 /** max of the 8 neighbours of p (the caller already holds the center texel). */
-float max8(vec2 p, sampler2D t) {
+float max8(vec2 p) {
     vec2 e = dilateTexel;
-    float m = texture2D(t, p + vec2(e.x, 0.0)).r;
-    m = max(m, texture2D(t, p + vec2(0.0, e.y)).r);
-    m = max(m, texture2D(t, p + vec2(-e.x, 0.0)).r);
-    m = max(m, texture2D(t, p + vec2(0.0, -e.y)).r);
-    m = max(m, texture2D(t, p + vec2(-e.x, e.y)).r);
-    m = max(m, texture2D(t, p + vec2(e.x, -e.y)).r);
-    m = max(m, texture2D(t, p + vec2(e.x, e.y)).r);
-    m = max(m, texture2D(t, p + vec2(-e.x, -e.y)).r);
+    float m = activeCoverage(p + vec2(e.x, 0.0));
+    m = max(m, activeCoverage(p + vec2(0.0, e.y)));
+    m = max(m, activeCoverage(p + vec2(-e.x, 0.0)));
+    m = max(m, activeCoverage(p + vec2(0.0, -e.y)));
+    m = max(m, activeCoverage(p + vec2(-e.x, e.y)));
+    m = max(m, activeCoverage(p + vec2(e.x, -e.y)));
+    m = max(m, activeCoverage(p + vec2(e.x, e.y)));
+    m = max(m, activeCoverage(p + vec2(-e.x, -e.y)));
     return m;
 }
 
@@ -78,7 +85,11 @@ void main() {
         gl_FragColor = vec4(enabled, disabled, ready, subtract.y);
         return;
     }
-    float c = texture2D(composeRT, uv).r;
-    float m = max(c, max8(uv, composeRT));
-    gl_FragColor = vec4(clamp(m - c, 0.0, 1.0), 0.0, 0.0, 1.0);
+    // Follow the same displacement as the reduced compose body, but keep the coverage
+    // itself at full resolution. The alpha channel is consumed by the final composite
+    // to prevent the body silhouette from inheriting the screen/8 staircase.
+    vec2 p = uv + composeOffset(uv) * composeParams.w;
+    float c = activeCoverage(p);
+    float m = max(c, max8(p));
+    gl_FragColor = vec4(clamp(m - c, 0.0, 1.0), 0.0, 0.0, c);
 }

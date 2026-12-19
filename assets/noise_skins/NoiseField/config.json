@@ -13,9 +13,9 @@
       "format": "rg8"
     },
     "effects": {
-      "scaleX": 0.25,
-      "scaleY": 0.25,
-      "format": "rg8",
+      "scaleX": 1.0,
+      "scaleY": 1.0,
+      "format": "rgba8",
       "filter": "linear"
     },
     "pingA": {
@@ -50,11 +50,7 @@
     },
     {
       "shader": "edge.glsl",
-      "output": "effects.r",
-      "inputs": {
-        "mainTex": "activeCompose",
-        "composeRT": "activeCompose"
-      }
+      "output": "effects"
     },
     {
       "shader": "glow.glsl",
@@ -161,8 +157,8 @@
     }
   ],
   "blockMask": {
-    "scaleX": 0.125,
-    "scaleY": 0.125
+    "scaleX": 1.0,
+    "scaleY": 1.0
   },
   "author": "Stellate"
 }

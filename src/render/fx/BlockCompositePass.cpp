@@ -255,18 +255,23 @@ void BlockCompositePass::resize(int width, int height) noexcept {
   glGetIntegerv(GL_VIEWPORT, previousViewport);
   width_ = std::max(1, width);
   height_ = std::max(1, height);
-  // Every mask and the coverage target are screen/8 with point filtering: that reduced
-  // resolution is what turns the zone outline into the staircase the material shows.
+  // The disabled/ready/hover masks and the displaced body keep the shipped screen/8
+  // resolution. Active mask A is also consumed directly by the full-resolution edge pass,
+  // so it is rasterised separately at the drawable size while the body still samples it at
+  // screen/8 in the compose pass.
   const int maskWidth = reducedSize(width_, MASK_DIVISOR);
   const int maskHeight = reducedSize(height_, MASK_DIVISOR);
-  for (auto& target : maskFbo_) {
-    target.resize(maskWidth, maskHeight);
-    target.color().setFilter(false);
+  maskFbo_[0].resize(width_, height_);
+  maskFbo_[0].color().setFilter(false);
+  for (int index = 1; index < 3; ++index) {
+    maskFbo_[index].resize(maskWidth, maskHeight);
+    maskFbo_[index].color().setFilter(false);
   }
   compose_.resize(reducedSize(width_, COMPOSE_DIVISOR),
       reducedSize(height_, COMPOSE_DIVISOR));
   compose_.color().setFilter(false);
-  effect_.resize(maskWidth * 2, maskHeight * 2);
+  effect_.resize(reducedSize(width_, EDGE_DIVISOR),
+      reducedSize(height_, EDGE_DIVISOR));
   effect_.color().setFilter(true);
   setStageRect(0.0F, 0.0F, static_cast<float>(width_), static_cast<float>(height_));
   glBindFramebuffer(GL_FRAMEBUFFER, static_cast<unsigned int>(previousFbo));

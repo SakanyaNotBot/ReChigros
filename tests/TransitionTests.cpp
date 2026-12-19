@@ -986,14 +986,18 @@ int main() {
     };
     const BlockOverlay overlay;
 
-    // The reduced targets follow the shipped material: masks and coverage at screen/8,
-    // the edge target at screen/4, never below one texel.
+    // The body follows the shipped reduced material at screen/8, while the active mask
+    // and edge target are full resolution so their silhouette is not quantised.
     require(BlockCompositePass::reducedSize(1920, BlockCompositePass::MASK_DIVISOR) == 240,
         "a 1920-wide mask is 240 texels wide");
     require(BlockCompositePass::reducedSize(1080, BlockCompositePass::MASK_DIVISOR) == 135,
         "a 1080-tall mask is 135 texels tall");
-    require(BlockCompositePass::reducedSize(1920, BlockCompositePass::EFFECT_DIVISOR) == 480,
-        "the edge and glow target is a quarter of the screen");
+    require(BlockCompositePass::reducedSize(1920, BlockCompositePass::EDGE_DIVISOR) == 1920,
+        "the active edge target stays at the drawable width");
+    // The silhouette is read from the edge target alone, so a reduced edge target would put the
+    // outline back on the reduced grid even though the body material stays reduced.
+    require(BlockCompositePass::EDGE_DIVISOR < BlockCompositePass::MASK_DIVISOR,
+        "the outline target is finer than the reduced body mask");
     require(BlockCompositePass::reducedSize(4, BlockCompositePass::MASK_DIVISOR) == 1,
         "a reduced target never drops below one texel");
     using rechigros::render::fx::BlockRevealTransform;

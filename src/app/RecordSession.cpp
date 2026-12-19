@@ -37,9 +37,9 @@ constexpr double kOutroTailSec = 1.7;
 // chart's end cut that away, so the tail covers the HUD's whole exit.
 constexpr double kHudExitSec = 0.4;
 
-// Frames rendered per call to step(). Each frame costs a full offscreen render plus an encode
-// write, so the batch is sized to keep a 60 Hz interface responsive while still making progress.
-constexpr int kFramesPerStep = 2;
+// Keep one fixed-rate video frame per UI turn. Rendering two full offscreen scenes in one turn
+// creates a burst of GPU work on dense charts and makes the recording overlay visibly stutter.
+constexpr int kFramesPerStep = 1;
 
 // Sample rate of the rendered audio track. It is the rate the decoder resamples to, so the encoder
 // never has to convert, and it is high enough that a re-encode at this rate is transparent.

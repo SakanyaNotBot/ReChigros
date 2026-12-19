@@ -6,6 +6,7 @@
 #include "rechigros/platform/FileSystem.hpp"
 
 #include "rechigros/audio/AudioEngine.hpp"
+#include "rechigros/game/GameConstants.hpp"
 #include "rechigros/render/fx/HitEffectMotion.hpp"
 #include "rechigros/render/gl/Gl.hpp"
 #include "rechigros/render/skin/SkinConfig.hpp"
@@ -177,6 +178,7 @@ struct HitEffect {
   double startSec{};
   float rotateDeg[4]{};
   float radiusBase[4]{};
+  float sheetRotateDeg{};
 };
 
 struct TouchMarker {
@@ -369,10 +371,15 @@ void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, flo
   const float particleScale = stageWidth / 4040.0F * 3.0F * skin.hitFxScale;
   const float baseParticleSize = particleScale * 30.0F;
   const float duration = std::max(0.001F, skin.hitFxDuration);
-  const auto colour = [&](bool tinted, float alpha) {
+  const auto sheetColour = [&](bool tinted, float alpha) {
     const auto& c = skin.perfect;
     return ui::color(tinted ? std::lround(c.red * 255) : 255, tinted ? std::lround(c.green * 255) : 255,
         tinted ? std::lround(c.blue * 255) : 255, std::lround(alpha * 255));
+  };
+  const auto particleColour = [&](float alpha) {
+    const float* c = skin.perfectFromSkin ? &skin.perfect.red : game::PERFECT_COLOR;
+    return ui::color(std::lround(c[0] * 255), std::lround(c[1] * 255), std::lround(c[2] * 255),
+        std::lround(alpha * 255));
   };
 
   for (auto iterator = state.hitEffects.begin(); iterator != state.hitEffects.end();) {
@@ -398,11 +405,18 @@ void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, flo
         const float v0 = (row + 0.5F / frameHeight) / rows;
         const float u1 = (column + 1.0F - 0.5F / frameWidth) / columns;
         const float v1 = (row + 1.0F - 0.5F / frameHeight) / rows;
-        const auto tint = colour(skin.hitFxTinted, skin.perfect.alpha);
-        drawList->image(static_cast<std::uint64_t>(state.hitFxTexture),
-            ui::Point(iterator->x - effectSize * 0.5F, iterator->y - effectSize * 0.5F),
-            ui::Point(iterator->x + effectSize * 0.5F, iterator->y + effectSize * 0.5F),
-            ui::Point(u0, v0), ui::Point(u1, v1), tint);
+        const auto tint = sheetColour(skin.hitFxTinted, skin.perfect.alpha);
+        const float half = effectSize * 0.5F;
+        const float radians = iterator->sheetRotateDeg * 3.14159265358979F / 180.0F;
+        const float cosine = std::cos(radians);
+        const float sine = std::sin(radians);
+        const auto rotated = [&](float dx, float dy) {
+          return ui::Point(iterator->x + dx * cosine - dy * sine,
+              iterator->y + dx * sine + dy * cosine);
+        };
+        drawList->imageQuad(static_cast<std::uint64_t>(state.hitFxTexture),
+            rotated(-half, -half), rotated(half, -half), rotated(half, half), rotated(-half, half),
+            ui::Point(u0, v0), ui::Point(u1, v0), ui::Point(u1, v1), ui::Point(u0, v1), tint);
       }
     }
 
@@ -410,7 +424,7 @@ void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, flo
     const float alpha = 1.0F - p;
     const float size = baseParticleSize
         * ((((0.2078F * p - 1.6524F) * p) + 1.6399F) * p + 0.4988F);
-    const ui::Color particleColor = colour(true, alpha);
+    const ui::Color particleColor = particleColour(alpha);
     for (int index = 0; !skin.hideParticles && index < 4; ++index) {
       const float particleRadius = particleScale * iterator->radiusBase[index] * k;
       const double radians = static_cast<double>(iterator->rotateDeg[index]) * 3.14159265358979
@@ -489,9 +503,14 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
     state.markerVisible = markerY >= 0.0F && markerY <= m.height;
   }
 
-  // Judgement line; it is drawn in the AP indicator colour when that is enabled.
-  const ui::Color lineColor = context.settings.apfcIndicator ? ui::argb(kApIndicatorColor)
-                                                         : ui::color(255, 255, 255, 255);
+  // Judgement line; a skin-declared perfect colour takes precedence just like gameplay. The
+  // built-in AP indicator remains the fallback when no skin colour was declared.
+  const auto& perfect = state.materials.perfect;
+  const ui::Color lineColor = state.materials.perfectFromSkin
+      ? ui::color(std::lround(perfect.red * 255), std::lround(perfect.green * 255),
+          std::lround(perfect.blue * 255), std::lround(perfect.alpha * 255))
+      : (context.settings.apfcIndicator ? ui::argb(kApIndicatorColor)
+                                        : ui::color(255, 255, 255, 255));
   drawList->fillRect(ui::Point(centerX - lineHalf, lineY - m.dp(2.0F)),
       ui::Point(centerX + lineHalf, lineY + m.dp(2.0F)), lineColor);
 
@@ -510,6 +529,7 @@ void drawStage(AppContext& context, const Metrics& m, const PanelLayout& panel, 
       effect.x = centerX;
       effect.y = lineY;
       effect.startSec = nowSec;
+      effect.sheetRotateDeg = 0.0F;
       for (int index = 0; index < 4; ++index) {
         std::uniform_real_distribution<float> rotation(0.0F, 360.0F);
         std::uniform_real_distribution<float> radius(185.0F, 265.0F);
@@ -648,6 +668,7 @@ void drawPanel(AppContext& context, const Metrics& m, const PanelLayout& panel, 
 
 void prefetchCalibrationAudio(AppContext& context) {
   if (context.audio == nullptr) return;
+  context.audio->beginSoundEffectPrefetch(platform::assetRoot(), installedSkinDirectory(context));
   const auto rate = context.audio->outputSampleRate();
   if (rate == 0) return;
   if (context.calibrationAudioLoad.valid()) {
@@ -696,8 +717,12 @@ static bool prepareArtwork(AppContext& context) {
   state.hitFxTexture = fetch(artwork->sheet, "res/hit_fx.png");
   state.hitFxWidth = context.textures.width(state.hitFxTexture);
   state.hitFxHeight = context.textures.height(state.hitFxTexture);
-  // Start both image decodes without delaying the settings transition or calibration's first frame.
-  return state.noteTexture != 0 || context.textures.textureReady(artwork->tap);
+  // Do not start the calibration clock until both the note and the selected hit-effect sheet are
+  // ready. A large skin atlas is uploaded incrementally by TextureCache; drawing the page while it
+  // is still pending used to make the first hits silently fall back to the built-in material.
+  const bool noteReady = state.noteTexture != 0 || context.textures.textureReady(artwork->tap);
+  const bool hitFxReady = state.hitFxTexture != 0 || context.textures.textureReady(artwork->sheet);
+  return noteReady && hitFxReady;
 }
 
 bool prepareCalibrationScreen(AppContext& context) {
@@ -762,22 +787,33 @@ void drawCalibrationScreen(AppContext& context) {
     auto* audio = context.audio;
     if (audio && !page.outputTicket) {
       resetStage();
-      page.outputTicket = audio->requestPlaybackOutputPreparation();
+      // Calibration uses the same interactive output profile as a manual play run. On Android this
+      // keeps the silent PowerSaving anchor and the real hit stream on the same route as gameplay.
+      page.outputTicket = audio->requestPlaybackOutputPreparation(true);
     }
     using State = audio::OutputPreparation::State;
     const auto output = audio ? audio->playbackOutputState(page.outputTicket) : State::Failed;
     prefetchCalibrationAudio(context);
     if (output == State::Pending || (output == State::Ready &&
-        (context.calibrationAudioLoad.valid() || !tapReady))) {
+        (context.calibrationAudioLoad.valid() || !tapReady
+            || !audio->soundEffectsPrefetchDone()))) {
       drawStage(context, m, panel, context.nowSec);
       drawPanel(context, m, panel, context.nowSec);
       return;
     }
     auto& music = context.calibrationAudio;
     if (output == State::Ready && !music.buffer.empty()) {
+      if (!audio->loadSoundEffects(platform::assetRoot(), installedSkinDirectory(context))) {
+        drawStage(context, m, panel, context.nowSec);
+        ui::paint()->fillRect(ui::Point(panel.x, 0.0F), ui::Point(m.width, m.height),
+            ui::argb(0xCC1B222DU));
+        notify(context, "打击音效加载失败");
+        exitCalibration(context, false);
+        return;
+      }
       audio->stop();
-      audio->setVolume(1.0F);
-      audio->setSoundEffectVolume(1.0F);
+      audio->setMusicVolume(context.settings.musicVolume);
+      audio->setSoundEffectVolume(context.settings.soundEffectVolume);
       audio->setPlaybackSpeed(1.0F);
       if (audio->installDecodedMusic(music.buffer, music.path)) {
         audio->setMusicLooping(true);
@@ -809,6 +845,8 @@ void exitCalibration(AppContext& context, bool apply) {
     context.calibration.outputTicket = 0;
     context.audio->setMusicLooping(false);
     context.audio->setLowPassEnabled(false);
+    context.audio->setMusicVolume(context.settings.musicVolume);
+    context.audio->setSoundEffectVolume(context.settings.soundEffectVolume);
     context.audio->setPlaybackSpeed(1.0F);
   }
   context.calibration.audioLoaded = false;

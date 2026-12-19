@@ -276,10 +276,16 @@ void main() {
     float limit = (8.0 / 9.0) * (screenSize.y / screenSize.x);
     if (abs(uv.x - 0.5) > limit) { gl_FragColor = texture2D(screenTexture, uv); return; }
 
-    float comp = texture2D(composeRT, uv).r;
-    vec2 edgeUV = (floor(uv * effectRTSize) + vec2(0.5)) / effectRTSize;
-    float edge = texture2D(effectRT, edgeUV).r;
-    float glow = texture2D(effectRT, uv).g;
+    vec4 effect = texture2D(effectRT, uv);
+    // The reduced compose target keeps feeding the material body. The silhouette comes from
+    // effect.a alone, because a union with the point-sampled reduced target would add whole
+    // 8-pixel cells outside the real geometry and pin the outline to the reduced grid.
+    float comp = effect.a;
+    // The edge target is already configured with linear filtering. Sampling its normalized
+    // coordinate directly keeps the ring smooth on high-density drawables; point-snapping here
+    // made Windows/iOS edges resemble the global low-resolution mode.
+    float edge = effect.r;
+    float glow = effect.g;
 
     float dn = nfMaskBit(uv, 4.0);
     float ds = nfMaskBit(uv, 5.0);

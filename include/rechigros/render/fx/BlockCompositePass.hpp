@@ -38,8 +38,9 @@ struct BlockRevealTransform {
 // The screen-space composite that makes the picture look torn inside a red zone.
 //
   // The caller rasterises the visible zones into mask targets, and two pre-passes turn
-// those masks into a coverage target and an edge target at reduced resolution. The
-// composite then replaces the scene inside the covered area with a displaced, tinted and
+  // those masks into a reduced coverage target plus a full-resolution active edge/coverage
+  // target. The composite then replaces the scene inside the covered area with a displaced, tinted and
+
 // spark-overlaid resample of it, and leaves everything else untouched. The scene being
 // resampled is a colour copy of the finished frame, so it must be a texture rather than
 // the target the composite writes to.
@@ -53,11 +54,14 @@ public:
   static constexpr float GATE_HIGH = 0.12F;
   // One sprite writes 0.1 into a mask; two overlapping sprites write 0.2.
   static constexpr float MASK_WRITE_ALPHA = 0.1F;
-  // Reduced resolution of every intermediate target: the masks and the coverage target
-  // are sampled point-wise, the edge target bilinearly.
+  // The body remains faithful to the shipped reduced-resolution material. The active mask
+  // feeding the outline and the outline target itself are full resolution so Windows/iOS
+  // drawables do not inherit an 8-pixel staircase at the zone boundary.
   static constexpr int MASK_DIVISOR = 8;
   static constexpr int COMPOSE_DIVISOR = 8;
+  // Kept as the material's historical reduced glow scale for callers/tests that describe it.
   static constexpr int EFFECT_DIVISOR = 4;
+  static constexpr int EDGE_DIVISOR = 1;
   // The material animates on chart time divided by this value.
   static constexpr float TIME_DIVISOR = 20.0F;
   // Diagonal direction of the noise displacement.
@@ -81,7 +85,7 @@ public:
     return compose_.valid() && effect_.valid() && maskFbo_[0].valid();
   }
 
-  // Allocates the masks and the reduced targets for a viewport of this size.
+  // Allocates the reduced body targets and full-resolution active edge target for a viewport of this size.
   void resize(int width, int height) noexcept;
   // The effects stay in full-size coordinates and are transformed only at composition.
   void setRevealTransform(BlockRevealTransform transform) noexcept;

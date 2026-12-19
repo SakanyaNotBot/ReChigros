@@ -206,8 +206,19 @@ bool Yuv420Pass::takePending(std::vector<std::uint8_t>& out) noexcept {
     const auto bytes = static_cast<std::size_t>(planeWidths[index])
         * static_cast<std::size_t>(planeHeights[index]);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, packBuffers_[readSlot_][index]);
-    const auto* mapped = static_cast<const std::uint8_t*>(glMapBufferRange(
-        GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT));
+    auto map = [&]() {
+      return static_cast<const std::uint8_t*>(glMapBufferRange(
+          GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT));
+    };
+    const auto* mapped = map();
+    if (mapped == nullptr) {
+      // Some desktop drivers return null while the PBO transfer is still in flight instead of
+      // blocking the map call. Finish that transfer and retry the same frame before falling back
+      // to a synchronous colour read; otherwise one failed map would leave pendingCount_ stuck and
+      // force every later frame through the slow path.
+      glFinish();
+      mapped = map();
+    }
     if (mapped == nullptr) {
       glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
       return false;
@@ -236,7 +247,12 @@ bool Yuv420Pass::convertAsync(gl::Texture& source, std::vector<std::uint8_t>& ou
   if (!request(source)) return false;
   if (!collect) return true;
   frameReady = takePending(out);
-  return frameReady;
+  if (frameReady) return true;
+  // The current frame is still available to the caller's synchronous fallback. Drop both PBO
+  // entries so a transient map failure cannot leave the double buffer permanently full.
+  pendingCount_ = 0;
+  readSlot_ = writeSlot_;
+  return false;
 }
 
 } // namespace rechigros::render::fx

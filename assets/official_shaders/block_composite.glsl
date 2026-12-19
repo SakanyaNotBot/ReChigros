@@ -8,7 +8,7 @@
 //   screenTexture  scene colour copy
 //   displaceMap    BlockNoise1    sparkMap PointNoise    noiseMap FD_Noise_00000
 //   composeRT      enabled, disabled, ready, subtract fade at screen/8 Point
-//   effectRT       x = edge ring (screen/4 Bilinear)
+//   effectRT       x = edge ring, alpha = full-resolution active coverage (Bilinear)
 //   maskA  R active-normal | G active-subtract
 //          B disabled/ready-normal | A disabled/ready-subtract fade
 //   maskB  R disabled/ready-subtract | G ready-normal
@@ -185,7 +185,12 @@ void main() {
         effectUv = revealTransform.xy + (uv - revealTransform.xy) / revealTransform.z;
     }
     mediump vec4 composed = texture2D(composeRT, effectUv);
-    mediump float compose = composed.r;
+    mediump vec4 edgeSample = texture2D(effectRT, effectUv);
+    // Compose stays screen/8 and feeds only the displaced material body. The silhouette comes
+    // from the edge pre-pass alpha alone: taking the union with the point-sampled reduced
+    // target would add whole 8-pixel cells outside the real geometry and put the outline back
+    // on the reduced grid.
+    mediump float compose = edgeSample.a;
     mediump float disabled = composed.g;
 
     // Unlit/DisabledBlock is its own full-screen pass in the official renderer, drawn over the
@@ -215,8 +220,10 @@ void main() {
 
     mediump float ready18 = composed.b * abs(texture2D(maskA, effectUv).b - composed.a);
 
-    vec2 eUv = (floor(effectUv * effectSize) + 0.5) / effectSize;
-    mediump float edge = texture2D(effectRT, eUv).r;
+    // effectRT is the linear-filtered full-resolution edge target. Avoid re-quantising its
+    // sample coordinate; the explicit point snap made the zone outline look like low-resolution
+    // mode on large Windows/iOS drawables.
+    mediump float edge = edgeSample.r;
 
     // Hover camera output is point-filtered at screen/8.
     vec2 hRes = maskSize;
