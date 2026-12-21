@@ -117,7 +117,7 @@ bool adaptRpeNoiseSkin(Ordered& config, std::map<std::string, std::string>& sour
   if (!config.is_object() || config.contains("padding")) return false;
   const auto key = rpeNoiseSkinFingerprint(config, sources);
   const bool ocean = key == "24481:85fe9955:ea87701d";
-  if (!ocean && key != "29552:8068e241:baf581ad" && key != "23871:2dc1ff89:bb2d15b") return false;
+  if (!ocean && key != "29552:8068e241:baf581ad" && key != "23888:80e02b04:ffa256a8") return false;
   config["padding"] = {{"pixels", 32}, {"screenWidth", 0.071}, {"screenHeight", 0.071},
       {"screen", false}, {"geometryOnly", true}};
   if (ocean) {

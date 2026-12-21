@@ -149,7 +149,6 @@ private:
     gl::Framebuffer screens[2];
     NoiseTargetFrame screenFrame, maskFrame;
     gl::Framebuffer mask, fullMask, warning, warningMask;
-    NoiseTargetFrame warningFrame;
     unsigned stencil{};
     double lastSeconds{-1.0e300};
     int width{}, height{};

@@ -307,7 +307,7 @@ void main() {
         touchCol = tGlow * 0.5 + pick;
     }
 
-    vec3 col = touchCol * hoverStrength + shine + body + zoneUnder * (1.0 - alphaOut);
-
-    gl_FragColor = vec4(col, 1.0);
+    // The normalized camera target clamps the source before One/OneMinusSrcAlpha.
+    vec3 source = clamp(touchCol * hoverStrength + shine + body, 0.0, 1.0);
+    gl_FragColor = vec4(source + zoneUnder * (1.0 - alphaOut), 1.0);
 }

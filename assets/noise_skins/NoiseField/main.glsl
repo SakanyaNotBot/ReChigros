@@ -318,6 +318,6 @@ void main() {
     if (hover > 0.0001) rgb += nfTouchEffect(uv);
 
     vec4 behind = texture2D(screenTexture, uv);
-    gl_FragColor = vec4(rgb + behind.rgb * (1.0 - alpha),
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) + behind.rgb * (1.0 - alpha),
                          alpha + behind.a * (1.0 - alpha));
 }
