@@ -377,7 +377,7 @@ int main(int argc, char** argv) try {
     using namespace rechigros::render::fx;
     const auto key = rpeNoiseSkinFingerprint(config, sources);
     std::cout << "fingerprint=" << key << '\n';
-    require(key == (ocean ? "24481:85fe9955:ea87701d" : "29552:8068e241:baf581ad"),
+    require(key == (ocean ? "24481:85fe9955:ea87701d" : "23871:2dc1ff89:bb2d15b"),
         "a known skin matches the independently recorded content signature");
     require(adaptRpeNoiseSkin(config, sources), "a pinned skin receives its matching guard-band settings");
     require(config["padding"]["geometryOnly"] == true && config["padding"]["screen"] == false,

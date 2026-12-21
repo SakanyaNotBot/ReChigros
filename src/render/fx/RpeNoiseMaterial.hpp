@@ -1,15 +1,11 @@
 #pragma once
 
 #include "rechigros/game/RpeNoiseArea.hpp"
-#include "rechigros/render/gl/Framebuffer.hpp"
-#include "rechigros/render/gl/ShaderProgram.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace rechigros::game { struct RpeCameraFrame; }
@@ -75,35 +71,5 @@ RpeNoiseCoverage buildRpeNoiseCoverage(int width, int height,
     const std::vector<game::RpeNoiseRuntime>* runtimes = nullptr,
     float viewportWidth = 0.0F, float viewportHeight = 0.0F,
     const RpeNoiseRasterGrid* grid = nullptr);
-
-class RpeNoiseMaterial final {
-public:
-  bool prepare(const std::filesystem::path& assetRoot, gl::Texture* displace,
-      gl::Texture* spark, gl::Texture* noise);
-  void release();
-  void setViewport(int width, int height) {
-    viewportWidth_ = std::max(1, width);
-    viewportHeight_ = std::max(1, height);
-  }
-  bool valid() const noexcept { return material_.valid() && noiseWidth_ > 0; }
-  gl::Texture* draw(gl::Texture& scene, gl::Framebuffer (&screens)[2],
-      const RpeNoiseCoverage& coverage, double seconds,
-      const std::vector<RpeNoiseTouchSample>& touches, int layerMask = 3);
-
-private:
-  void uploadParameters(double seconds);
-  gl::ShaderProgram material_;
-  gl::Texture* displace_{};
-  gl::Texture* spark_{};
-  gl::Texture* noise_{};
-  std::vector<std::uint8_t> displacementPixels_;
-  int noiseWidth_{}, noiseHeight_{};
-  std::vector<std::uint8_t> hoverPixels_;
-  int hoverWidth_{}, hoverHeight_{};
-  gl::Texture effect_, aux_;
-  int effectWidth_{}, effectHeight_{};
-  std::vector<std::uint8_t> effectPixels_, current_, next_;
-  int viewportWidth_{}, viewportHeight_{};
-};
 
 } // namespace rechigros::render::fx

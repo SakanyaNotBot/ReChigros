@@ -12,7 +12,6 @@ uniform vec4 outlineColor;                   // %1.0,0.33018857,0.33018857,1.0% 
 uniform float fillOpacity;                  // %0.667% 0.0..1.0
 uniform float fillStrength;                 // %0.667% 0.0..1.0
 uniform float edgeOpacity;                  // %0.8% 0.0..2.0
-uniform float glowIntensity;                // %0.8% 0.0..2.0
 uniform float backgroundPixelScale;         // %6.0% 1.0..32.0
 uniform float activeDisplaceSpeed;          // %1.5% 0.0..10.0
 uniform float activeDisplaceStrength;       // %0.15% 0.0..1.0
@@ -27,7 +26,6 @@ uniform float touchRadius;                  // %0.25% 0.02..0.30
 
 // Engine-provided inputs and standard intermediate textures.
 uniform sampler2D screenTexture;
-uniform sampler2D blockMask;
 uniform sampler2D composeRT;
 uniform sampler2D effectRT;
 uniform sampler2D readyComposeRT;
@@ -40,13 +38,13 @@ uniform sampler2D pointNoise;
 uniform sampler2D fieldNoise;
 // @texture tex/FD_Noise.png wrap=mirror filter=nearest colorspace=linear alphaMode=straight
 uniform vec2 screenSize;
+uniform vec2 composeRTSize;
 uniform vec2 effectRTSize;
 uniform float time;
 uniform int touchCount;
 uniform vec4 touchPoints[32];
 
 // Fixed official material parameters that are intentionally NOT editor knobs.
-const float maskPixelScale = 8.0;
 const float displaceBlendIntensity = 0.41100001335144043;
 const vec2 activeDisplaceDirection = vec2(1.0,1.0);
 const vec2 activeDisplaceMapST = vec2(0.80,0.30);
@@ -74,21 +72,6 @@ const float touchPosShineSpeed = 43.0;
 const float touchPosSDFFalloff = 0.4099999964237213;
 const float touchPosSDFSmoothness = 0.4699999988079071;
 
-float nfBit(float value, float position) {
-    return mod(floor(value / exp2(position)), 2.0);
-}
-// IMPORTANT: blockMask is FULL RESOLUTION R8, sampled with GL_NEAREST.
-// Each pixel encodes SIX Boolean masks that have already passed the agreed
-// subtraction threshold before packing, bit order 0..5:
-// ANormal, ASubtract, D+R Normal, D+R Subtract, R Normal, R Subtract.
-float nfMaskBit(vec2 p, float bit) {
-    // Sample at the CENTER of the original source RT pixel (Screen/8 by default).
-    // Host allocates those RTs at floor(screenSize / maskPixelScale).
-    vec2 msz = max(floor(screenSize / max(maskPixelScale, 1.0)), vec2(1.0));
-    vec2 q = (floor(p * msz) + 0.5) / msz;
-    float maskWord = floor(texture2D(blockMask, q).r * 255.0 + 0.5);
-    return nfBit(maskWord, bit);
-}
 vec2 nfPixelCenter(vec2 p, float scale) {
     float s = max(scale, 1.0);
     return (floor(p * screenSize / s) * s + vec2(s * 0.5)) / screenSize;
@@ -122,7 +105,6 @@ vec3 nfVariant(float s, float v) {
 }
 vec3 nfEdge() { return nfVariant(1.0,1.0); }
 vec3 nfFill() { return nfVariant(1.0,0.713207483291626); }
-vec3 nfGlow() { return nfVariant(1.2253520800891937,1.0); }
 vec3 nfSpark() { return nfVariant(1.0676054460523543,1.0); }
 vec3 nfDisabledFill() { return nfVariant(1.0794083394988696,0.4970000088214874); }
 vec3 nfDisabledSpark() { return nfVariant(1.1197181312580806,0.31132078170776367); }
@@ -276,23 +258,15 @@ void main() {
     float limit = (8.0 / 9.0) * (screenSize.y / screenSize.x);
     if (abs(uv.x - 0.5) > limit) { gl_FragColor = texture2D(screenTexture, uv); return; }
 
-    vec4 effect = texture2D(effectRT, uv);
-    // The reduced compose target keeps feeding the material body. The silhouette comes from
-    // effect.a alone, because a union with the point-sampled reduced target would add whole
-    // 8-pixel cells outside the real geometry and pin the outline to the reduced grid.
-    float comp = effect.a;
-    // The edge target is already configured with linear filtering. Sampling its normalized
-    // coordinate directly keeps the ring smooth on high-density drawables; point-snapping here
-    // made Windows/iOS edges resemble the global low-resolution mode.
-    float edge = effect.r;
-    float glow = effect.g;
+    vec2 edgeCell = floor(uv * (composeRTSize * 2.0));
+    vec2 cellUV = (floor(edgeCell * 0.5) + 0.5) / composeRTSize;
+    float comp = texture2D(composeRT, cellUV).r;
+    vec2 edgeUV = (edgeCell + 0.5) / effectRTSize;
+    float edge = texture2D(effectRT, edgeUV).r;
+    vec2 warning = texture2D(readyComposeRT, cellUV).rg;
+    float rd = warning.r * warning.g;
 
-    float dn = nfMaskBit(uv, 4.0);
-    float ds = nfMaskBit(uv, 5.0);
-    float ready = texture2D(readyComposeRT, uv).r;
-    float rd = ready * abs(ds - dn);
-
-    float sum = glow + edge + comp;
+    float sum = edge + comp;
     float total = rd + sum + texture2D(touchHoverRT, uv).r;
     if (total - 0.0001 < 0.0) { gl_FragColor = texture2D(screenTexture, uv); return; }
 
@@ -301,8 +275,6 @@ void main() {
 
     if (sum > 0.0001) {
         float edgeTerm = edge * edgeOpacity;
-        float glowAdj = glow * (1.0 - (edge + comp));
-        float glowTerm = glowAdj * glowIntensity;
 
         vec2 dir = normalize(activeDisplaceDirection);
         vec2 perp = vec2(-dir.y, dir.x);
@@ -329,17 +301,13 @@ void main() {
         vec3 fillBase = nfFill() - vec3(dispAvg * displaceBlendIntensity);
         vec3 fill = fillBase + fillStrength * (processed - fillBase);
 
-        rgb = fill * comp
-            + nfEdge() * edgeTerm
-            + nfGlow() * glowTerm;
+        rgb = fill * comp + nfEdge() * edgeTerm;
 
         rgb *= 1.0 + nfTouchShine(uv, disp * activeDisplaceStrength);
-        alpha = comp * fillOpacity + edgeTerm + glowTerm;
+        alpha = clamp(comp * fillOpacity + edgeTerm, 0.0, 1.0);
     }
 
-    // ActiveBlock also reproduces the Ready pulse. Because ActiveBlock uses
-    // Blend One / OneMinusSrcAlpha and this Ready branch contributes no alpha,
-    // it is additive exactly as in the extracted shader.
+    // Add the ready pulse once, after the scene copy used for refraction.
     if (rd > 0.0001) {
         float pulse = sin(time * shineSpeed) * 0.5 + 1.0;
         vec3 shine = vec3(1.0) * shineBrightness * pulse;
@@ -349,8 +317,6 @@ void main() {
     float hover = texture2D(touchHoverRT, uv).r;
     if (hover > 0.0001) rgb += nfTouchEffect(uv);
 
-    // IMPORTANT: this is the source value from Unlit/ActiveBlock. Do NOT manually
-    // mix the destination here. Fixed-function state is One / OneMinusSrcAlpha.
     vec4 behind = texture2D(screenTexture, uv);
     gl_FragColor = vec4(rgb + behind.rgb * (1.0 - alpha),
                          alpha + behind.a * (1.0 - alpha));

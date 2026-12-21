@@ -102,6 +102,8 @@ public:
 private:
   struct Resource;
   struct TouchTimelines;
+  struct DefaultMaterial;
+  std::unique_ptr<DefaultMaterial> material_;
   struct TargetSpec {
     float scaleX{1.0F}, scaleY{1.0F};
     int channels{4};

@@ -81,11 +81,6 @@ constexpr int kMsaaSamples = 4;
 // Head textures paint in this order so drag sits behind taps and flicks on top.
 constexpr int kHeadDrawOrder[3] = {kNoteTypeDrag, kNoteTypeTap, kNoteTypeFlick};
 
-// Height of the hover disc a held finger paints inside a zone, as a fraction of the view
-// height: a 44 px sprite at 100 units per world unit, scaled 11.5 and viewed at 5 world units
-// per half height.
-constexpr float kHoverSpriteHeightFraction = 44.0F / 100.0F * 11.5F / 10.0F;
-
 constexpr float kNoteWidthBaseRatio = 0.1234375F;
 
 // Displays narrower than 16:9 shrink the notes; wider displays are untouched.
@@ -281,7 +276,7 @@ struct GameRenderer::Impl {
     hudArtwork.pause = hudArtwork.timerLine = hudArtwork.noteRing = nullptr;
     hudArtwork.hitOffsetArrow = nullptr;
     effectGlitchMap = effectGlitchDogMap = effectDisplaceMap = nullptr;
-    blockDisplaceMap = blockSparkMap = blockNoiseMap = officialBlockNoiseMap = nullptr;
+    blockDisplaceMap = blockSparkMap = officialBlockNoiseMap = nullptr;
     headTextureList.clear();
   }
 
@@ -412,7 +407,6 @@ struct GameRenderer::Impl {
   // Noise maps the screen-space composite samples while it distorts a zone.
   gl::Texture* blockDisplaceMap{};
   gl::Texture* blockSparkMap{};
-  gl::Texture* blockNoiseMap{};
   gl::Texture* officialBlockNoiseMap{};
 
   // HUD artwork, grouped so the HUD pass receives it as one value.
@@ -787,20 +781,14 @@ void GameRenderer::Impl::prepareForChart(game::Chart* chart) {
     }
     if (effectDisplaceMap != nullptr) effectDisplaceMap->setFilter(true);
   }
-  if (!chart->blockAreaList.empty() && !blockComposite.ready()) {
+  if ((!chart->blockAreaList.empty() || !chart->rpeNoiseAreas.empty()) && !blockDisplaceMap) {
     blockDisplaceMap = textures.loadAssetFlipped("official_textures/BlockNoise1.png");
     blockSparkMap = textures.loadAssetFlipped("official_textures/PointNoise.png");
-    officialBlockNoiseMap = textures.loadAssetFlipped("official_textures/BlockTouchNoise.png");
-    for (auto* texture : {blockDisplaceMap, officialBlockNoiseMap}) {
-      if (texture == nullptr) continue;
-      texture->setFilter(false);
-      texture->setWrapMirrored(true, true);
-    }
-    if (blockSparkMap != nullptr) {
-      blockSparkMap->setFilter(false);
-      blockSparkMap->setWrapRepeat(true, true);
-    }
+    officialBlockNoiseMap = textures.loadAssetFlipped("official_textures/FD_Noise_00000.png");
+  }
+  if (!chart->blockAreaList.empty() && !blockComposite.ready()) {
     (void)blockComposite.prepare(assets, blockDisplaceMap, blockSparkMap, officialBlockNoiseMap);
+    blockComposite.resize(width, height);
   }
   // The chart-shader setting skips loading the storyboard chain entirely, so no
   // effect program is compiled for a run that will not draw one.
@@ -810,7 +798,7 @@ void GameRenderer::Impl::prepareForChart(game::Chart* chart) {
   chain.setAuxTextures(effectGlitchMap, effectGlitchDogMap, effectDisplaceMap);
   if (!chart->rpeNoiseAreas.empty()) {
     rpeNoise.prepare(chart->packDir, chart->rpeNoiseLayers, assets, blockDisplaceMap,
-        blockSparkMap, blockNoiseMap);
+        blockSparkMap, officialBlockNoiseMap);
     rpeNoise.resize(width, height);
   } else {
     rpeNoise.release();
@@ -1845,8 +1833,7 @@ void GameRenderer::Impl::prepareSceneTargets() {
   pongFbo.resize(width, height);
   aaFbo.resize(width, height);
   msaaFbo.reset();
-  blockComposite.resize(width, height);
-  rpeNoise.resize(width, height);
+  if (blockComposite.ready()) blockComposite.resize(width, height);
   backgroundBlur.invalidate();
   pauseBackdrop.warmUp(width, height);
   pauseHudBlur.warmUp(width, height);
@@ -2246,7 +2233,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
       hudInsideScene = true;
       gl::logErrors("scene.hud");
     }
-    // Zone masks, coverage/edge/glow pre-passes, then replace the frame inside the
+    // Zone masks, coverage and edge pre-passes, then replace the frame inside the
     // zones with the displaced resample. The composite restores the target and viewport
     // it found, so no binding fix-up is needed afterwards. The staging vectors are reused
     // between frames so a zone frame does not allocate.
@@ -2265,7 +2252,7 @@ void GameRenderer::Impl::drawScene(const RenderFrameInput& input, game::Chart* c
     // the shader is told about.
     {
       hoverPoints.clear();
-      const float hoverSize = kHoverSpriteHeightFraction *
+      const float hoverSize = fx::BlockCompositePass::HOVER_HEIGHT *
           std::max(1.0F, static_cast<float>(height));
       for (int index = 0; index < std::clamp(input.touches.count, 0, 10); ++index) {
         const auto& point = input.touches.points[index];
@@ -2531,8 +2518,8 @@ void GameRenderer::prefetchChartTextures(const game::Chart& chart, bool disableC
   impl_->prefetchLineTextures(chart);
   if (!disableChartShader) impl_->chain.prefetchAuxTextures(impl_->assets, chart.prprEffects);
   std::vector<std::string> assets;
-  if (!chart.blockAreaList.empty()) assets = {"official_textures/BlockNoise1.png",
-      "official_textures/PointNoise.png", "official_textures/BlockTouchNoise.png"};
+  if (!chart.blockAreaList.empty() || !chart.rpeNoiseAreas.empty()) assets = {"official_textures/BlockNoise1.png",
+      "official_textures/PointNoise.png", "official_textures/FD_Noise_00000.png"};
   if (chart.levelEffects != nullptr || std::any_of(chart.prprEffects.begin(), chart.prprEffects.end(),
       [](const auto& effect) { return effect.shader.starts_with("official_"); })) {
     assets.insert(assets.end(), {"official_textures/Glitch4in1.png", "official_textures/GlitchMap.png",

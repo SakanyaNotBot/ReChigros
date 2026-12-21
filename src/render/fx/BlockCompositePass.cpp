@@ -16,26 +16,24 @@ namespace {
 const char* const kPrepassShader = "official_shaders/block_prepass.glsl";
 const char* const kCompositeShader = "official_shaders/block_composite.glsl";
 
-// Material values the shipped shader reads from its uniform arrays. The rows follow the
-// order the shader declares them in: compose transform and strength, then the active and
-// disabled looks, then the spark and shine controls.
+// Active, disabled, ready and touch parameters shared by both chart formats.
 constexpr float kMatParams[8][4] = {
-    {0.8F, 0.667F, 0.667F, 0.0F},
+    {0.8F, 0.667F, 0.667F, 3.5F},
     {5.69F, 0.2F, 2.39F, 0.411F},
     {1.5F, 0.15F, 6.0F, 37.9F},
-    {0.12F, 0.0F, 0.5F, 0.47F},
+    {0.12F, 0.4F, 0.5F, 0.47F},
     {0.41F, 0.03F, 60.0F, 1.0F},
     {0.48F, 1.0F, 0.11F, 0.63F},
     {0.34F, 9.3F, 0.0F, 0.0F},
-    {8.0F, 0.0F, 0.0F, 0.0F},
+    {8.0F, 2.0F, 0.0F, 0.0F},
 };
 
 constexpr float kMatColors[7][4] = {
     {1.0F, 0.3301886F, 0.3301886F, 1.0F},
     {0.7132075F, 0.235493F, 0.235493F, 1.0F},
-    {1.0F, 0.1792452F, 0.1792452F, 1.0F},
+    {0.3113208F, 0.0778302F, 0.0778302F, 1.0F},
     {1.0F, 0.2849057F, 0.2849057F, 1.0F},
-    {0.497F, 0.13766898F, 0.13766898F, 0.4F},
+    {0.497F, 0.137669F, 0.137669F, 1.0F},
     {1.0F, 0.0F, 0.0F, 1.0F},
     {1.0F, 1.0F, 1.0F, 1.0F},
 };
@@ -64,7 +62,7 @@ const char* const kMaskFragmentSource = R"(
 in vec4 vColor;
 out vec4 fragmentColor;
 void main() {
-  fragmentColor = vColor;
+  fragmentColor = floor(vColor * 255.0 + 0.5) / 255.0;
 }
 )";
 
@@ -173,21 +171,29 @@ std::array<float, 2> BlockRevealTransform::toScenePoint(float x, float y) const 
 
 bool BlockCompositePass::prepare(
     const std::filesystem::path& assetRoot, gl::Texture* displace, gl::Texture* spark,
-    gl::Texture* noise) noexcept {
+    gl::Texture* noise, bool packed) noexcept {
   // Keep the allocated targets across a rebuild: a caller that prepared once and then
   // re-prepared (a chart switch) must not lose its viewport size.
   const int previousWidth = width_;
   const int previousHeight = height_;
   release();
+  packed_ = packed;
   displaceMap_ = displace;
   sparkMap_ = spark;
   noiseMap_ = noise;
+  for (auto* texture : {displaceMap_, noiseMap_}) {
+    if (!texture) continue;
+    texture->setFilter(false);
+    texture->setWrapMirrored(true, true);
+  }
+  if (sparkMap_) {
+    sparkMap_->setFilter(false);
+    sparkMap_->setWrapRepeat(true, true);
+  }
   assetRoot_ = assetRoot;
   const std::string prepass = readShader(assetRoot, kPrepassShader);
   const std::string composite = readShader(assetRoot, kCompositeShader);
   if (prepass.empty() || composite.empty()) return false;
-  // The sources are already written against the legacy ES spelling; the program rewrites
-  // them for the active context.
   if (!prepass_.build(prepass.c_str())) return false;
   if (!composite_.build(composite.c_str())) return false;
   ensureMaskRasteriser();
@@ -198,6 +204,8 @@ bool BlockCompositePass::prepare(
 
 void BlockCompositePass::release() noexcept {
   ready_ = false;
+  packed_ = false;
+  packedMask_ = packedFades_ = nullptr;
   prepass_.release();
   composite_.release();
   maskProgram_.reset();
@@ -215,10 +223,7 @@ void BlockCompositePass::release() noexcept {
   hoverReady_ = false;
   width_ = 0;
   height_ = 0;
-  uploadedDilateWidth_ = 0;
-  uploadedDilateHeight_ = 0;
   materialsUploaded_ = false;
-  dilateTexelUploaded_ = false;
   stageLeft_ = stageTop_ = stageRight_ = stageBottom_ = 0.0F;
 }
 
@@ -247,6 +252,7 @@ void BlockCompositePass::ensureMaskRasteriser() noexcept {
 }
 
 void BlockCompositePass::resize(int width, int height) noexcept {
+  if (width == width_ && height == height_ && allocated()) return;
   // Allocating a target leaves it bound and the caller is usually mid-frame, so the
   // previous binding and viewport are restored before returning.
   GLint previousFbo = 0;
@@ -255,28 +261,31 @@ void BlockCompositePass::resize(int width, int height) noexcept {
   glGetIntegerv(GL_VIEWPORT, previousViewport);
   width_ = std::max(1, width);
   height_ = std::max(1, height);
-  // The disabled/ready/hover masks and the displaced body keep the shipped screen/8
-  // resolution. Active mask A is also consumed directly by the full-resolution edge pass,
-  // so it is rasterised separately at the drawable size while the body still samples it at
-  // screen/8 in the compose pass.
-  const int maskWidth = reducedSize(width_, MASK_DIVISOR);
-  const int maskHeight = reducedSize(height_, MASK_DIVISOR);
-  maskFbo_[0].resize(width_, height_);
-  maskFbo_[0].color().setFilter(false);
-  for (int index = 1; index < 3; ++index) {
-    maskFbo_[index].resize(maskWidth, maskHeight);
-    maskFbo_[index].color().setFilter(false);
+  // The masks and the displaced coverage keep the shipped screen/8 grid. A packed layer
+  // already supplies geometry, so only its hover camera needs storage.
+  const int columns = reducedSize(width_, MASK_DIVISOR);
+  const int rows = reducedSize(height_, MASK_DIVISOR);
+  if (!packed_) {
+    maskFbo_[0].resize(columns, rows);
+    maskFbo_[2].resize(columns, rows, 2);
+    maskFbo_[0].color().setFilter(false);
+    maskFbo_[2].color().setFilter(false);
   }
-  compose_.resize(reducedSize(width_, COMPOSE_DIVISOR),
-      reducedSize(height_, COMPOSE_DIVISOR));
+  maskFbo_[1].resize(columns, rows);
+  maskFbo_[1].color().setFilter(false);
+  compose_.resize(columns, rows);
   compose_.color().setFilter(false);
-  effect_.resize(reducedSize(width_, EDGE_DIVISOR),
-      reducedSize(height_, EDGE_DIVISOR));
+  effect_.resize(columns * EDGE_SCALE, rows * EDGE_SCALE, 1);
   effect_.color().setFilter(true);
   setStageRect(0.0F, 0.0F, static_cast<float>(width_), static_cast<float>(height_));
   glBindFramebuffer(GL_FRAMEBUFFER, static_cast<unsigned int>(previousFbo));
   glViewport(previousViewport[0], previousViewport[1], previousViewport[2],
       previousViewport[3]);
+}
+
+void BlockCompositePass::setPackedMask(gl::Texture& mask, gl::Texture* fades) noexcept {
+  packedMask_ = &mask;
+  packedFades_ = fades;
 }
 
 void BlockCompositePass::setRevealTransform(BlockRevealTransform transform) noexcept {
@@ -306,7 +315,7 @@ void BlockCompositePass::clearMasks() noexcept {
 
 void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQuads,
     const std::vector<BlockMaskQuad>& maskBQuads) noexcept {
-  if (!maskFbo_[0].valid() || !maskFbo_[1].valid()) return;
+  if (!allocated()) return;
   ensureMaskRasteriser();
   if (!maskProgram_.valid() || maskVao_ == 0 || maskVbo_ == 0) return;
 
@@ -320,6 +329,7 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
   const GLboolean blendWasOn = glIsEnabled(GL_BLEND);
   const GLboolean scissorWasOn = glIsEnabled(GL_SCISSOR_TEST);
   const GLboolean depthWasOn = glIsEnabled(GL_DEPTH_TEST);
+  const GLboolean ditherWasOn = glIsEnabled(GL_DITHER);
   GLint blendState[6] = {GL_ONE, GL_ZERO, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_FUNC_ADD};
   glGetIntegerv(GL_BLEND_SRC_RGB, &blendState[0]);
   glGetIntegerv(GL_BLEND_DST_RGB, &blendState[1]);
@@ -330,6 +340,7 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
 
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_DEPTH_TEST);
+  glDisable(GL_DITHER);
   glEnable(GL_BLEND);
   glBlendEquation(GL_FUNC_ADD);
   glBlendFunc(GL_ONE, GL_ONE);
@@ -449,6 +460,7 @@ void BlockCompositePass::rasteriseMasks(const std::vector<BlockMaskQuad>& maskAQ
   glBlendEquationSeparate(static_cast<GLenum>(blendState[4]), static_cast<GLenum>(blendState[5]));
   glBlendFuncSeparate(static_cast<GLenum>(blendState[0]), static_cast<GLenum>(blendState[1]),
       static_cast<GLenum>(blendState[2]), static_cast<GLenum>(blendState[3]));
+  if (ditherWasOn) glEnable(GL_DITHER);
   if (blendWasOn) glEnable(GL_BLEND); else glDisable(GL_BLEND);
   if (depthWasOn) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
   if (scissorWasOn) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
@@ -502,14 +514,42 @@ bool BlockCompositePass::ensureHoverProgram(const std::filesystem::path& assetRo
   return hoverTexture_.valid();
 }
 
-void BlockCompositePass::uploadMaterials() {
-  if (materialsUploaded_) return;
+void BlockCompositePass::uploadMaterials(const Parameters* parameters) {
+  const bool custom = parameters && !parameters->empty();
+  if (materialsUploaded_ && !custom) return;
   auto& program = composite_.program();
-  program.use();
-  glUniform4fv(program.uniform("matParams[0]"), 8, &kMatParams[0][0]);
+  float params[8][4], extra[5][4];
+  std::memcpy(params, kMatParams, sizeof(params));
+  std::memcpy(extra, kMatExtra, sizeof(extra));
+  float hover = 1.0F;
+  program.set4f("outlineColor", 0, 0, 0, 0);
+  if (custom) {
+    const auto apply = [&](const char* name, float& value) {
+      const auto it = parameters->find(name);
+      if (it != parameters->end() && it->second.size() == 1) value = it->second.front();
+    };
+    apply("edgeOpacity", params[0][0]);
+    apply("fillStrength", params[0][1]);
+    apply("fillOpacity", params[0][2]);
+    apply("activeSparkMapOpacity", params[1][0]);
+    apply("backgroundPixelScale", params[2][2]);
+    apply("shineSpeed", params[2][3]);
+    apply("shineBrightness", params[3][0]);
+    apply("disabledFillOpacity", params[3][1]);
+    apply("touchPosBrightness", params[7][1]);
+    apply("touchHoverStrength", hover);
+    apply("activeDisplaceSpeed", extra[1][2]);
+    apply("activeDisplaceStrength", extra[1][3]);
+    if (const auto it = parameters->find("outlineColor"); it != parameters->end() && it->second.size() == 4) {
+      const auto& c = it->second;
+      program.set4f("outlineColor", c[0], c[1], c[2], 1.0F);
+    }
+  }
+  program.set1f("hoverStrength", hover);
+  glUniform4fv(program.uniform("matParams[0]"), 8, &params[0][0]);
   glUniform4fv(program.uniform("matColors[0]"), 7, &kMatColors[0][0]);
-  glUniform4fv(program.uniform("matExtra[0]"), 5, &kMatExtra[0][0]);
-  materialsUploaded_ = true;
+  glUniform4fv(program.uniform("matExtra[0]"), 5, &extra[0][0]);
+  materialsUploaded_ = !custom;
 }
 
 void BlockCompositePass::runPrepasses(float chartTimeSec) {
@@ -523,41 +563,30 @@ void BlockCompositePass::runPrepasses(float chartTimeSec) {
   auto& program = prepass_.program();
   program.use();
   program.set1f("time", chartTimeSec / TIME_DIVISOR);
-  program.set2f("displaceDirection", DISPLACE_DIRECTION, DISPLACE_DIRECTION);
   program.set4f("composeParams", kMatExtra[0][0], kMatExtra[0][1], kMatExtra[0][2],
       kMatExtra[0][3]);
-  const int dilateWidth = std::max(1, effect_.width());
-  const int dilateHeight = std::max(1, effect_.height());
-  if (!dilateTexelUploaded_ || uploadedDilateWidth_ != dilateWidth
-      || uploadedDilateHeight_ != dilateHeight) {
-    program.set2f("dilateTexel", 1.0F / static_cast<float>(dilateWidth),
-        1.0F / static_cast<float>(dilateHeight));
-    uploadedDilateWidth_ = dilateWidth;
-    uploadedDilateHeight_ = dilateHeight;
-    dilateTexelUploaded_ = true;
-  }
 
   glDisable(GL_BLEND);
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_SCISSOR_TEST);
 
-  // Coverage of both zone layers, displaced for the visible ones and plain for the
-  // warning silhouette.
   compose_.bind();
-  glViewport(0, 0, compose_.width(), compose_.height());
   program.set1i("passMode", 0);
+  program.set1i("packedMask", packed_);
+  program.set1i("hasFades", packedFades_ != nullptr);
   bindTexture(0, "displaceMap", displaceMap_, program);
-  bindTexture(1, "maskA", &maskFbo_[0].color(), program);
+  bindTexture(1, "maskA", packed_ ? packedMask_ : &maskFbo_[0].color(), program);
   bindTexture(2, "maskB", &maskFbo_[1].color(), program);
-  bindTexture(3, "composeRT", &compose_.color(), program);
-  bindTexture(4, "readyMask", &maskFbo_[2].color(), program);
+  bindTexture(4, "readyMask", packed_ ? (packedFades_ ? packedFades_ : packedMask_)
+                                      : &maskFbo_[2].color(), program);
+  // composeRT stays an active sampler of this program, so its unit must not still hold
+  // the target compose_ writes to.
+  bindTexture(3, "composeRT", nullptr, program);
   FullscreenQuad::instance().draw();
 
-  // One dilation step produces the outline of the covered area.
+  // One dilation step at twice the camera resolution.
   effect_.bind();
-  glViewport(0, 0, effect_.width(), effect_.height());
-  glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
-  glClear(GL_COLOR_BUFFER_BIT);
+  bindTexture(3, "composeRT", &compose_.color(), program);
   program.set1i("passMode", 2);
   FullscreenQuad::instance().draw();
 
@@ -570,7 +599,8 @@ void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec) {
   draw(scene, chartTimeSec, TouchState{});
 }
 
-void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const TouchState& touch) {
+void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const TouchState& touch,
+    const Parameters* parameters) {
   if (!ready_ || !composite_.valid() || !scene.valid()) return;
   if (!compose_.valid() || !effect_.valid()) return;
   if (!FullscreenQuad::instance().ensure()) return;
@@ -600,18 +630,15 @@ void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const Touc
 
   auto& program = composite_.program();
   program.use();
-  uploadMaterials();
+  uploadMaterials(parameters);
   program.set1f("time", chartTimeSec / TIME_DIVISOR);
   program.set1f("timeY", chartTimeSec);
   program.set2f("screenSize", static_cast<float>(width_), static_cast<float>(height_));
-  program.set2f("maskSize", static_cast<float>(maskFbo_[1].width()),
-      static_cast<float>(maskFbo_[1].height()));
-  program.set2f("effectSize", static_cast<float>(effect_.width()),
-      static_cast<float>(effect_.height()));
+  program.set4f("viewport", static_cast<float>(previousViewport[0]), static_cast<float>(previousViewport[1]),
+      static_cast<float>(previousViewport[2]), static_cast<float>(previousViewport[3]));
   program.set4f("stageRect", stageLeft_, stageTop_, stageRight_, stageBottom_);
   program.set3f("revealTransform", revealTransform_.centerX / static_cast<float>(width_),
       1.0F - revealTransform_.centerY / static_cast<float>(height_), revealTransform_.scale);
-  program.set2f("displaceDirection", DISPLACE_DIRECTION, DISPLACE_DIRECTION);
   // Touch hover state: the live held points, and a shine that runs on
   // real time rather than the chart clock so a paused chart does not freeze the glow.
   const int touchCount = std::clamp(touch.count, 0, 10);
@@ -631,16 +658,15 @@ void BlockCompositePass::draw(gl::Texture& scene, float chartTimeSec, const Touc
   // Shine wave: (low + (1 - low) * (sin(speed * realTime) * 0.5 + 0.5)) * brightness,
   // with speed 43, low 0.63 and brightness 2.0.
   const float wave = static_cast<float>(std::sin(43.0F * touch.realTimeSec)) * 0.5F + 0.5F;
-  program.set1f("touchShineValue", (0.63F + (1.0F - 0.63F) * wave) * 2.0F);
+  program.set1f("touchShineValue", 0.63F + (1.0F - 0.63F) * wave);
 
   bindTexture(0, "screenTexture", &scene, program);
   bindTexture(1, "displaceMap", displaceMap_, program);
   bindTexture(2, "sparkMap", sparkMap_, program);
   bindTexture(3, "composeRT", &compose_.color(), program);
   bindTexture(4, "effectRT", &effect_.color(), program);
-  bindTexture(5, "maskA", &maskFbo_[0].color(), program);
-  bindTexture(6, "maskB", &maskFbo_[1].color(), program);
-  bindTexture(7, "noiseMap", noiseMap_, program);
+  bindTexture(5, "maskB", &maskFbo_[1].color(), program);
+  bindTexture(6, "noiseMap", noiseMap_, program);
   FullscreenQuad::instance().draw();
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, 0);

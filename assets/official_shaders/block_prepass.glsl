@@ -1,95 +1,105 @@
-#version 100
-// Block pre-passes: compose (both layers) and edge dilation.
-//   mode 0  compose -> enabled, disabled, ready, subtract fade at screen/8, Point
-//   mode 2  edge    -> effectRT.R at full resolution (one dilate iteration)
-// Precision follows the shipped shaders: the displacement path is mediump.
-#ifdef GL_FRAGMENT_PRECISION_HIGH
+#version 300 es
 precision highp float;
-#else
-precision mediump float;
-#endif
+precision highp int;
 
-varying vec2 uv;
+uniform highp sampler2D displaceMap;
+uniform highp sampler2D maskA;      // active normal/subtract, disabled normal/subtract fade
+uniform highp sampler2D maskB;      // disabled subtract count, ready normal, unused, hover
+uniform highp sampler2D readyMask;  // ready subtract count/fade, or four packed fade channels
+uniform highp sampler2D composeRT;
+uniform int passMode;
+uniform bool packedMask;
+uniform bool hasFades;
+uniform float time;                // t / 20
+uniform vec4 composeParams;        // map scale, speed, strength
 
-uniform sampler2D displaceMap;   // BlockNoise1
-uniform sampler2D maskA;         // R active-normal | G active-subtract
-                                 // B disabled/ready-normal | A disabled/ready-subtract fade
-uniform sampler2D maskB;         // R disabled/ready-subtract | G ready-normal
-                                 // B ready-subtract | A touch-hover
-uniform sampler2D readyMask;     // R ready-subtract count | G ready-subtract fade
-uniform sampler2D composeRT;     // edge input
-uniform int   passMode;
-uniform vec2  dilateTexel;       // 1 / effectRT size
-
-uniform float time;              // t / 20
-uniform vec2  displaceDirection;
-uniform vec4  composeParams;     // _DisplaceMap_ST.xy, speed, strength
-
-// Two scrolled BlockNoise1 samples combined as dir*(n1-0.5)+perp*(n2-0.5).
+// BlockCompose uses two point samples moving on perpendicular diagonals.
 vec2 composeOffset(vec2 p) {
-    mediump vec2 dir = normalize(displaceDirection);
-    highp float s = time * composeParams.z;
+    const vec2 dir = vec2(0.7071067811865476);
+    const vec2 perp = vec2(-dir.y, dir.x);
     vec2 st = p * composeParams.xy;
-    mediump float n1 = texture2D(displaceMap, st + dir * s).r;
-    mediump float n2 = texture2D(displaceMap, st + vec2(-dir.y, dir.x) * s).r;
-    return dir * (n1 - 0.5) + vec2(-dir.y, dir.x) * (n2 - 0.5);
+    float scroll = time * composeParams.z;
+    float a = texture(displaceMap, st + dir * scroll).r;
+    float b = texture(displaceMap, st + (perp * scroll) * 0.83).r;
+    return (dir * (a - 0.5) + perp * (b - 0.5)) * composeParams.w;
 }
 
-// Unlit/SubtractBlockBlender pass 0 (SubtractBlockBlender.mat _ClampThresholdLow
-// 0.09 / _ClampThresholdHigh 0.12, applied to the subtract camera RT by
-// SubtractBlockPostProcessor.OnRenderImage): (v>=low?1:0) + (v>=high?-1:0).
-// One sprite writes 0.1 -> 1; overlapping sprites reach the high threshold -> 0.
-float gate(float v) {
-    return step(0.09, v) - step(0.12, v);
+float gate(float count) {
+    return step(0.09, count) - step(0.12, count);
 }
 
-vec2 disabledSubtract(vec2 value) {
-    float p = clamp((0.2 - value.y) * 10.0, 0.0, 1.0);
-    float coverage = gate(value.x) + p * p * (3.0 - 2.0 * p);
-    return clamp(vec2(coverage, value.y * coverage * 10.0), 0.0, 1.0);
+// The stencil has already applied the layer's inversion rule to packed counts.
+float maskBit(int word, int bitIndex) {
+    return float((word >> bitIndex) & 1);
 }
 
-float activeCoverage(vec2 p) {
-    // maskA is full resolution for the edge pass. Reapply the active subtract gate
-    // here instead of deriving the outline from the screen/8 compose target.
-    vec4 value = texture2D(maskA, p);
-    return abs(value.r - gate(value.g));
+int maskWord(ivec2 cell) {
+    return int(texelFetch(maskA, cell, 0).r * 255.0 + 0.5);
 }
 
-/** max of the 8 neighbours of p (the caller already holds the center texel). */
-float max8(vec2 p) {
-    vec2 e = dilateTexel;
-    float m = activeCoverage(p + vec2(e.x, 0.0));
-    m = max(m, activeCoverage(p + vec2(0.0, e.y)));
-    m = max(m, activeCoverage(p + vec2(-e.x, 0.0)));
-    m = max(m, activeCoverage(p + vec2(0.0, -e.y)));
-    m = max(m, activeCoverage(p + vec2(-e.x, e.y)));
-    m = max(m, activeCoverage(p + vec2(e.x, -e.y)));
-    m = max(m, activeCoverage(p + vec2(e.x, e.y)));
-    m = max(m, activeCoverage(p + vec2(-e.x, -e.y)));
-    return m;
+// SubtractBlockBlender writes two independently saturated UNORM8 channels.
+// Its fade weight uses the coverage before saturation.
+vec2 subtractMask(float single, float fade) {
+    float p = clamp((0.2 - fade) * 10.0, 0.0, 1.0);
+    float coverage = single + p * p * (3.0 - 2.0 * p);
+    vec2 value = clamp(vec2(coverage, fade * coverage * 10.0), 0.0, 1.0);
+    return floor(value * 255.0 + 0.5) / 255.0;
+}
+
+// Disabled includes all warnings. Ready has its own normal and subtract cameras.
+vec2 warningCoverage(ivec2 cell) {
+    vec4 fades;
+    vec2 single;
+    if (packedMask) {
+        int word = maskWord(cell);
+        single = vec2(maskBit(word, 3), maskBit(word, 5));
+        if (!hasFades) return abs(vec2(maskBit(word, 2), maskBit(word, 4)) - single);
+        fades = texelFetch(readyMask, cell, 0);
+    } else {
+        vec4 a = texelFetch(maskA, cell, 0);
+        vec2 b = texelFetch(maskB, cell, 0).rg;
+        vec2 ready = texelFetch(readyMask, cell, 0).rg;
+        single = vec2(gate(b.r), gate(ready.r));
+        fades = vec4(a.ba, b.g, ready.g);
+    }
+    vec2 sub = subtractMask(single.x, fades.g);
+    vec2 readySub = subtractMask(single.y, fades.a);
+    return abs(vec2(fades.r, fades.b) - vec2(sub.x * sub.y, readySub.y));
+}
+
+vec3 compose() {
+    ivec2 grid = textureSize(maskB, 0);
+    ivec2 size = textureSize(maskA, 0);
+    ivec2 padding = (size - grid) / 2;
+    vec2 offset = composeOffset(gl_FragCoord.xy / vec2(grid));
+    ivec2 cell = ivec2(floor(gl_FragCoord.xy + offset * vec2(grid))) + padding;
+    cell = clamp(cell, ivec2(0), size - 1);
+    float coverage;
+    if (packedMask) {
+        int word = maskWord(cell);
+        coverage = abs(maskBit(word, 0) - maskBit(word, 1));
+    } else {
+        vec2 activePair = texelFetch(maskA, cell, 0).rg;
+        coverage = abs(activePair.r - gate(activePair.g));
+    }
+    return vec3(coverage, warningCoverage(ivec2(gl_FragCoord.xy) + padding));
+}
+
+// On the exact 2x grid a 3x3 point-sampled dilation hits four distinct texels.
+// The low bit selects which neighbour lies across the current cell boundary.
+float outline() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    ivec2 center = pixel / 2;
+    ivec2 stepToNext = (pixel % 2) * 2 - 1;
+    ivec2 other = clamp(center + stepToNext, ivec2(0), textureSize(composeRT, 0) - 1);
+    float c = texelFetch(composeRT, center, 0).r;
+    float x = texelFetch(composeRT, ivec2(other.x, center.y), 0).r;
+    float y = texelFetch(composeRT, ivec2(center.x, other.y), 0).r;
+    float xy = texelFetch(composeRT, other, 0).r;
+    return max(max(x, y), max(c, xy)) - c;
 }
 
 void main() {
-    if (passMode == 0) {
-        vec2 p = uv + composeOffset(uv) * composeParams.w;
-        vec4 maP = texture2D(maskA, p);
-        float enabled = abs(maP.r - gate(maP.g));
-        // Disabled and ready layers use the undisplaced sprite coverage.
-        vec4 ma = texture2D(maskA, uv);
-        vec4 mb = texture2D(maskB, uv);
-        vec2 subtract = disabledSubtract(vec2(mb.r, ma.a));
-        float disabled = abs(ma.b - subtract.x * subtract.y);
-        vec2 readySubtract = disabledSubtract(texture2D(readyMask, uv).rg);
-        float ready = abs(readySubtract.x * readySubtract.y - mb.g);
-        gl_FragColor = vec4(enabled, disabled, ready, subtract.y);
-        return;
-    }
-    // Follow the same displacement as the reduced compose body, but keep the coverage
-    // itself at full resolution. The alpha channel is consumed by the final composite
-    // to prevent the body silhouette from inheriting the screen/8 staircase.
-    vec2 p = uv + composeOffset(uv) * composeParams.w;
-    float c = activeCoverage(p);
-    float m = max(c, max8(p));
-    gl_FragColor = vec4(clamp(m - c, 0.0, 1.0), 0.0, 0.0, c);
+    if (passMode == 0) gl_FragColor = vec4(compose(), 1.0);
+    else gl_FragColor = vec4(outline(), 0.0, 0.0, 0.0);
 }

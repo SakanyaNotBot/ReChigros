@@ -5,6 +5,8 @@
 
 #include <array>
 #include <filesystem>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace rechigros::render::fx {
@@ -35,15 +37,10 @@ struct BlockRevealTransform {
   [[nodiscard]] std::array<float, 2> toScenePoint(float x, float y) const noexcept;
 };
 
-// The screen-space composite that makes the picture look torn inside a red zone.
-//
-  // The caller rasterises the visible zones into mask targets, and two pre-passes turn
-  // those masks into a reduced coverage target plus a full-resolution active edge/coverage
-  // target. The composite then replaces the scene inside the covered area with a displaced, tinted and
-
-// spark-overlaid resample of it, and leaves everything else untouched. The scene being
-// resampled is a colour copy of the finished frame, so it must be a texture rather than
-// the target the composite writes to.
+// The screen-space composite displaces coverage, builds the edge target from the resulting
+// silhouette and applies a spark-overlaid resample of the scene inside the zone. The scene
+// being resampled is a colour copy of the finished frame, so it must be a texture rather
+// than the target the composite writes to.
 //
 // The shaders ship as assets, so this class only drives them: their sources are loaded
 // unchanged and the shader program rewrites the legacy spellings for the active context.
@@ -54,18 +51,13 @@ public:
   static constexpr float GATE_HIGH = 0.12F;
   // One sprite writes 0.1 into a mask; two overlapping sprites write 0.2.
   static constexpr float MASK_WRITE_ALPHA = 0.1F;
-  // The body remains faithful to the shipped reduced-resolution material. The active mask
-  // feeding the outline and the outline target itself are full resolution so Windows/iOS
-  // drawables do not inherit an 8-pixel staircase at the zone boundary.
+  // The effect grid subdivides each camera texel into exactly four cells.
   static constexpr int MASK_DIVISOR = 8;
-  static constexpr int COMPOSE_DIVISOR = 8;
-  // Kept as the material's historical reduced glow scale for callers/tests that describe it.
-  static constexpr int EFFECT_DIVISOR = 4;
-  static constexpr int EDGE_DIVISOR = 1;
+  static constexpr int COMPOSE_DIVISOR = MASK_DIVISOR;
+  static constexpr int EDGE_SCALE = 2;
   // The material animates on chart time divided by this value.
   static constexpr float TIME_DIVISOR = 20.0F;
-  // Diagonal direction of the noise displacement.
-  static constexpr float DISPLACE_DIRECTION = 0.70710678F;
+  static constexpr float HOVER_HEIGHT = 44.0F / 100.0F * 11.5F / 10.0F;
 
   // A subtract write is enabled only between the low and high thresholds.
   [[nodiscard]] static float gate(float value) noexcept;
@@ -76,16 +68,19 @@ public:
   // Loads both shaders. The three noise textures are owned by the caller's texture cache.
   [[nodiscard]] bool prepare(
       const std::filesystem::path& assetRoot, gl::Texture* displace, gl::Texture* spark,
-      gl::Texture* noise) noexcept;
+      gl::Texture* noise, bool packed = false) noexcept;
+  // The layer owns both camera-grid textures, including their symmetric guard bands.
+  void setPackedMask(gl::Texture& mask, gl::Texture* fades) noexcept;
   void release() noexcept;
   [[nodiscard]] bool ready() const noexcept { return ready_; }
   // True once resize() has allocated the intermediate targets. A prepared pass that has
   // not been given a viewport yet cannot draw, so callers gate on both.
   [[nodiscard]] bool allocated() const noexcept {
-    return compose_.valid() && effect_.valid() && maskFbo_[0].valid();
+    return compose_.valid() && effect_.valid() && maskFbo_[1].valid() &&
+        (packed_ ? packedMask_ != nullptr : maskFbo_[0].valid() && maskFbo_[2].valid());
   }
 
-  // Allocates the reduced body targets and full-resolution active edge target for a viewport of this size.
+  // Allocates the reduced coverage and effect targets.
   void resize(int width, int height) noexcept;
   // The effects stay in full-size coordinates and are transformed only at composition.
   void setRevealTransform(BlockRevealTransform transform) noexcept;
@@ -129,7 +124,9 @@ public:
   // Composites `scene` over the currently bound target. The caller's framebuffer binding
   // and viewport are restored before returning, so this may run mid-frame.
   void draw(gl::Texture& scene, float chartTimeSec);
-  void draw(gl::Texture& scene, float chartTimeSec, const TouchState& touch);
+  using Parameters = std::unordered_map<std::string, std::vector<float>>;
+  void draw(gl::Texture& scene, float chartTimeSec, const TouchState& touch,
+      const Parameters* parameters = nullptr);
 
   // The composite program, exposed so a probe can assert its uniforms resolve.
   [[nodiscard]] gl::ShaderProgram& compositeProgram() noexcept { return composite_.program(); }
@@ -139,7 +136,7 @@ public:
   [[nodiscard]] gl::Framebuffer& effectTarget() noexcept { return effect_; }
 
 private:
-  void uploadMaterials();
+  void uploadMaterials(const Parameters* parameters);
   void ensureMaskRasteriser() noexcept;
   // Loads the hover sprite and builds its program once per asset root. Returns false when
   // the sprite is missing, which leaves the zone quads as the only mask content.
@@ -162,7 +159,9 @@ private:
   gl::Texture* displaceMap_{};
   gl::Texture* sparkMap_{};
   gl::Texture* noiseMap_{};
-  gl::Texture* touchMap_{};
+  bool packed_{};
+  gl::Texture* packedMask_{};
+  gl::Texture* packedFades_{};
   std::filesystem::path assetRoot_;
   std::vector<float> hoverVertices_;
   bool hoverReady_{};
@@ -173,10 +172,7 @@ private:
   int width_{};
   int height_{};
   BlockRevealTransform revealTransform_;
-  int uploadedDilateWidth_{};
-  int uploadedDilateHeight_{};
   bool materialsUploaded_{};
-  bool dilateTexelUploaded_{};
   float stageLeft_{};
   float stageTop_{};
   float stageRight_{};

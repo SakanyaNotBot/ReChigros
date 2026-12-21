@@ -393,17 +393,11 @@ int main(int argc, char** argv) {
     textures.setAssetRoot(options.assetRoot);
     gl::Texture* displaceMap = textures.loadAssetFlipped("official_textures/BlockNoise1.png");
     gl::Texture* sparkMap = textures.loadAssetFlipped("official_textures/PointNoise.png");
-    gl::Texture* noiseMap = textures.loadAssetFlipped("official_textures/BlockTouchNoise.png");
+    gl::Texture* noiseMap = textures.loadAssetFlipped("official_textures/FD_Noise_00000.png");
     if (displaceMap == nullptr || sparkMap == nullptr || noiseMap == nullptr) {
       std::cerr << "Missing block noise textures under " << options.assetRoot.string() << '\n';
       exitCode = 5;
     } else {
-      displaceMap->setFilter(false);
-      displaceMap->setWrapMirrored(true, true);
-      sparkMap->setFilter(false);
-      sparkMap->setWrapRepeat(true, true);
-      noiseMap->setFilter(false);
-      noiseMap->setWrapMirrored(true, true);
       std::cout << "Noise maps: " << displaceMap->width() << 'x' << displaceMap->height() << ", "
                 << sparkMap->width() << 'x' << sparkMap->height() << ", "
                 << noiseMap->width() << 'x' << noiseMap->height() << '\n';

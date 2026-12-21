@@ -13,20 +13,10 @@
       "format": "rg8"
     },
     "effects": {
-      "scaleX": 1.0,
-      "scaleY": 1.0,
-      "format": "rgba8",
+      "scaleX": 0.25,
+      "scaleY": 0.25,
+      "format": "r8",
       "filter": "linear"
-    },
-    "pingA": {
-      "scaleX": 0.25,
-      "scaleY": 0.25,
-      "format": "rg8"
-    },
-    "pingB": {
-      "scaleX": 0.25,
-      "scaleY": 0.25,
-      "format": "rg8"
     },
     "sceneColor": {
       "scaleX": 0.16666666666666666,
@@ -50,73 +40,9 @@
     },
     {
       "shader": "edge.glsl",
-      "output": "effects"
-    },
-    {
-      "shader": "glow.glsl",
-      "output": "pingA",
+      "output": "effects",
       "inputs": {
-        "mainTex": "activeCompose",
         "composeRT": "activeCompose"
-      },
-      "constants": {
-        "passWeight": 0.458567970132,
-        "firstPass": 1.0
-      }
-    },
-    {
-      "shader": "glow.glsl",
-      "output": "pingB",
-      "inputs": {
-        "mainTex": "pingA",
-        "composeRT": "activeCompose"
-      },
-      "constants": {
-        "passWeight": 0.282861223139,
-        "firstPass": 0.0
-      }
-    },
-    {
-      "shader": "glow.glsl",
-      "output": "pingA",
-      "inputs": {
-        "mainTex": "pingB",
-        "composeRT": "activeCompose"
-      },
-      "constants": {
-        "passWeight": 0.156589227109,
-        "firstPass": 0.0
-      }
-    },
-    {
-      "shader": "glow.glsl",
-      "output": "pingB",
-      "inputs": {
-        "mainTex": "pingA",
-        "composeRT": "activeCompose"
-      },
-      "constants": {
-        "passWeight": 0.07305908496,
-        "firstPass": 0.0
-      }
-    },
-    {
-      "shader": "glow.glsl",
-      "output": "pingA",
-      "inputs": {
-        "mainTex": "pingB",
-        "composeRT": "activeCompose"
-      },
-      "constants": {
-        "passWeight": 0.024947807942,
-        "firstPass": 0.0
-      }
-    },
-    {
-      "shader": "glowExtract.glsl",
-      "output": "effects.g",
-      "inputs": {
-        "mainTex": "pingA"
       }
     },
     {
@@ -128,10 +54,7 @@
     },
     {
       "shader": "ready.glsl",
-      "output": "$screen",
-      "inputs": {
-        "composeRT": "disabledCompose"
-      }
+      "output": "disabledCompose.g"
     },
     {
       "shader": "copy.glsl",
@@ -157,8 +80,8 @@
     }
   ],
   "blockMask": {
-    "scaleX": 1.0,
-    "scaleY": 1.0
+    "scaleX": 0.125,
+    "scaleY": 0.125
   },
   "author": "Stellate"
 }

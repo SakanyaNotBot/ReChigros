@@ -204,6 +204,46 @@ void main(){float bit=mod(floor(texture2D(blockMask,uv).r*255.+0.5),2.);
   check(glGetError() == GL_NO_ERROR, "touch filtering leaves no GL error");
 
   {
+    // Remove sparks from the measurement so the red channel isolates the
+    // appearance ramp and the single, additive ready pulse.
+    gl::Texture black;
+    const std::array<std::uint8_t, 4> zero{0, 0, 0, 255};
+    check(black.uploadRgba(1, 1, zero.data()), "blank spark map uploads");
+    layers[0].skin.clear();
+    layers[0].parameters["shineSpeed"] = {0.0F};
+    auto ready = warning;
+    ready.intervals.front().start = 1.0;
+    ready.intervals.front().readyFlash = 1.0;
+    const auto red = [&](const std::vector<rechigros::game::RpeNoiseArea>& shapes, double time) {
+      check(pass.prepare(root, layers, assets, &map, &black, &map), "default warning material prepares");
+      pass.resize(width, height);
+      return touchFrame(shapes, time, {});
+    };
+    const int base = red({ready}, 0.0);
+    check(base == 64 && std::abs(red({warning}, 0.25) - (base + 25)) <= 1,
+        "packed warnings start transparent and fade over half a second");
+    check(std::abs(red({ready}, 0.25) - (base + 27)) <= 1 &&
+        std::abs(red({ready}, 0.5) - (base + 81)) <= 1,
+        "ready multiplies the two fading camera masks and adds one squared pulse");
+    auto inverted = ready;
+    inverted.invert = true;
+    check(red({inverted}, 0.5) == red({ready}, 0.5) && red({ready, inverted}, 0.5) == base &&
+        red({inverted, inverted}, 0.5) == base, "fully shown packed subtracts respect the stencil result");
+    check(red({inverted}, 0.125) > base && red({inverted}, 0.125) < red({inverted}, 0.5),
+        "a fading subtract uses the ready-specific green weight");
+    layers[0].parameters.clear();
+    pass.release();
+
+    fx::BlockCompositePass blocks;
+    check(blocks.prepare(assets, &map, &black, &map), "zone material prepares");
+    blocks.resize(327, 181);
+    check(blocks.mask(1).width() == 40 && blocks.mask(1).height() == 22 &&
+        blocks.effectTarget().width() == 80 && blocks.effectTarget().height() == 44,
+        "odd drawable sizes double the integer camera grid for the outline");
+    blocks.release();
+  }
+
+  {
     std::ifstream source(assets / "noise_skins/NoiseField/composeDisabled.glsl", std::ios::binary);
     const std::string compose((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
     check(!compose.empty(), "warning compositor source loads");

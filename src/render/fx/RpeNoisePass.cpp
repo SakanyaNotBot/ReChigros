@@ -5,6 +5,7 @@
 #include "rechigros/platform/AssetManager.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 #include "rechigros/render/asset/TextureCache.hpp"
+#include "rechigros/render/fx/BlockCompositePass.hpp"
 #include "rechigros/render/fx/FullscreenPass.hpp"
 #include "rechigros/render/fx/PrprChain.hpp"
 
@@ -49,7 +50,7 @@ void main() { gl_Position = aPosition; warningFade = aFade; }
 const char* kWarningFragment = R"(
 in vec4 warningFade;
 out vec4 fragmentColor;
-void main() { fragmentColor = warningFade; }
+void main() { fragmentColor = floor(warningFade * 255.0 + 0.5) / 255.0; }
 )";
 const char* kDownsample = R"(
 precision highp float;
@@ -190,6 +191,13 @@ bool invertedNoiseCoveredForTest(int overlapCount, bool single) noexcept {
   return single ? overlapCount == 1 : (overlapCount & 1) != 0;
 }
 
+struct RpeNoisePass::DefaultMaterial {
+  asset::TextureCache maps;
+  BlockCompositePass pass;
+  std::vector<BlockMaskQuad> hover;
+  ~DefaultMaterial() { pass.release(); }
+};
+
 struct RpeNoisePass::TouchTimelines {
   std::unordered_map<std::string, RpeNoiseTouchTimeline> entries;
 };
@@ -206,11 +214,12 @@ bool RpeNoisePass::hasTouchFeedback() const noexcept {
 bool RpeNoisePass::ready() const noexcept {
   return copy_.valid() && maskProgram_.valid() && downsample_.valid() && warningProgram_.valid() &&
       std::all_of(resources_.begin(), resources_.end(), [](const auto& resource) {
-    return !resource->normal.passes.empty();
+    return resource->skin.empty() || !resource->normal.passes.empty();
   });
 }
 
 void RpeNoisePass::release() noexcept {
+  material_.reset();
   resources_.clear();
   timelines_.reset();
   runtimes_.clear();
@@ -287,7 +296,6 @@ bool RpeNoisePass::loadChannel(const std::filesystem::path& root,
             "coverage = clamp(coverage, 0.0, 1.0);\n"
             "gl_FragColor = vec4(abs(fades.r - coverage * weight), weight, 0.0, 1.0);");
         passSource.insert(passSource.find("void main()"), "uniform sampler2D warningFadeRT;\nuniform bool warningFadeEnabled;\n");
-        resource.warningFade = true;
       }
     }
     if (passSource.empty()) return false;
@@ -313,6 +321,7 @@ bool RpeNoisePass::loadChannel(const std::filesystem::path& root,
       }
     }
     pass.program = program.get();
+    if (program->uniform("nfSampler_warningFadeRT") >= 0) resource.warningFade = true;
     if (pass.output != "$screen" && !result.targets.contains(pass.output)) return false;
     if (pass.component != '\0' && (pass.output == "$screen" ||
         std::string_view("rgba").substr(0, result.targets.at(pass.output).channels).find(pass.component) == std::string_view::npos)) return false;
@@ -361,18 +370,18 @@ std::unique_ptr<RpeNoisePass::Resource> RpeNoisePass::loadResource(const game::R
   auto resource = std::make_unique<Resource>();
   resource->layerId = layer.id;
   resource->skin = layer.skin;
-  std::filesystem::path root;
-  if (layer.skin.empty()) {
-    static constexpr const char* files[] = {"config.json", "main.glsl", "composeActive.glsl",
-        "composeDisabled.glsl", "copy.glsl", "disabled.glsl", "edge.glsl", "glow.glsl",
-        "glowExtract.glsl", "ready.glsl", "touchMask.glsl", "tex/BlockNoise1.png",
-        "tex/FD_Noise.png", "tex/PointNoise.png"};
-    for (const auto* file : files) {
-      const auto path = platform::AssetManager::materialize(assetRoot_, std::string("noise_skins/NoiseField/") + file);
-      if (path.empty()) return resource;
-      if (std::string_view(file) == "main.glsl") root = path.parent_path();
-    }
-  } else root = packDirectory_ / platform::pathFromUtf8(layer.skin);
+  const auto useDefault = [&] {
+    resource->skin.clear();
+    resource->warningFade = true;
+    resource->normal.paddingScreen = false;
+    resource->normal.blockMaskScaleX = resource->normal.blockMaskScaleY =
+        1.0F / BlockCompositePass::MASK_DIVISOR;
+    // The diagonal displacement can reach 0.1 / sqrt(2) on either axis.
+    resource->normal.paddingWidth = resource->normal.paddingHeight = 0.071F;
+    return std::move(resource);
+  };
+  if (layer.skin.empty()) return useDefault();
+  const auto root = packDirectory_ / platform::pathFromUtf8(layer.skin);
   resource->sources["main.glsl"] = readText(root / "main.glsl");
   auto ordered = nlohmann::ordered_json::parse(readText(root / "config.json"), nullptr, false);
   const auto collect = [&](const nlohmann::ordered_json& channel) {
@@ -388,6 +397,15 @@ std::unique_ptr<RpeNoisePass::Resource> RpeNoisePass::loadResource(const game::R
     collect(ordered);
     for (const auto* name : {"normal", "lowPerformance"}) {
       if (ordered.contains(name) && ordered[name].is_object()) collect(ordered[name]);
+    }
+    // An unmodified bundled preset has the same semantics as an empty skin.
+    // A custom shader is selected by its contents, never by its directory name.
+    auto signature = ordered;
+    signature.erase("padding");
+    const auto preset = rpeNoiseSkinFingerprint(signature, resource->sources);
+    if (preset == "23871:2dc1ff89:bb2d15b" || preset == "29552:8068e241:baf581ad" ||
+        preset == "31318:ec728ea4:72882b72") {
+      return useDefault();
     }
     (void)adaptRpeNoiseSkin(ordered, resource->sources);
   }
@@ -415,7 +433,7 @@ std::unique_ptr<RpeNoisePass::Resource> RpeNoisePass::loadResource(const game::R
 
 bool RpeNoisePass::prepare(const std::filesystem::path& packDirectory,
     const std::vector<game::RpeNoiseLayer>& layers, const std::filesystem::path& assetRoot,
-    gl::Texture*, gl::Texture*, gl::Texture*) {
+    gl::Texture* displace, gl::Texture* spark, gl::Texture* noise) {
   release();
   packDirectory_ = packDirectory;
   assetRoot_ = assetRoot;
@@ -437,12 +455,25 @@ bool RpeNoisePass::prepare(const std::filesystem::path& packDirectory,
     std::unique_ptr<Resource> resource;
     try { resource = loadResource(layer); }
     catch (const std::exception& error) { SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "[render] noise layer %s: %s", layer.id.c_str(), error.what()); }
-    if ((!resource || resource->normal.passes.empty()) && !layer.skin.empty()) {
+    if (!resource || (!resource->skin.empty() && resource->normal.passes.empty())) {
       auto fallback = layer;
       fallback.skin.clear();
       resource = loadResource(fallback);
     }
-    if (!resource) return false;
+    if (resource->skin.empty() && !material_) {
+      material_ = std::make_unique<DefaultMaterial>();
+      if (!displace || !spark || !noise) {
+        auto& maps = material_->maps;
+        maps.setAssetRoot(assetRoot);
+        displace = maps.loadAssetFlipped("official_textures/BlockNoise1.png");
+        spark = maps.loadAssetFlipped("official_textures/PointNoise.png");
+        noise = maps.loadAssetFlipped("official_textures/FD_Noise_00000.png");
+      }
+      if (!displace || !spark || !noise || !material_->pass.prepare(assetRoot, displace, spark, noise, true)) {
+        release();
+        return false;
+      }
+    }
     resources_.push_back(std::move(resource));
   }
   return ready();
@@ -464,12 +495,16 @@ void RpeNoisePass::copyRegion(gl::Texture& source, const float* rect, const floa
 bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeNoiseArea>& areas,
     const std::string& layerId, double seconds, int paddingX, int paddingY,
     bool singleInversion, const game::RpeCameraFrame* camera, float cameraViewScale) {
-  const auto full = noiseTargetFrame(fieldWidth_, fieldHeight_, 1, 1, paddingX, paddingY);
+  // Rasterise the built-in material directly at the camera texel centres. Custom
+  // skins retain their full-resolution stencil and authored downsampling step.
+  const bool packed = resource.skin.empty();
+  const auto full = packed ? resource.maskFrame :
+      noiseTargetFrame(fieldWidth_, fieldHeight_, 1, 1, paddingX, paddingY);
   const bool resized = resource.fullMask.width() != full.physicalWidth() || resource.fullMask.height() != full.physicalHeight();
   const bool maskResized = resource.mask.width() != resource.maskFrame.physicalWidth() ||
       resource.mask.height() != resource.maskFrame.physicalHeight();
   if (!resource.fullMask.resize(full.physicalWidth(), full.physicalHeight(), 1) ||
-      !resource.mask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight(), 1)) return false;
+      (!packed && !resource.mask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight(), 1))) return false;
   if (resized || !resource.stencil) {
     if (!resource.stencil) glGenRenderbuffers(1, &resource.stencil);
     GLint previous = 0;
@@ -482,7 +517,7 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
   }
   if (resized) resource.fullMask.color().setFilter(false);
-  if (maskResized) resource.mask.color().setFilter(false);
+  if (!packed && maskResized) resource.mask.color().setFilter(false);
   struct Geometry {
     std::array<std::array<float, 4>, 4> points;
     game::RpeNoiseState state;
@@ -493,6 +528,8 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
   resource.guardSides = 0;
   resource.hitAreas.clear();
   const double scale = std::max(fieldWidth_ / 1350.0, fieldHeight_ / 900.0);
+  const double clipScaleX = 2.0 * full.width / (static_cast<double>(fieldWidth_) * full.physicalWidth());
+  const double clipScaleY = 2.0 * full.height / (static_cast<double>(fieldHeight_) * full.physicalHeight());
   const bool perspective = camera != nullptr && camera->active;
   const auto basis = perspective ? camera->basis() : std::array<std::array<double, 3>, 3>{};
   constexpr double pi = 3.14159265358979323846;
@@ -519,10 +556,8 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
         z = (game::RPE_CAMERA_FAR + game::RPE_CAMERA_NEAR) / (game::RPE_CAMERA_FAR - game::RPE_CAMERA_NEAR) * w
             - 2.0 * game::RPE_CAMERA_FAR * game::RPE_CAMERA_NEAR / (game::RPE_CAMERA_FAR - game::RPE_CAMERA_NEAR);
       }
-      shape.points[i] = perspective ? std::array<float, 4>{static_cast<float>(2.0 * x / full.physicalWidth()),
-          static_cast<float>(2.0 * y / full.physicalHeight()), static_cast<float>(z), static_cast<float>(w)} :
-          std::array<float, 4>{static_cast<float>(2.0 * ((fieldWidth_ * 0.5 + x + paddingX) / full.physicalWidth()) - 1.0),
-          static_cast<float>(1.0 - 2.0 * ((fieldHeight_ * 0.5 - y + paddingY) / full.physicalHeight())), 0.0F, 1.0F};
+      shape.points[i] = {static_cast<float>(x * clipScaleX), static_cast<float>(y * clipScaleY),
+          static_cast<float>(z), static_cast<float>(w)};
       if (w <= 0) resource.guardSides = 15;
       else {
         const double px = fieldWidth_ * 0.5 + x / w, py = fieldHeight_ * 0.5 + y / w;
@@ -565,20 +600,22 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
     glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST);
   }
   glBindBuffer(GL_ARRAY_BUFFER, 0); glBindVertexArray(0);
-  resource.mask.bind();
-  downsample_.use();
-  downsample_.set2f("nfOrigin", static_cast<float>(resource.maskFrame.paddingX), static_cast<float>(resource.maskFrame.paddingY));
-  downsample_.set2f("nfLogicalSize", static_cast<float>(resource.maskFrame.width), static_cast<float>(resource.maskFrame.height));
-  downsample_.set2f("screenSize", static_cast<float>(fieldWidth_), static_cast<float>(fieldHeight_));
-  int unit = 0;
-  sampler(downsample_, "screenTexture", resource.fullMask.color(), full, unit);
-  FullscreenQuad::instance().draw();
+  if (!packed) {
+    resource.mask.bind();
+    downsample_.use();
+    downsample_.set2f("nfOrigin", static_cast<float>(resource.maskFrame.paddingX), static_cast<float>(resource.maskFrame.paddingY));
+    downsample_.set2f("nfLogicalSize", static_cast<float>(resource.maskFrame.width), static_cast<float>(resource.maskFrame.height));
+    downsample_.set2f("screenSize", static_cast<float>(fieldWidth_), static_cast<float>(fieldHeight_));
+    int unit = 0;
+    sampler(downsample_, "screenTexture", resource.fullMask.color(), full, unit);
+    FullscreenQuad::instance().draw();
+  }
   resource.warningFadeActive = std::any_of(geometry.begin(), geometry.end(), [](const auto& shape) {
     return shape.state != game::RpeNoiseState::Active && shape.fade < 1.0F;
   });
   if (resource.warningFade && resource.warningFadeActive) {
     resource.warningFrame = full;
-    if (!resource.warning.resize(full.physicalWidth(), full.physicalHeight(), 2)) return false;
+    if (!resource.warning.resize(full.physicalWidth(), full.physicalHeight())) return false;
     resource.warning.color().setFilter(false);
     clearTarget(resource.warning);
     std::vector<float> vertices;
@@ -586,8 +623,10 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
       if (shape.state == game::RpeNoiseState::Active) continue;
       for (const int corner : {0, 1, 2, 0, 2, 3}) {
         vertices.insert(vertices.end(), shape.points[corner].begin(), shape.points[corner].end());
-        vertices.insert(vertices.end(), {shape.invert ? 0.0F : shape.fade,
-            shape.invert ? shape.fade * 0.1F : 0.0F, 0.0F, 0.0F});
+        const float normal = shape.invert ? 0.0F : shape.fade;
+        const float subtract = shape.invert ? shape.fade * BlockCompositePass::MASK_WRITE_ALPHA : 0.0F;
+        const bool ready = shape.state == game::RpeNoiseState::Ready;
+        vertices.insert(vertices.end(), {normal, subtract, ready ? normal : 0.0F, ready ? subtract : 0.0F});
       }
     }
     if (!vertices.empty()) {
@@ -603,15 +642,16 @@ bool RpeNoisePass::geometryMask(Resource& resource, const std::vector<game::RpeN
       glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
       glBindVertexArray(0); glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
-    if (!resource.warningMask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight(), 2)) return false;
+    if (packed) return true;
+    if (!resource.warningMask.resize(resource.maskFrame.physicalWidth(), resource.maskFrame.physicalHeight())) return false;
     resource.warningMask.color().setFilter(false);
     resource.warningMask.bind();
     downsample_.use();
-    unit = 0;
+    int unit = 0;
     sampler(downsample_, "screenTexture", resource.warning.color(), full, unit);
     FullscreenQuad::instance().draw();
-  } else if (resource.warningFade && !resource.warningMask.valid()) {
-    if (!resource.warningMask.resize(1, 1, 2)) return false;
+  } else if (!packed && resource.warningFade && !resource.warningMask.valid()) {
+    if (!resource.warningMask.resize(1, 1)) return false;
   }
   return true;
 }
@@ -665,6 +705,37 @@ gl::Texture* RpeNoisePass::run(Resource& resource, const Channel& channel, gl::T
       sourceRect[3] * sf.physicalHeight() / sf.height};
   resource.screens[0].bind();
   copyRegion(input, screenRead, sourceRect);
+  if (resource.skin.empty()) {
+    // The stencil resolves layer inversion and camera projection. From here on the
+    // same material handles both chart formats, in the unscaled stage domain.
+    auto& pass = material_->pass;
+    pass.resize(fieldWidth_, fieldHeight_);
+    pass.setPackedMask(resource.fullMask.color(),
+        resource.warningFadeActive ? &resource.warning.color() : nullptr);
+    BlockCompositePass::TouchState state;
+    state.realTimeSec = seconds + shaderTimeOffsetSec;
+    auto& hover = material_->hover;
+    hover.clear();
+    float diameter = BlockCompositePass::HOVER_HEIGHT * fieldHeight_;
+    if (const auto it = layer.parameters.find("touchRadius");
+        it != layer.parameters.end() && !it->second.empty()) {
+      diameter = 2.0F * it->second.front() * fieldHeight_;
+    }
+    for (const auto& touch : touches) {
+      if (touch.held && state.count < 10) state.points[state.count++] = {touch.x, touch.y};
+      if (touch.scale <= 0.0F) continue;
+      BlockMaskQuad quad;
+      quad.centerX = touch.x * fieldWidth_;
+      quad.centerY = (1.0F - touch.y) * fieldHeight_;
+      quad.width = quad.height = diameter * touch.scale;
+      quad.alpha = 1.0F;
+      hover.push_back(quad);
+    }
+    pass.rasteriseMasks({}, hover);
+    resource.screens[1].bind();
+    pass.draw(resource.screens[0].color(), static_cast<float>(state.realTimeSec), state, &layer.parameters);
+    return &resource.screens[1].color();
+  }
   int screenIndex = 0;
   for (const auto& pass : channel.passes) {
     auto named = resource.targets.find(pass.output);
@@ -777,6 +848,8 @@ gl::Texture* RpeNoisePass::draw(gl::Texture& scene, const std::vector<game::RpeN
   glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
   const bool blend = glIsEnabled(GL_BLEND), scissor = glIsEnabled(GL_SCISSOR_TEST), depth = glIsEnabled(GL_DEPTH_TEST);
   const bool stencil = glIsEnabled(GL_STENCIL_TEST), cull = glIsEnabled(GL_CULL_FACE), alphaCoverage = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  const bool dither = glIsEnabled(GL_DITHER);
+  glDisable(GL_DITHER);  // Every R8 bit identifies a distinct mask.
   glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_DEPTH_TEST);
   glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -794,7 +867,7 @@ gl::Texture* RpeNoisePass::draw(gl::Texture& scene, const std::vector<game::RpeN
     auto& resource = *resources_[i];
     const auto& layer = layers[i];
     const Channel& channel = layer.channel == "low" && resource.hasLow ? resource.low : resource.normal;
-    if (channel.passes.empty()) continue;
+    if (!resource.skin.empty() && channel.passes.empty()) continue;
     const bool visible = std::any_of(areas.begin(), areas.end(), [&](const auto& area) {
       return area.layerId == layer.id && seconds >= area.appear && seconds < area.disappear;
     });
@@ -862,6 +935,7 @@ gl::Texture* RpeNoisePass::draw(gl::Texture& scene, const std::vector<game::RpeN
   if (stencil) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
   if (cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
   if (alphaCoverage) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE); else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  if (dither) glEnable(GL_DITHER);
   glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
   if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
   glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
