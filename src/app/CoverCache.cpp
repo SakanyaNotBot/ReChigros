@@ -512,11 +512,11 @@ std::uint64_t TextureCache::blurredBackdropFor(const std::filesystem::path& imag
   return entry.failed ? 0 : entry.texture;
 }
 
-void TextureCache::pump() {
+void TextureCache::pump(bool warmBackground) {
   uploadsRemaining_ = kUploadsPerFrame;
   uploadBytesRemaining_ = kUploadBytesPerFrame;
   uploadMsRemaining_ = kUploadBudgetMs;
-  drainDecoded();
+  if (warmBackground) drainDecoded();
 }
 
 void TextureCache::reset() noexcept {

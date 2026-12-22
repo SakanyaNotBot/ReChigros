@@ -1,5 +1,7 @@
 #include "rechigros/render/gl/Texture.hpp"
 
+#include <SDL3/SDL_video.h>
+
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -164,10 +166,19 @@ bool Texture::allocateStorage(int width, int height, bool dualChannel) noexcept 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_GREEN);
   }
-  glPixelStorei(GL_UNPACK_ALIGNMENT, dualChannel ? 2 : 4);
-  glTexImage2D(GL_TEXTURE_2D, 0, dualChannel ? GL_RG8 : GL_RGBA, width, height, 0,
-      dualChannel ? GL_RG : GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  const GLenum format = dualChannel ? GL_RG8 : GL_RGBA8;
+#ifdef RECHIGROS_GLES
+  glTexStorage2D(GL_TEXTURE_2D, 1, format, width, height);
+#else
+  using Storage = void (APIENTRY*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+  const auto storage = reinterpret_cast<Storage>(SDL_GL_GetProcAddress("glTexStorage2D"));
+  if (storage && SDL_GL_ExtensionSupported("GL_ARB_texture_storage")) {
+    storage(GL_TEXTURE_2D, 1, format, width, height);
+  } else {
+    glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0,
+        dualChannel ? GL_RG : GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  }
+#endif
   return true;
 }
 

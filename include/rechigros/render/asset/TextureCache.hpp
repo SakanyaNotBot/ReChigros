@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -81,7 +82,9 @@ public:
   gl::Texture* loadFileDeferred(const std::filesystem::path& path);
   void advanceDeferredUploads(double budgetMs);
   void completeDeferredUploads();
-  void cancelDeferredUploads();
+  // A null result with a true return value means the image could not be decoded.
+  bool prepareDeferred(const std::filesystem::path& file, const char* fallback,
+      double budgetMs, gl::Texture*& result);
   [[nodiscard]] bool deferredUploadsComplete() const noexcept { return deferred_.empty(); }
   // Texture from an absolute path on disk.
   gl::Texture* loadFile(const std::filesystem::path& path, bool white = false);
@@ -106,21 +109,23 @@ private:
   [[nodiscard]] bool failed(const std::string& key) const;
   void markFailed(const std::string& key);
   gl::Texture* store(const std::string& key, Image image, bool white);
+  gl::Texture* defer(const std::string& key, Image image, const std::filesystem::path& source = {});
 
   std::filesystem::path assetRoot_;
   // Decoded but not yet uploaded images, keyed the same way as the textures. Filled by
   // prefetchAssets so the startup load only has to upload.
   std::unordered_map<std::string, Image> decoded_;
   std::vector<std::thread> prefetchThreads_;
+  std::vector<std::future<void>> atlasWriters_;
   mutable std::mutex prefetchMutex_;
   std::unordered_set<std::string> prefetching_;
   std::unordered_set<std::string> failed_;
   std::atomic<std::size_t> prefetchPending_{0};
   struct DeferredUpload {
     Image image;
-    gl::Texture texture;
+    gl::Texture* texture{};
     std::size_t nextRow{};
-    std::string key;
+    std::filesystem::path source;
   };
   std::unordered_map<std::string, gl::Texture> textures_;
   std::unordered_map<std::string, DeferredUpload> deferred_;

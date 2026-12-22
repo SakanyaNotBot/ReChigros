@@ -130,7 +130,7 @@ void TextureCache::beginPrefetch(std::vector<PrefetchRequest> requested) {
               const auto bytes = platform::AssetManager::readBinary(assetRoot_, request.asset);
               if (!bytes.empty()) image = decodeImageMemory(bytes.data(), bytes.size());
             } else {
-              image = decodeImage(request.file);
+              image = decodeImage(request.file, request.file.filename() == "hit_fx.png");
             }
             if (image.valid()) {
               premultiply(image);
@@ -202,9 +202,6 @@ gl::Texture* TextureCache::loadAsset(const std::string& relativePath, bool white
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
-  if (!white) {
-    if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
-  }
   if (failed("asset:" + relativePath)) return nullptr;
   // An image decoded ahead of time only needs its upload, which is the part that has to be here.
   Image prefetched;
@@ -240,7 +237,6 @@ gl::Texture* TextureCache::loadAssetDeferred(const std::string& relativePath) {
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
-  if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
   if (failed(key)) return nullptr;
   Image image;
   {
@@ -258,12 +254,7 @@ gl::Texture* TextureCache::loadAssetDeferred(const std::string& relativePath) {
   premultiply(image);
   optimizeChannels(image);
   if (!image.valid()) return nullptr;
-  DeferredUpload upload;
-  upload.key = key;
-  if (!upload.texture.allocateStorage(image.width, image.height, image.dualChannel)) return nullptr;
-  upload.image = std::move(image);
-  const auto inserted = deferred_.emplace(key, std::move(upload));
-  return &inserted.first->second.texture;
+  return defer(key, std::move(image));
 }
 
 gl::Texture* TextureCache::loadFileDeferred(const std::filesystem::path& path) {
@@ -271,7 +262,6 @@ gl::Texture* TextureCache::loadFileDeferred(const std::filesystem::path& path) {
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
   }
-  if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
   if (failed(key)) return nullptr;
   Image image;
   {
@@ -285,12 +275,19 @@ gl::Texture* TextureCache::loadFileDeferred(const std::filesystem::path& path) {
   premultiply(image);
   optimizeChannels(image);
   if (!image.valid()) return nullptr;
-  DeferredUpload upload;
-  upload.key = key;
-  if (!upload.texture.allocateStorage(image.width, image.height, image.dualChannel)) return nullptr;
-  upload.image = std::move(image);
-  const auto inserted = deferred_.emplace(key, std::move(upload));
-  return &inserted.first->second.texture;
+  return defer(key, std::move(image), path);
+}
+
+gl::Texture* TextureCache::defer(const std::string& key, Image image,
+    const std::filesystem::path& source) {
+  // The handle must stay valid when either calibration or gameplay finishes the upload.
+  auto& texture = textures_[key];
+  if (!texture.allocateStorage(image.width, image.height, image.dualChannel)) {
+    textures_.erase(key);
+    return nullptr;
+  }
+  deferred_.emplace(key, DeferredUpload{std::move(image), &texture, 0, source});
+  return &texture;
 }
 
 void TextureCache::advanceDeferredUploads(double budgetMs) {
@@ -300,9 +297,11 @@ void TextureCache::advanceDeferredUploads(double budgetMs) {
     const int channels = upload.image.dualChannel ? 2 : 4;
     while (upload.nextRow < static_cast<std::size_t>(upload.image.height)) {
       const int row = static_cast<int>(upload.nextRow);
-      const int rows = std::min(8, upload.image.height - row);
+      // Amortize driver calls without letting one chunk monopolize a UI frame.
+      const int chunkRows = std::max(1, (512 * 1024) / channels / upload.image.width);
+      const int rows = std::min(chunkRows, upload.image.height - row);
       const auto offset = upload.nextRow * static_cast<std::size_t>(upload.image.width) * channels;
-      upload.texture.updateRows(row, rows, upload.image.pixels.data() + offset,
+      upload.texture->updateRows(row, rows, upload.image.pixels.data() + offset,
           upload.image.dualChannel);
       upload.nextRow += static_cast<std::size_t>(rows);
       const double elapsed = std::chrono::duration<double, std::milli>(
@@ -312,8 +311,21 @@ void TextureCache::advanceDeferredUploads(double budgetMs) {
       }
     }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[tex] deferred upload complete %s %dx%d",
-        upload.key.c_str(), upload.image.width, upload.image.height);
-    textures_.emplace(upload.key, std::move(upload.texture));
+        it->first.c_str(), upload.image.width, upload.image.height);
+    // Hand off the existing buffer without copying it. Compression and release of
+    // large atlases must not block the frame which makes the texture visible.
+    if (upload.image.pixels.size() >= 16U * 1024U * 1024U) {
+      std::erase_if(atlasWriters_, [](auto& work) {
+        return work.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      });
+      try {
+        const auto path = upload.image.pendingCacheHash ? upload.source : std::filesystem::path{};
+        atlasWriters_.push_back(std::async(std::launch::async, finishImageCache, path,
+            std::move(upload.image)));
+      } catch (const std::exception& error) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[tex] atlas cache unavailable: %s", error.what());
+      }
+    }
     it = deferred_.erase(it);
     if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()
         >= budgetMs) {
@@ -326,8 +338,34 @@ void TextureCache::completeDeferredUploads() {
   while (!deferred_.empty()) advanceDeferredUploads(std::numeric_limits<double>::max());
 }
 
-void TextureCache::cancelDeferredUploads() {
-  deferred_.clear();
+bool TextureCache::prepareDeferred(const std::filesystem::path& file, const char* fallback,
+    double budgetMs, gl::Texture*& result) {
+  result = nullptr;
+  const auto key = file.empty() ? std::string("asset:") + fallback : fileKey(file);
+  if (!textures_.contains(key)) {
+    bool request{};
+    {
+      std::lock_guard lock(prefetchMutex_);
+      if (prefetching_.contains(key)) return false;
+      if (failed_.contains(key)) return true;
+      request = !decoded_.contains(key);
+    }
+    if (request) {
+      if (file.empty()) beginPrefetchAssets({fallback});
+      else beginPrefetchFiles({file});
+      return false;
+    }
+    if (!(file.empty() ? loadAssetDeferred(fallback) : loadFileDeferred(file))) {
+      markFailed(key);
+      return true;
+    }
+  }
+  if (deferred_.contains(key)) {
+    advanceDeferredUploads(budgetMs);
+    if (deferred_.contains(key)) return false;
+  }
+  if (const auto it = textures_.find(key); it != textures_.end()) result = &it->second;
+  return true;
 }
 
 gl::Texture* TextureCache::loadAssetFlipped(const std::string& relativePath) {
@@ -381,9 +419,6 @@ gl::Texture* TextureCache::loadFile(const std::filesystem::path& path, bool whit
   const std::string key = fileKey(path) + (white ? "#w" : "");
   if (const auto it = textures_.find(key); it != textures_.end() && it->second.valid()) {
     return &it->second;
-  }
-  if (!white) {
-    if (const auto it = deferred_.find(key); it != deferred_.end()) return &it->second.texture;
   }
   const std::string sourceKey = fileKey(path);
   if (failed(sourceKey)) return nullptr;

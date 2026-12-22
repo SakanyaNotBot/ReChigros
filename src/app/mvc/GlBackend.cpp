@@ -1,4 +1,5 @@
 #include "GlBackend.hpp"
+#include "rechigros/app/Ui.hpp"
 
 #include <SDL3/SDL_log.h>
 
@@ -222,6 +223,7 @@ void GlBackend::submit(void* user, const void* vertices, std::size_t count,
         index == 2 ? GL_TRUE : GL_FALSE, static_cast<GLsizei>(layout->stride),
         reinterpret_cast<const void*>(offsets[index]));
   }
+  bool premultiplied = false;
   for (std::size_t index = 0; index < drawCount; ++index) {
     const auto& draw = draws[index];
     const int x0 = std::clamp(draw.clip.x, 0, drawableWidth);
@@ -230,6 +232,12 @@ void GlBackend::submit(void* user, const void* vertices, std::size_t count,
     const int y1 = std::clamp(draw.clip.y + draw.clip.h, 0, drawableHeight);
     if (x1 <= x0 || y1 <= y0 || draw.first > count || draw.count > count - draw.first) continue;
     glScissor(x0, drawableHeight - y1, x1 - x0, y1 - y0);
+    const bool usePremultiplied = (draw.texture & kPremultipliedTexture) != 0;
+    if (premultiplied != usePremultiplied) {
+      premultiplied = usePremultiplied;
+      glBlendFuncSeparate(premultiplied ? GL_ONE : GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+          GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(draw.texture));
     glDrawArrays(GL_TRIANGLES, static_cast<GLint>(draw.first), static_cast<GLsizei>(draw.count));
   }

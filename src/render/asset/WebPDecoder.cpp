@@ -4,6 +4,11 @@
 #define WUFFS_IMPLEMENTATION
 #define WUFFS_CONFIG__MODULES
 #define WUFFS_CONFIG__MODULE__BASE
+#define WUFFS_CONFIG__MODULE__ADLER32
+#define WUFFS_CONFIG__MODULE__CRC32
+#define WUFFS_CONFIG__MODULE__DEFLATE
+#define WUFFS_CONFIG__MODULE__ZLIB
+#define WUFFS_CONFIG__MODULE__PNG
 #define WUFFS_CONFIG__MODULE__VP8
 #define WUFFS_CONFIG__MODULE__WEBP
 #include <wuffs-v0.4.c>
@@ -24,21 +29,13 @@ bool isWebp(const std::uint8_t* data, std::size_t size) {
       && std::memcmp(data + 8, "WEBP", 4) == 0;
 }
 
-} // namespace
-
-Image decodeWebpMemory(const std::uint8_t* data, std::size_t size) {
+Image decodeRgba(wuffs_base__image_decoder* decoder, const std::uint8_t* data, std::size_t size) {
   Image image;
-  if (!isWebp(data, size)) return image;
-
-  std::unique_ptr<wuffs_webp__decoder, decltype(&std::free)> decoder(
-      wuffs_webp__decoder__alloc(), &std::free);
-  if (!decoder) return image;
-
   wuffs_base__io_buffer source = wuffs_base__ptr_u8__reader(
       const_cast<std::uint8_t*>(data), size, true);
   wuffs_base__image_config config{};
   wuffs_base__status status =
-      wuffs_webp__decoder__decode_image_config(decoder.get(), &config, &source);
+      wuffs_base__image_decoder__decode_image_config(decoder, &config, &source);
   if (status.repr != nullptr) return image;
 
   const std::uint32_t width = wuffs_base__pixel_config__width(&config.pixcfg);
@@ -49,7 +46,7 @@ Image decodeWebpMemory(const std::uint8_t* data, std::size_t size) {
   if (pixelBytes > static_cast<std::uint64_t>(SIZE_MAX)) return image;
 
   const wuffs_base__range_ii_u64 workRange =
-      wuffs_webp__decoder__workbuf_len(decoder.get());
+      wuffs_base__image_decoder__workbuf_len(decoder);
   if (wuffs_base__range_ii_u64__is_empty(&workRange)) return image;
   std::vector<std::uint8_t> work(static_cast<std::size_t>(workRange.max_incl));
   std::vector<std::uint8_t> pixels(static_cast<std::size_t>(pixelBytes));
@@ -62,7 +59,7 @@ Image decodeWebpMemory(const std::uint8_t* data, std::size_t size) {
       wuffs_base__make_slice_u8(pixels.data(), pixels.size()));
   if (status.repr != nullptr) return image;
 
-  status = wuffs_webp__decoder__decode_frame(decoder.get(), &pixelBuffer, &source,
+  status = wuffs_base__image_decoder__decode_frame(decoder, &pixelBuffer, &source,
       WUFFS_BASE__PIXEL_BLEND__SRC,
       wuffs_base__make_slice_u8(work.data(), work.size()), nullptr);
   if (status.repr != nullptr) return image;
@@ -71,6 +68,23 @@ Image decodeWebpMemory(const std::uint8_t* data, std::size_t size) {
   image.height = static_cast<int>(height);
   image.pixels = std::move(pixels);
   return image;
+}
+
+} // namespace
+
+Image decodePngMemory(const std::uint8_t* data, std::size_t size) {
+  std::unique_ptr<wuffs_png__decoder, decltype(&std::free)> decoder(
+      wuffs_png__decoder__alloc(), &std::free);
+  if (!decoder) return {};
+  return decodeRgba(wuffs_png__decoder__upcast_as__wuffs_base__image_decoder(decoder.get()), data, size);
+}
+
+Image decodeWebpMemory(const std::uint8_t* data, std::size_t size) {
+  if (!isWebp(data, size)) return {};
+  std::unique_ptr<wuffs_webp__decoder, decltype(&std::free)> decoder(
+      wuffs_webp__decoder__alloc(), &std::free);
+  if (!decoder) return {};
+  return decodeRgba(wuffs_webp__decoder__upcast_as__wuffs_base__image_decoder(decoder.get()), data, size);
 }
 
 } // namespace rechigros::render::asset

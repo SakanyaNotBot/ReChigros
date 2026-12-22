@@ -1836,28 +1836,26 @@ void gameEnterWithLoading(AppContext& context) {
         loaded.outputTicket = outputTicket;
         // Negotiate the game output before decoding PCM for its actual rate. Device work
         // stays on this worker while the loading panel continues to draw.
-        const auto sampleRate = audioEngine ? audioEngine->preparePlaybackOutput(outputTicket) : 0U;
-        if (audioEngine && !sampleRate) {
-          *failure = "无法准备游戏音频输出";
-          return loaded;
-        }
-        const bool reuseMusic = audioEngine != nullptr && audioEngine->hasMusicFile(musicFile);
-        loaded.musicReady = reuseMusic;
-        if (cachedChart != nullptr) {
-          loaded.chart = std::move(cachedChart);
-          if (!reuseMusic && !musicFile.empty() && sampleRate > 0) {
-            loaded.music = audio::Decoder::decodeFile(musicFile, sampleRate);
-            loaded.musicDecoded = !loaded.music.empty();
+        const auto loadMusic = [&] {
+          const auto rate = audioEngine ? audioEngine->preparePlaybackOutput(outputTicket) : 0U;
+          if (rate) {
+            loaded.musicReady = audioEngine->hasMusicFile(musicFile);
+            if (!loaded.musicReady && !musicFile.empty()) {
+              loaded.music = audio::Decoder::decodeFile(musicFile, rate);
+              loaded.musicDecoded = !loaded.music.empty();
+            }
           }
+          return rate;
+        };
+        if (cachedChart != nullptr) {
+          if (!loadMusic() && audioEngine) *failure = "无法准备游戏音频输出";
+          else loaded.chart = std::move(cachedChart);
           return loaded;
         }
-        auto musicLoad = std::async(std::launch::async, [musicFile, sampleRate, reuseMusic] {
-          return !reuseMusic && !musicFile.empty() && sampleRate > 0
-              ? audio::Decoder::decodeFile(musicFile, sampleRate) : audio::AudioBuffer{};
-        });
+        // Chart parsing is independent of the device's negotiated sample rate.
+        auto musicLoad = std::async(std::launch::async, loadMusic);
         const auto chartLoadStarted = std::chrono::steady_clock::now();
         try {
-          // Sampled when the load starts, like the rest of the run's settings.
           loaded.chart = chart::ChartLoader::loadFromFile(chartFile, platform::assetRoot(),
               songName, storyMode, dialect, chartRoot);
         } catch (const std::exception& exception) {
@@ -1866,9 +1864,11 @@ void gameEnterWithLoading(AppContext& context) {
           *failure = "未知错误";
         }
         const auto chartLoadFinished = std::chrono::steady_clock::now();
-        if (musicLoad.valid()) {
-          loaded.music = musicLoad.get();
-          loaded.musicDecoded = !loaded.music.empty();
+        const auto sampleRate = musicLoad.get();
+        if (audioEngine && !sampleRate) {
+          loaded.chart.reset();
+          *failure = "无法准备游戏音频输出";
+          return loaded;
         }
         const auto musicLoadFinished = std::chrono::steady_clock::now();
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "run-load: chart=%.1f ms audioWait=%.1f ms",
@@ -1905,6 +1905,14 @@ static void pollChartLoadStep(AppContext& context) {
   // The panel gets one presented frame before any of the renderer's cost is paid, so the
   // screen that the press came from never freezes; the artwork decode then runs beside it.
   if (game.loadingFrames < 2) return;
+  if (!game.pendingRun.has_value() && game.chartLoad.valid() &&
+      game.chartLoad.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    game.pendingRun = game.chartLoad.get();
+    if (game.pendingRun->chart && context.renderer != nullptr) {
+      context.renderer->prefetchChartTextures(*game.pendingRun->chart,
+          context.settings.disableChartShader);
+    }
+  }
   if (context.advanceRenderer) {
     if (!context.advanceRenderer()) {
       if (!context.loadError.empty()) failChartLoad(context, context.loadError);
@@ -1912,14 +1920,6 @@ static void pollChartLoadStep(AppContext& context) {
     }
   } else if (context.ensureRenderer) {
     context.ensureRenderer();
-  }
-  if (!game.pendingRun.has_value() && game.chartLoad.valid() &&
-      game.chartLoad.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-    game.pendingRun = game.chartLoad.get();
-  }
-  if (game.pendingRun.has_value() && game.pendingRun->chart && context.renderer != nullptr) {
-    context.renderer->prefetchChartTextures(*game.pendingRun->chart,
-        context.settings.disableChartShader);
   }
   const std::filesystem::path skinDirectory = installedSkinDirectory(context);
   // The effect bank is the other one-time decode of the first run; start it for this run's
@@ -1933,8 +1933,10 @@ static void pollChartLoadStep(AppContext& context) {
     context.renderer->resize(context.drawableWidth, context.drawableHeight);
     context.renderer->prepareAntialias(
         context.settings.antialias && !context.settings.lowResolutionMode);
-    context.renderer->prefetchGameplayTextures(skinDirectory);
-    context.renderer->prefetchBackgroundImage(context.play.bgFile);
+    if (!context.advanceRenderer) {
+      context.renderer->prefetchGameplayTextures(skinDirectory);
+      context.renderer->prefetchBackgroundImage(context.play.bgFile);
+    }
     // Keep the loading panel animated until both the chart and the (possibly very large) skin
     // textures are decoded, so beginRun only uploads instead of decoding on the UI thread.
     if (!context.renderer->gameplayTexturesReady()) return;

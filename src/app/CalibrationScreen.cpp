@@ -7,6 +7,7 @@
 
 #include "rechigros/audio/AudioEngine.hpp"
 #include "rechigros/game/GameConstants.hpp"
+#include "rechigros/render/GameRenderer.hpp"
 #include "rechigros/render/fx/HitEffectMotion.hpp"
 #include "rechigros/render/gl/Gl.hpp"
 #include "rechigros/render/skin/SkinConfig.hpp"
@@ -373,8 +374,10 @@ void drawHitEffects(const Metrics& m, ui::Paint* drawList, float stageWidth, flo
   const float duration = std::max(0.001F, skin.hitFxDuration);
   const auto sheetColour = [&](bool tinted, float alpha) {
     const auto& c = skin.perfect;
-    return ui::color(tinted ? std::lround(c.red * 255) : 255, tinted ? std::lround(c.green * 255) : 255,
-        tinted ? std::lround(c.blue * 255) : 255, std::lround(alpha * 255));
+    const auto opacity = std::lround(alpha * 255);
+    return ui::color(tinted ? std::lround(c.red * opacity) : opacity,
+        tinted ? std::lround(c.green * opacity) : opacity,
+        tinted ? std::lround(c.blue * opacity) : opacity, opacity);
   };
   const auto particleColour = [&](float alpha) {
     const float* c = skin.perfectFromSkin ? &skin.perfect.red : game::PERFECT_COLOR;
@@ -714,14 +717,14 @@ static bool prepareArtwork(AppContext& context) {
   state.noteTexture = fetch(artwork->tap, "res/click.png");
   state.noteWidth = context.textures.width(state.noteTexture);
   state.noteHeight = context.textures.height(state.noteTexture);
-  state.hitFxTexture = fetch(artwork->sheet, "res/hit_fx.png");
-  state.hitFxWidth = context.textures.width(state.hitFxTexture);
-  state.hitFxHeight = context.textures.height(state.hitFxTexture);
-  // Do not start the calibration clock until both the note and the selected hit-effect sheet are
-  // ready. A large skin atlas is uploaded incrementally by TextureCache; drawing the page while it
-  // is still pending used to make the first hits silently fall back to the built-in material.
+  // Borrow the renderer's full-size premultiplied sheet. The calibration clock
+  // starts only after its last row has been uploaded.
+  render::GameRenderer::HitAtlasView sheet;
+  const bool hitFxReady = context.renderer && context.renderer->prepareHitAtlas(artwork->sheet, sheet);
+  state.hitFxTexture = sheet.texture ? ui::kPremultipliedTexture | sheet.texture : 0;
+  state.hitFxWidth = sheet.width;
+  state.hitFxHeight = sheet.height;
   const bool noteReady = state.noteTexture != 0 || context.textures.textureReady(artwork->tap);
-  const bool hitFxReady = state.hitFxTexture != 0 || context.textures.textureReady(artwork->sheet);
   return noteReady && hitFxReady;
 }
 

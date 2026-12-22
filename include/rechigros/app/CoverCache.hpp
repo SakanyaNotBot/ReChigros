@@ -47,7 +47,7 @@ public:
 
   // Starts the frame's shared time, byte and completion allowances. Queries use the same
   // remaining allowances when their pixels finish decoding later in the frame.
-  void pump();
+  void pump(bool warmBackground = true);
   // True once a request has resolved, including a failed decode or upload.
   [[nodiscard]] bool textureReady(const std::filesystem::path& image, int maxSize = 0) const;
 

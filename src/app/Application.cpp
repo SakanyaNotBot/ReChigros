@@ -284,7 +284,8 @@ bool Application::initialize() {
   // Real mouse and finger presses each have their own gameplay path.
   SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
 #endif
-  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
+  // Video brings up the event loop. Playback owns its device independently of SDL.
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
     std::cerr << "SDL_Init: " << SDL_GetError() << '\n';
     return false;
   }
@@ -306,6 +307,15 @@ bool Application::initialize() {
       std::cerr << "GPU backdrop disabled by environment; using the fallback background\n";
     }
   }
+  // Decode the two home images while the driver creates the window and GL context.
+  app_ = std::make_unique<AppContext>(
+      dataRootOverride_.empty() ? platform::userDataRoot() / "app" : dataRootOverride_);
+  app_->textures.prefetch(platform::assetRoot() / "res/meow.png", 320);
+  app_->textures.prefetch(platform::assetRoot() / "res/github.png", 128);
+  // Only start CPU work here. Neither home nor the loading panel needs gameplay FBOs.
+  renderer_ = std::make_unique<render::GameRenderer>();
+  if (!renderer_->initializeBegin(platform::assetRoot(), installedSkinDirectory(*app_))) return false;
+  app_->renderer = renderer_.get();
   // The diagnostic switch has to be on before the first draw so the first failing pass
   // is the one reported, rather than one inherited from an earlier frame.
   render::gl::setErrorLoggingEnabled(glDebug_);
@@ -439,12 +449,7 @@ bool Application::initialize() {
 #endif
   audio_->setTimingDiagnostics(SDL_GetLogPriority(SDL_LOG_CATEGORY_INPUT) <= SDL_LOG_PRIORITY_DEBUG);
 
-  app_ = std::make_unique<AppContext>(
-      dataRootOverride_.empty() ? platform::userDataRoot() / "app" : dataRootOverride_);
   app_->audio = audio_.get();
-  // The gameplay renderer is created on demand: the home screen does not need its shaders or
-  // note textures, so launch no longer pays for them before the first frame.
-  app_->renderer = nullptr;
   app_->displayDpi = displayDpi_;
   app_->settingsDirty = false;
   // An explicit record path asks for a replay regardless of the stored preference.
@@ -457,10 +462,6 @@ bool Application::initialize() {
   app_->captureGameplayRequested = !capturePath_.empty();
   app_->ensureRenderer = [this]() { ensureRenderer(); };
   app_->advanceRenderer = [this]() { return advanceRenderer(); };
-  // The home screen's own artwork decodes on the cache worker from here on. Requesting it
-  // during launch means the first frame already draws it instead of a placeholder.
-  app_->textures.prefetch(platform::assetRoot() / "res/meow.png", 320);
-  app_->textures.prefetch(platform::assetRoot() / "res/github.png", 128);
   // Every interface icon is requested during launch as well. The shared cache decodes them on
   // its worker and uploads a couple per frame, so a screen opened for the first time already
   // has its button artwork instead of showing the placeholder for a frame or two. The sizes
@@ -687,14 +688,16 @@ int Application::run() {
     };
     updateMs_ = toMs(beforeUpdate, afterUpdate);
     if (audio_ != nullptr) audio_->drainTimingDiagnostics();
-    // Move decoded images to the GPU once per frame. Prewarmed screen artwork therefore
-    // finishes uploading while the previous screen is still up instead of arriving after the
-    // new screen has already drawn its first frames.
-    app_->textures.pump();
+    // While opening audio, keep the upload budget for visible requests. The
+    // settlement backdrop can transfer as soon as the device has settled.
+    const bool openingOutput = app_->game.loading && app_->game.outputTicket
+        && audio_->playbackOutputState(app_->game.outputTicket) == audio::OutputPreparation::State::Pending;
+    app_->textures.pump(!openingOutput && app_->screen != Screen::Calibration);
     std::erase_if(app_->retiredChartLoads, [](const auto& load) {
       return !load.valid() || load.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
     });
-    if (!libraryCoversPrewarmed_ && app_->library.ready()) {
+    if (!libraryCoversPrewarmed_ && (app_->screen == Screen::Home || app_->screen == Screen::Library)
+        && app_->library.ready()) {
       libraryCoversPrewarmed_ = true;
       int requested = 0;
       for (const auto& record : app_->library.records()) {
@@ -881,9 +884,6 @@ int Application::run() {
           "run-loading: panel_to_game=%.1f ms total=%.1f ms",
           milliseconds(loadingGame.loadingPanelPresentedAt), milliseconds(loadingGame.loadingStartedAt));
     }
-    // One deferred step per presented frame: the home screen is already visible before the
-    // glyph atlas and the GPU backdrop are built.
-    runDeferredInitialization();
     const auto postSwapCounter = SDL_GetPerformanceCounter();
     const double swapMs = static_cast<double>(postSwapCounter - preSwapCounter) * 1000.0
         / static_cast<double>(frequency);
@@ -1561,20 +1561,7 @@ void Application::processEvents(bool& running) {
 }
 
 void Application::ensureRenderer() {
-  if (renderer_ == nullptr) {
-    renderer_ = std::make_unique<render::GameRenderer>();
-    const std::filesystem::path skinDirectory =
-        app_ != nullptr ? installedSkinDirectory(*app_) : std::filesystem::path{};
-    const auto background = app_ != nullptr ? app_->play.bgFile : std::filesystem::path{};
-    if (!renderer_->initializeBegin(platform::assetRoot(), skinDirectory, background)) {
-      std::cerr << "Renderer initialization failed\n";
-    }
-  }
-  // The launch warm-up only begins the staged initialization and stops at the first frame
-  // whose decode is still running; the loading panel is what advances it from there. A
-  // synchronous entry (the render page, an ad-hoc chart) has no panel, so the finish happens
-  // here: it waits for the decode workers and uploads what they produced. Without this the
-  // renderer stays half-initialized and the offscreen capture refuses to allocate.
+  // Synchronous entries (render page and ad-hoc charts) have no loading panel.
   if (renderer_->initializeBegun() && !renderer_->initializeFinish()) {
     std::cerr << "Renderer initialization failed\n";
   }
@@ -1587,21 +1574,9 @@ void Application::ensureRenderer() {
 }
 
 bool Application::advanceRenderer() {
-  if (renderer_ == nullptr) {
-    renderer_ = std::make_unique<render::GameRenderer>();
-    const std::filesystem::path skinDirectory =
-        app_ != nullptr ? installedSkinDirectory(*app_) : std::filesystem::path{};
-    const auto background = app_ != nullptr ? app_->play.bgFile : std::filesystem::path{};
-    if (!renderer_->initializeBegin(platform::assetRoot(), skinDirectory, background)) {
-      app_->loadError = "游玩渲染资源初始化失败";
-      std::cerr << "Renderer initialization failed\n";
-      return false;
-    }
-    if (app_ != nullptr) {
-      app_->renderer = renderer_.get();
-    }
-  }
   if (!renderer_->initializeBegun()) return false;
+  renderer_->prefetchGameplayTextures(installedSkinDirectory(*app_));
+  renderer_->prefetchBackgroundImage(app_->play.bgFile);
   // The artwork decode has been running since the first call; only the uploads block, and
   // they run on the frame after the loading panel has already been presented.
   if (!renderer_->gameplayTexturesReady()) return false;
@@ -1610,13 +1585,6 @@ bool Application::advanceRenderer() {
     return false;
   }
   return true;
-}
-
-void Application::runDeferredInitialization() {
-  if (!rendererWarmupDone_ && app_->advanceRenderer) {
-    (void)app_->advanceRenderer();
-    rendererWarmupDone_ = true;
-  }
 }
 
 void Application::handleRenderDeviceReset() {

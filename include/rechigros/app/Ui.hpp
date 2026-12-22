@@ -25,6 +25,8 @@ struct Rect {
   Point min{}, max{};
 };
 using Color = std::uint32_t;
+// Native GL names occupy the low 32 bits of the MVC texture handle.
+constexpr std::uint64_t kPremultipliedTexture = std::uint64_t{1} << 32;
 constexpr unsigned kRedShift = 0, kGreenShift = 8, kBlueShift = 16, kAlphaShift = 24;
 constexpr Color kAlphaMask = 0xFF000000U;
 [[nodiscard]] constexpr Color color(int r, int g, int b, int a = 255) {

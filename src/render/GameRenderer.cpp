@@ -500,7 +500,6 @@ struct GameRenderer::Impl {
 };
 
 void GameRenderer::Impl::loadGameplayTextures() {
-  textures.cancelDeferredUploads();
   deferredSkinFiles.clear();
   if (!useChartBackground) {
     defaultBackground = textures.loadAsset("res/background.jpg");
@@ -1613,6 +1612,7 @@ void GameRenderer::resize(int width, int height) noexcept {
   // every offscreen target out from under the capture, and the scene would be laid out for the
   // window while the frame is read back at the capture size -- the letterbox bands then appear
   // inside the video.
+  if (!impl_->initialized) return;
   if (impl_->capturing) {
     impl_->capturePreviousWidth = std::max(1, width);
     impl_->capturePreviousHeight = std::max(1, height);
@@ -2537,6 +2537,7 @@ void GameRenderer::prefetchGameplayTextures(const std::filesystem::path& skinDir
   if (impl_->prefetchStarted && impl_->prefetchSkinKey_ == skinDirectory) return;
   impl_->prefetchStarted = true;
   impl_->prefetchSkinKey_ = skinDirectory;
+  if (!impl_->initialized) impl_->skinDirectory = skinDirectory;
   std::vector<std::string> assets = {
       "res/pause.png", "res/timerLine.png", "res/NoteRing.png", "res/arrow.png"};
   std::vector<std::filesystem::path> files;
@@ -2550,6 +2551,8 @@ void GameRenderer::prefetchGameplayTextures(const std::filesystem::path& skinDir
     }
     if (fallback != nullptr) assets.emplace_back(fallback);
   };
+  // Start the largest sheet before the note sprites so it overlaps their decode.
+  resolve("hit_fx.png", "res/hit_fx.png");
   resolve("click.png", "res/click.png");
   resolve("click_mh.png", "res/click_mh.png");
   resolve("drag.png", "res/drag.png");
@@ -2558,7 +2561,6 @@ void GameRenderer::prefetchGameplayTextures(const std::filesystem::path& skinDir
   resolve("flick_mh.png", "res/flick_mh.png");
   resolve("hold.png", "res/hold.png");
   resolve("hold_mh.png", "res/hold_mh.png");
-  resolve("hit_fx.png", "res/hit_fx.png");
   resolve("hold_body.png", nullptr);
   resolve("hold_body_mh.png", nullptr);
   impl_->textures.beginPrefetchAssets(assets);
@@ -2573,6 +2575,18 @@ void GameRenderer::prefetchBackgroundImage(const std::filesystem::path& image) {
 
 bool GameRenderer::gameplayTexturesReady() const {
   return impl_ == nullptr || !impl_->prefetchStarted || impl_->textures.prefetchFinished();
+}
+
+bool GameRenderer::prepareHitAtlas(const std::filesystem::path& file, HitAtlasView& view) {
+  view = {};
+  if (!impl_->beginDone) return false;
+  gl::Texture* sheet{};
+  if (!impl_->textures.prepareDeferred(file, "res/hit_fx.png", 1.5, sheet)) return false;
+  if (!sheet && !file.empty() && !impl_->textures.prepareDeferred({}, "res/hit_fx.png", 1.5, sheet)) {
+    return false;
+  }
+  if (sheet) view = {sheet->id(), sheet->width(), sheet->height()};
+  return true;
 }
 
 bool GameRenderer::prepareGameplay(game::Chart* chart, bool disableChartShader) {

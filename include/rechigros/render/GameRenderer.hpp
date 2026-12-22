@@ -222,6 +222,12 @@ public:
   void retryFailedTextures();
   // True once all texture decodes started by prefetchGameplayTextures have finished.
   [[nodiscard]] bool gameplayTexturesReady() const;
+  // Borrow the gameplay atlas for the calibration page. An empty file selects the pack.
+  struct HitAtlasView {
+    unsigned texture{};
+    int width{}, height{};
+  };
+  [[nodiscard]] bool prepareHitAtlas(const std::filesystem::path& file, HitAtlasView& view);
   // Advances pending GPU uploads and chart preparation while the loading panel is visible.
   [[nodiscard]] bool prepareGameplay(game::Chart* chart, bool disableChartShader);
   // Discards the animated score/accuracy readout so the next frame starts it over. A seek

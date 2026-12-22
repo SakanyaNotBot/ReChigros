@@ -13,10 +13,13 @@ struct Image {
   bool premultiplied{};
   // Premultiplied gray and alpha pairs, expanded to RGBA on upload.
   bool dualChannel{};
+  std::uint64_t pendingCacheHash{};
   [[nodiscard]] bool valid() const noexcept { return width > 0 && height > 0 && !pixels.empty(); }
 };
 
-[[nodiscard]] Image decodeImage(const std::filesystem::path& path);
+// A deferred atlas can publish pixels before encoding its optional disk cache.
+[[nodiscard]] Image decodeImage(const std::filesystem::path& path, bool deferCache = false);
+void finishImageCache(const std::filesystem::path& path, Image image);
 [[nodiscard]] Image decodeImageMemory(const std::uint8_t* data, std::size_t size);
 // Creates the fast, lossless sidecar for a large image, or reuses the existing one.
 bool prepareImageCache(const std::filesystem::path& path);

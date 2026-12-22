@@ -98,6 +98,10 @@ std::vector<std::uint8_t> compressPixels(const std::vector<std::uint8_t>& input)
       continue;
     }
     std::size_t matchLength = 4;
+    while (cursor + matchLength + 8 <= input.size() &&
+        std::memcmp(input.data() + previous + matchLength, input.data() + cursor + matchLength, 8) == 0) {
+      matchLength += 8;
+    }
     while (cursor + matchLength < input.size()
         && input[static_cast<std::size_t>(previous) + matchLength] == input[cursor + matchLength]) {
       ++matchLength;
@@ -218,16 +222,11 @@ Image readCachedImage(const std::filesystem::path& path, std::uint64_t expectedH
   return image;
 }
 
-void writeCachedImage(const std::filesystem::path& path, Image& image, std::uint64_t hash) {
-  if (!image.valid() || image.pixels.size() < kCacheThresholdBytes
-      || image.pixels.size() > kMaxCachedBytes) {
-    return;
-  }
+void writeCachedImage(const std::filesystem::path& path, const Image& image, std::uint64_t hash) {
   const auto started = std::chrono::steady_clock::now();
-  premultiply(image);
-  optimizeChannels(image);
   const auto compressed = compressPixels(image.pixels);
-  std::vector<std::uint8_t> output(kHeaderBytes + compressed.size());
+  std::vector<std::uint8_t> output(kHeaderBytes);
+  output.reserve(kHeaderBytes + compressed.size());
   std::memcpy(output.data(), kMagic, sizeof(kMagic));
   write32(output.data() + 8, static_cast<std::uint32_t>(image.width));
   write32(output.data() + 12, static_cast<std::uint32_t>(image.height));
@@ -235,7 +234,7 @@ void writeCachedImage(const std::filesystem::path& path, Image& image, std::uint
   write64(output.data() + 24, hash);
   write64(output.data() + 32, compressed.size());
   write64(output.data() + 40, image.pixels.size());
-  std::memcpy(output.data() + kHeaderBytes, compressed.data(), compressed.size());
+  output.insert(output.end(), compressed.begin(), compressed.end());
   const auto destination = sidecarPath(path);
   auto temporary = destination;
   temporary += ".tmp";
@@ -261,6 +260,20 @@ bool imageLogEnabled() {
 Image decodeImageMemory(const std::uint8_t* data, std::size_t size) {
   Image image;
   if (data == nullptr || size == 0) return image;
+  // Large 8-bit non-interlaced RGBA PNGs can be decoded directly into the final
+  // vector instead of holding a second full-size image during the copy.
+  if (size >= 33 && std::memcmp(data, "\x89PNG\r\n\x1a\n", 8) == 0
+      && data[24] == 8 && data[25] == 6 && data[28] == 0) {
+    const auto dimension = [](const std::uint8_t* p) {
+      return (std::uint32_t{p[0]} << 24) | (std::uint32_t{p[1]} << 16)
+          | (std::uint32_t{p[2]} << 8) | p[3];
+    };
+    const std::uint64_t pixels = static_cast<std::uint64_t>(dimension(data + 16)) * dimension(data + 20);
+    if (pixels >= kCacheThresholdBytes / 4 && pixels <= kMaxCachedBytes / 4) {
+      image = decodePngMemory(data, size);
+      if (image.valid()) return image;
+    }
+  }
   int width = 0;
   int height = 0;
   int channels = 0;
@@ -273,7 +286,7 @@ Image decodeImageMemory(const std::uint8_t* data, std::size_t size) {
   return image;
 }
 
-Image decodeImage(const std::filesystem::path& path) {
+Image decodeImage(const std::filesystem::path& path, bool deferCache) {
   const auto bytes = platform::readBinaryFile(path);
   if (bytes.empty()) return {};
   const auto hash = sourceHash(bytes);
@@ -289,8 +302,23 @@ Image decodeImage(const std::filesystem::path& path) {
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[tex] decoded %s %.1f ms %dx%d",
         platform::pathToUtf8(path.filename()).c_str(), elapsed, image.width, image.height);
   }
-  writeCachedImage(path, image, hash);
+  if (image.valid() && image.pixels.size() >= kCacheThresholdBytes && image.pixels.size() <= kMaxCachedBytes) {
+    premultiply(image);
+    optimizeChannels(image);
+    if (deferCache) image.pendingCacheHash = hash;
+    else writeCachedImage(path, image, hash);
+  }
   return image;
+}
+
+void finishImageCache(const std::filesystem::path& path, Image image) {
+  if (!image.pendingCacheHash) return;
+  auto lock = pathLock(platform::pathToUtf8(path));
+  std::lock_guard guard(*lock);
+  // An import or deletion may have replaced the source during the GPU transfer.
+  if (sourceHash(platform::readBinaryFile(path)) == image.pendingCacheHash) {
+    writeCachedImage(path, image, image.pendingCacheHash);
+  }
 }
 
 bool prepareImageCache(const std::filesystem::path& path) {
@@ -320,12 +348,12 @@ void optimizeChannels(Image& image) {
     const auto value = image.pixels[index];
     if (image.pixels[index + 1] != value || image.pixels[index + 2] != value) return;
   }
-  std::vector<std::uint8_t> reduced(image.pixels.size() / 2);
-  for (std::size_t index = 0; index < reduced.size() / 2; ++index) {
-    reduced[index * 2] = image.pixels[index * 4];
-    reduced[index * 2 + 1] = image.pixels[index * 4 + 3];
+  // Compact in place; the source pair is always at or ahead of its destination.
+  for (std::size_t index = 0; index < image.pixels.size() / 4; ++index) {
+    image.pixels[index * 2] = image.pixels[index * 4];
+    image.pixels[index * 2 + 1] = image.pixels[index * 4 + 3];
   }
-  image.pixels = std::move(reduced);
+  image.pixels.resize(image.pixels.size() / 2);
   image.dualChannel = true;
 }
 

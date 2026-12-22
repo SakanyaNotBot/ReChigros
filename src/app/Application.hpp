@@ -63,7 +63,6 @@ private:
   void ensureRenderer();
   // Two-stage gameplay renderer startup used by the loading screen: true once usable.
   bool advanceRenderer();
-  void runDeferredInitialization();
   void handleKeyDown(const SDL_Event& event);
   void syncWindowMetrics();
   void updateAudioFromSettings();
@@ -89,7 +88,6 @@ private:
   std::unique_ptr<AppContext> app_;
   std::unique_ptr<audio::AudioEngine> audio_;
   std::unique_ptr<render::GameRenderer> renderer_;
-  bool rendererWarmupDone_{};
   bool libraryCoversPrewarmed_{};
   std::unique_ptr<TriGridBackdrop> backdrop_;
   std::filesystem::path initialPath_;
