@@ -200,6 +200,15 @@ private:
   std::bitset<KEY_COUNT> heldKeys_;
   // Press edges survive a release before the next update; held contact does not.
   std::size_t pendingKeyPresses_{};
+  struct KeyChord {
+    double pressedAt{};
+    double headTime{};
+    bool active{};
+  } keyChord_;
+  void clearKeyPresses() noexcept {
+    pendingKeyPresses_ = 0;
+    keyChord_ = {};
+  }
   BlockTouchObserver blockTouchObserver_;
   // Last published swallowed state. Starts false so an observer attached before the first
   // frame is not told about an edge that has not happened.

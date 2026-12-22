@@ -102,7 +102,7 @@ void GameplaySession::setViewport(Viewport viewport) noexcept {
 }
 
 void GameplaySession::setAutoplay(bool value) noexcept {
-  if (autoplay_ != value) pendingKeyPresses_ = 0;
+  if (autoplay_ != value) clearKeyPresses();
   autoplay_ = value;
   judgeCursor_ = 0;
   autoNoteIndex_ = 0;
@@ -188,12 +188,12 @@ void GameplaySession::keyUp(int key) noexcept {
 void GameplaySession::cancelInputs() noexcept {
   cancelTouches();
   heldKeys_.reset();
-  pendingKeyPresses_ = 0;
+  clearKeyPresses();
 }
 
 void GameplaySession::settleInputs() noexcept {
   settleTouches();
-  pendingKeyPresses_ = 0;
+  clearKeyPresses();
 }
 
 NoteGeometry GameplaySession::geometryFor(const Note& note, const JudgeLine::State& state,
@@ -702,7 +702,7 @@ void GameplaySession::clearRecordedReplay() noexcept {
 }
 
 void GameplaySession::setReplayPlayback(std::vector<ReplayJudgement> entries) {
-  pendingKeyPresses_ = 0;
+  clearKeyPresses();
   replayEntries_ = std::move(entries);
   std::stable_sort(replayEntries_.begin(), replayEntries_.end(),
       [](const ReplayJudgement& first, const ReplayJudgement& second) {
@@ -714,7 +714,7 @@ void GameplaySession::setReplayPlayback(std::vector<ReplayJudgement> entries) {
 }
 
 void GameplaySession::clearReplayPlayback() noexcept {
-  pendingKeyPresses_ = 0;
+  clearKeyPresses();
   replayEntries_.clear();
   replayPlayback_ = false;
   replayCursor_ = 0;
@@ -868,6 +868,20 @@ void GameplaySession::judgeNewTouches(double time, const Stage& view) {
       if (best->type == NOTE_TAP && bestDelta >= goodWindow
           && expiredHeadDistance <= bestAbsolute) return;
       if (best->type == NOTE_HOLD && bestAbsolute >= goodWindow) return;
+      if (best->type == NOTE_TAP || best->type == NOTE_HOLD) {
+        // Use the chart's 10 ms near-note tolerance on either side of a chord. Anchor
+        // the burst at its first strike so stray keys cannot keep extending it.
+        constexpr double nearSec = 0.010;
+        const double elapsed = time - keyChord_.pressedAt;
+        const bool sameBurst = keyChord_.active && elapsed >= 0.0 && elapsed <= 2.0 * nearSec;
+        if (!sameBurst || best->sect > keyChord_.headTime + nearSec) {
+          // A late catch-up may be followed by an equally close or closer Perfect.
+          // Otherwise consume the surplus edge without reserving a future head.
+          if (sameBurst && bestDelta > 0.0 && (bestDelta >= judgement_.tapPerfectWindow()
+              || bestDelta > time - keyChord_.headTime)) return;
+          keyChord_ = {time, best->sect, true};
+        }
+      }
     }
     if (best && best->type != NOTE_FLICK) best->isJudged = true;
   };
