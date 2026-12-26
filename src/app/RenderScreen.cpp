@@ -322,67 +322,21 @@ bool updateRecording(AppContext& context) {
 
 void drawRecordingProgress(AppContext& context) {
   auto& recording = context.recording;
-  if (recording.state() != RecordSession::State::Running) return;
-  // The overlay is authored in the same design units as every other screen and converted through
-  // the canvas when drawn, so the panel stays centred whatever the window size or density is.
-  const ui::Canvas canvas = ui::canvas();
-  // The overlay owns a clickable control, and an immediate-mode widget has to belong to a window.
-  // Submitting it with none open makes the toolkit create its own fallback window, which then
-  // shows up as a stray panel over the recording.
-  // The settings page owns focus when the run starts, so explicitly raise this window above it.
-
-  ui::Paint* drawList = ui::paint();
-  // The window rectangle in draw-list coordinates: the draw list spans the whole window, so this
-  // does not go through the canvas at all.
-  const ui::Point windowSize = ui::metrics().size;
-  // The full-screen window starts at the viewport's work position, which is not necessarily the
-  // draw list origin, so the rectangle is measured against the window's own top-left.
-  const ui::Point windowOrigin = ui::Point{};
-  const ui::PxRect full{windowOrigin,
-      ui::Point(windowOrigin.x + windowSize.x, windowOrigin.y + windowSize.y)};
-  drawList->fillRect(full.min, full.max, ui::rgba(0xC0080B10U));
-
-  constexpr float kPanelWidth = 420.0F;
-  constexpr float kPanelHeight = 118.0F;
-  constexpr float kPad = 20.0F;
-  // The full-screen rectangle is already in draw-list pixels, so the panel is centred on it
-  // directly; deriving the size from the canvas would mix the two spaces again.
-  const float viewWidth = full.max.x - full.min.x;
-  const float viewHeight = full.max.y - full.min.y;
-  const float panelWidthPixels = canvas.units(kPanelWidth);
-  const float panelHeightPixels = canvas.units(kPanelHeight);
-  const float x0 = std::round(full.min.x + (viewWidth - panelWidthPixels) * 0.5F);
-  const float y0 = std::round(full.min.y + (viewHeight - panelHeightPixels) * 0.5F);
-  const auto fillPixels = [&](float bx, float by, float bw, float bh, std::uint32_t colour) {
-    drawList->fillRect(ui::Point(bx, by), ui::Point(bx + bw, by + bh), ui::rgba(colour), 4.0F);
-  };
-  const auto designBox = [&](float bx, float by, float bw, float bh) {
-    return ui::Box{(bx - canvas.origin.x) / canvas.scale, (by - canvas.origin.y) / canvas.scale,
-        (bx + bw - canvas.origin.x) / canvas.scale, (by + bh - canvas.origin.y) / canvas.scale};
-  };
-  const float panelWidth = canvas.units(kPanelWidth);
-  const float panelHeight = canvas.units(kPanelHeight);
-  const float pad = canvas.units(kPad);
-  fillPixels(x0, y0, panelWidth, panelHeight, 0xFF161B22U);
-  ui::TextStyle title;
-  title.sizeDp = 15.0F;
-  title.bold = true;
-  ui::drawLabel(drawList, canvas,
-      designBox(x0 + pad, y0 + canvas.units(14.0F), panelWidth - pad * 2.0F,
-          canvas.units(26.0F)),
-      "正在渲染", title, ui::time());
-
-  const float barY = y0 + canvas.units(50.0F);
-  const float barHeight = canvas.units(16.0F);
-  const float barLeft = x0 + pad;
-  const float barRight = x0 + panelWidth - pad;
-  fillPixels(barLeft, barY, barRight - barLeft, barHeight, 0xFF0D1117U);
+  static double startSec = -1.0;
+  if (recording.state() != RecordSession::State::Running) {
+    startSec = -1.0;
+    return;
+  }
+  const bool opening = startSec < 0.0;
+  if (opening) {
+    startSec = context.nowSec;
+    ui::cancelPointer();
+  }
+  const float eased = ui::progress(startSec, 0.20F, ui::Interp::EaseOutCubic, context.nowSec);
   const bool preparingAudio = recording.preparingAudio();
   const float progress = preparingAudio ? recording.audioProgress() : recording.progress();
-  const float filled = barLeft + (barRight - barLeft) * progress;
-  if (filled > barLeft + 1.0F) {
-    fillPixels(barLeft, barY, filled - barLeft, barHeight, 0xFF1F6FEBU);
-  }
+  ui::Dialog dialog("正在渲染", 82.0F, eased);
+  dialog.progressBar(8.0F, 16.0F, progress);
 
   char status[128];
   if (recording.finalizing()) {
@@ -394,33 +348,12 @@ void drawRecordingProgress(AppContext& context) {
     std::snprintf(status, sizeof(status), "%d / %d 帧  %d%%", recording.renderedFrames(),
         recording.totalFrames(), static_cast<int>(progress * 100.0F));
   }
-  ui::TextStyle detail;
-  detail.sizeDp = 12.0F;
-  detail.color = ui::rgba(0xFF8B949EU);
-  ui::drawLabel(drawList, canvas,
-      designBox(x0 + pad, y0 + canvas.units(70.0F), panelWidth - pad * 2.0F,
-          canvas.units(20.0F)),
-      status, detail, ui::time());
+  dialog.label(32.0F, 42.0F, status, 17.0F, ui::argb(0xD9FFFFFFU));
+  const bool cancelPressed = dialog.action("##render_cancel", "取消", 0, 1);
 
-  const float cancelX = x0 + pad;
-  const float cancelY = y0 + panelHeight - canvas.units(34.0F);
-  const float cancelWidth = canvas.units(90.0F);
-  const float cancelHeight = canvas.units(24.0F);
-  fillPixels(cancelX, cancelY, cancelWidth, cancelHeight, 0xFF30363DU);
-  ui::TextStyle cancelText;
-  cancelText.sizeDp = 12.5F;
-  cancelText.align = ui::HAlign::Center;
-  ui::drawLabel(drawList, canvas,
-      designBox(cancelX, cancelY, cancelWidth, cancelHeight), "取消", cancelText,
-      ui::time());
-  const bool cancelPressed =
-      ui::panelInteraction("##render_cancel", canvas,
-          designBox(cancelX, cancelY, cancelWidth, cancelHeight),
-          ui::rectPanel(0x00000000U, 0x00000000U))
-          .pressed;
-
-  if (cancelPressed) {
+  if (!opening && cancelPressed) {
     recording.cancel(context);
+    startSec = -1.0;
     notify(context, "已取消渲染");
   }
 }

@@ -787,11 +787,19 @@ int Application::run() {
             }
           }
         }
-        // A capture run may pin the animation clock so the moving band is visible
-        // on a frame-count-bounded hidden run.
-        const double backdropTime = captureTimeSec_ >= 0.0 ? captureTimeSec_ : app_->nowSec;
-        backdrop_->render(app_->drawableWidth, app_->drawableHeight, backdropTime, source,
-            hasSource, sourceWidth, sourceHeight);
+        if (app_->screen == Screen::Detail && !hasSource) {
+          // Keep the bundled menu artwork out of a cold detail transition. The sharp cover
+          // is already decoding on the worker, and the cached card thumbnail is selected as
+          // soon as it is available.
+          glClearColor(0.018F, 0.023F, 0.031F, 1.0F);
+          glClear(GL_COLOR_BUFFER_BIT);
+        } else {
+          // A capture run may pin the animation clock so the moving band is visible
+          // on a frame-count-bounded hidden run.
+          const double backdropTime = captureTimeSec_ >= 0.0 ? captureTimeSec_ : app_->nowSec;
+          backdrop_->render(app_->drawableWidth, app_->drawableHeight, backdropTime, source,
+              hasSource, sourceWidth, sourceHeight);
+        }
       } else {
         glClearColor(0.05F, 0.06F, 0.08F, 1.0F);
         glClear(GL_COLOR_BUFFER_BIT);

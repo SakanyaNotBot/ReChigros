@@ -53,6 +53,7 @@ public:
 
   [[nodiscard]] int width(std::uint64_t texture) const;
   [[nodiscard]] int height(std::uint64_t texture) const;
+  [[nodiscard]] float sourceAspectRatio(std::uint64_t texture) const;
 
 private:
   struct Entry {
@@ -74,6 +75,8 @@ private:
     std::vector<std::uint8_t> pixels;
     int width{};
     int height{};
+    int sourceWidth{};
+    int sourceHeight{};
     bool failed{};
     std::uint64_t generation{};
   };
@@ -85,6 +88,8 @@ private:
   struct Size {
     int width{};
     int height{};
+    int sourceWidth{};
+    int sourceHeight{};
   };
 
   // Publishes only completed uploads; partial textures remain private to this cache.

@@ -4,7 +4,10 @@
 
 #include "rechigros/app/Ui.hpp"
 
+#include <array>
 #include <cstdint>
+#include <span>
+#include <string>
 #include <string_view>
 
 // Geometry and drawing primitives shared by every interface screen.
@@ -20,6 +23,9 @@ namespace rechigros::app::ui {
 constexpr float kDesignWidth = 731.0F;
 constexpr float kDesignHeight = 415.0F;
 constexpr float kDensityRatio = 1.75F / (1080.0F / kDesignHeight);
+constexpr float kCornerPlateWidthDp = 78.0F;
+constexpr float kCornerPlateHeightDp = 48.0F;
+constexpr float kCornerPlateGapDp = 18.0F;
 
 // User-chosen interface scale. The density ratio above is fixed to the design display, so
 // every row and glyph keeps the authored proportions; on a small phone or a dense desktop
@@ -163,6 +169,46 @@ void drawLabelLine(ui::Paint* drawList, const Canvas& c, ui::Point designTopLeft
 float labelWidth(const Canvas& c, std::string_view text, float sizeDp, bool bold);
 // Height of a one-line layout box, in design units (includes the font's vertical padding).
 float labelLineHeight(const Canvas& c, float sizeDp);
+
+class Dialog {
+public:
+  struct Scroll {
+    float offsetDp{};
+    float offsetAtPressDp{};
+    bool dragging{};
+  };
+
+  Dialog(std::string_view title, float bodyHeightDp, float opacity = 1.0F);
+  void label(float topDp, float heightDp, std::string_view text, float sizeDp = 17.0F,
+      Color tint = 0xFFFFFFFFU, HAlign align = HAlign::Left) const;
+  void scrollingLabels(float topDp, float rowHeightDp, int visibleRows,
+      std::span<const std::string> lines, Scroll& scroll, float sizeDp, Color tint) const;
+  TextResult input(std::string_view id, float topDp, float heightDp, char* buffer,
+      std::size_t capacity, bool decimal, bool focus, std::string_view placeholder = {}) const;
+  void progressBar(float topDp, float heightDp, float fraction) const;
+  bool button(std::string_view id, std::string_view text, float topDp, float heightDp,
+      int index = 0, int count = 1) const;
+  bool action(std::string_view id, std::string_view text, int index, int count,
+      bool primary = true, bool enabled = true) const;
+  [[nodiscard]] bool dismissed() const;
+
+private:
+  [[nodiscard]] Point project(float horizontalDp, float verticalDp) const;
+  [[nodiscard]] std::array<Point, 4> corners(const Box& box) const;
+  [[nodiscard]] Box textBox(const Box& box, float paddingDp = 0.0F) const;
+  [[nodiscard]] Box bodyRow(float topDp, float heightDp) const;
+  void fill(const Box& box, Color tint) const;
+  void drawText(const Box& box, std::string_view text, float sizeDp, Color tint,
+      HAlign align = HAlign::Left, bool fitWidth = false) const;
+  bool press(std::string_view id, const Box& box) const;
+
+  Canvas canvas_;
+  float opacity_{};
+  float animationScale_{};
+  float widthDp_{};
+  float heightDp_{};
+  bool backdropPressed_{};
+};
 
 // ---------------------------------------------------------------------------
 // Images and icons

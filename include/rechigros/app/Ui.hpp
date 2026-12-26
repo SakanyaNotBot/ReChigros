@@ -135,10 +135,7 @@ void tooltip(std::string_view text);
 
 void openModal(std::string_view name);
 [[nodiscard]] bool modalOpen(std::string_view name);
-bool beginModal(std::string_view name, Point size = {420.0F, 190.0F});
-void endModal();
 void closeModal();
-[[nodiscard]] Rect modalBounds();
 
 // Synthetic input uses the same SDL/MVC event path as the application.
 void enqueuePointerMotion(float x, float y);

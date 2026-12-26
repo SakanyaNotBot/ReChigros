@@ -28,6 +28,7 @@ struct ChartInfo {
   std::string composer;
   std::string charter;
   std::string illustrator;
+  std::string intro;
   int chartOffsetMs{};
   bool hasChartOffset{};
   // Per-chart RPE dialect choice: "auto", "legacy" or "next". Empty means not declared here

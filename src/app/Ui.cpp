@@ -36,7 +36,6 @@ struct Context {
   std::vector<QueuedEvent> queued;
   std::vector<SDL_Keycode> keys;
   std::string modal;
-  Rect modalBox;
   int page{-1};
   TouchPointer touch;
   TouchSnapshot contacts;
@@ -292,7 +291,10 @@ bool processEvent(const SDL_Event& original) {
       break;
     default: break;
   }
-  return rechigros_mvc_event(state.host, &event);
+  const bool consumed = rechigros_mvc_event(state.host, &event);
+  const bool modalBack = event.type == SDL_EVENT_KEY_DOWN && !state.modal.empty()
+      && (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_AC_BACK);
+  return consumed || modalBack;
 }
 
 void cancelInput() {
@@ -348,6 +350,7 @@ void selectPage(int id) {
   auto& state = current();
   if (state.page != id) {
     if (state.touch.active()) cancelInput();
+    state.modal.clear();
     state.page = id;
   }
   const std::string name = "screen:" + std::to_string(id);
@@ -407,22 +410,7 @@ void tooltip(std::string_view text) {
 
 void openModal(std::string_view name) { current().modal = name; cancelPointer(); }
 bool modalOpen(std::string_view name) { return current().modal == name; }
-bool beginModal(std::string_view name, Point size) {
-  auto& state = current();
-  if (state.modal != name) return false;
-  const auto viewport = state.metrics.size;
-  const float scale = std::min(viewport.x / 1280.0F, viewport.y / 720.0F);
-  const Point extent{size.x * std::max(0.7F, scale), size.y * std::max(0.7F, scale)};
-  state.modalBox = {{(viewport.x - extent.x) * 0.5F, (viewport.y - extent.y) * 0.5F},
-      {(viewport.x + extent.x) * 0.5F, (viewport.y + extent.y) * 0.5F}};
-  (void)control("modal-shield", {{0, 0}, viewport});
-  paint()->fillRect({0, 0}, viewport, color(0, 0, 0, 150));
-  paint()->fillRect(state.modalBox.min, state.modalBox.max, color(25, 31, 40), 8);
-  return true;
-}
-void endModal() {}
 void closeModal() { current().modal.clear(); cancelPointer(); }
-Rect modalBounds() { return current().modalBox; }
 
 void enqueuePointerMotion(float x, float y) {
   QueuedEvent input;

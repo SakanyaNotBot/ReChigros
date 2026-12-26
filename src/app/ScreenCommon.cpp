@@ -1,6 +1,7 @@
 #include "rechigros/app/ScreenCommon.hpp"
 
 #include "rechigros/app/Screens.hpp"
+#include "rechigros/app/UiLayout.hpp"
 #include "rechigros/app/UiStyle.hpp"
 #include "rechigros/platform/FileSystem.hpp"
 
@@ -51,8 +52,11 @@ std::uint64_t coverTexture(AppContext& context, const ChartRecord& record, int m
 }
 
 std::uint64_t coverBackdropTexture(AppContext& context, const ChartRecord& record) {
-  if (const auto texture = coverTexture(context, record, 1024); texture != 0) return texture;
-  for (int size : {2048, 320}) {
+  // Start the sharp source at visible priority. Until it is uploaded, reuse the exact same
+  // thumbnail the library displays so the detail backdrop never has to pass through a
+  // separately cropped intermediate texture.
+  if (const auto texture = coverTexture(context, record, 2048); texture != 0) return texture;
+  for (int size : {320}) {
     if (!context.textures.textureReady(record.bgFile, size)) continue;
     if (const auto texture = coverTexture(context, record, size); texture != 0) return texture;
   }
@@ -127,7 +131,7 @@ std::string formatPlayTime(double seconds) {
 
 bool backButton(AppContext& context, const char* id, float scale) {
   (void)context;
-  const ui::Point position(0.0F, 8.0F * scale);
+  const ui::Point position(0.0F, ui::kCornerPlateGapDp * scale);
   const std::uint64_t texture = assetTexture(context, "res/return.png", 96);
   return ui::iconButton(id, texture, position, ui::Point(78.0F * scale, 48.0F * scale), "返回", true,
       false, true);

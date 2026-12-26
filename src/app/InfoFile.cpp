@@ -288,6 +288,65 @@ std::vector<std::string> parseCsvLine(const std::string& line) {
   return fields;
 }
 
+struct YamlBlock {
+  char style{};
+  char chomp{};
+  std::size_t indent{};
+};
+
+YamlBlock yamlBlockHeader(std::string_view value) {
+  const auto start = value.find_first_not_of(" \t");
+  if (start == value.npos || (value[start] != '|' && value[start] != '>')) return {};
+  YamlBlock block{value[start]};
+  for (const char c : value.substr(start + 1)) {
+    if (c == ' ' || c == '\t' || c == '#') break;
+    if ((c == '-' || c == '+') && block.chomp == 0) block.chomp = c;
+    else if (c >= '1' && c <= '9' && block.indent == 0) block.indent = c - '0';
+    else return {};
+  }
+  return block;
+}
+
+std::string readYamlBlock(const std::vector<std::string>& lines, std::size_t& index,
+    std::size_t keyIndent, YamlBlock block) {
+  std::vector<std::string_view> body;
+  std::size_t indent = block.indent > 0 ? keyIndent + block.indent : 0;
+  while (index + 1 < lines.size()) {
+    const std::string_view line = lines[index + 1];
+    const auto first = line.find_first_not_of(' ');
+    if (first == line.npos) {
+      body.emplace_back();
+    } else {
+      if (first <= keyIndent || (indent > 0 && first < indent)) break;
+      if (indent == 0) indent = first;
+      body.push_back(line.substr(indent));
+    }
+    ++index;
+  }
+  const auto indented = [](std::string_view line) {
+    return line.front() == ' ' || line.front() == '\t';
+  };
+  std::string value;
+  std::size_t row = 0;
+  while (row < body.size() && body[row].empty()) ++row;
+  if (row < body.size() || block.chomp == '+') value.append(row, '\n');
+  while (row < body.size()) {
+    value.append(body[row]);
+    std::size_t next = row + 1;
+    while (next < body.size() && body[next].empty()) ++next;
+    if (next == body.size()) {
+      if (block.chomp != '-') value.append(block.chomp == '+' ? next - row : 1, '\n');
+    } else if (block.style == '>' && !indented(body[row]) && !indented(body[next])) {
+      if (next == row + 1) value += ' ';
+      else value.append(next - row - 1, '\n');
+    } else {
+      value.append(next - row, '\n');
+    }
+    row = next;
+  }
+  return value;
+}
+
 void assignFromKeyValues(ChartInfo& info, const std::unordered_map<std::string, std::string>& kv) {
   std::unordered_map<std::string, std::string> lower;
   for (const auto& [key, value] : kv) lower[toLower(key)] = value;
@@ -312,6 +371,7 @@ void assignFromKeyValues(ChartInfo& info, const std::unordered_map<std::string, 
   info.composer = find({"composer", "artist", "musician"});
   info.charter = find({"charter", "designer"});
   info.illustrator = find({"illustrator"});
+  info.intro = find({"intro", "description", "desc"});
 
   const std::string offset = find(
       {"chartoffsetms", "chart_offset_ms", "chartoffset", "offsetms", "offset"});
@@ -331,7 +391,8 @@ std::unordered_map<std::string, std::string> readKeyValueLines(const std::vector
     bool keyValueText) {
   std::unordered_map<std::string, std::string> values;
   bool firstPhysicalLine = true;
-  for (const auto& line : lines) {
+  for (std::size_t index = 0; index < lines.size(); ++index) {
+    const auto& line = lines[index];
     std::string trimmed = line;
     const auto firstNonSpace = trimmed.find_first_not_of(" \t\r");
     if (firstNonSpace == std::string::npos) {
@@ -355,7 +416,10 @@ std::unordered_map<std::string, std::string> readKeyValueLines(const std::vector
     std::string key = trimmed.substr(0, separator);
     std::string value = trimmed.substr(separator + 1);
     while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back())) != 0) key.pop_back();
-    values[key] = stripQuotes(value);
+    const auto block = keyValueText ? YamlBlock{} : yamlBlockHeader(value);
+    if (block.style != 0) value = readYamlBlock(lines, index, firstNonSpace, block);
+    else value = stripQuotes(value);
+    values[key] = std::move(value);
   }
   return values;
 }
@@ -524,6 +588,7 @@ ChartInfo readJsonInfo(const std::filesystem::path& file) {
   info.composer = getString({"composer", "Composer", "artist", "Artist", "musician", "Musician"});
   info.charter = getString({"charter", "Charter", "designer", "Designer"});
   info.illustrator = getString({"illustrator", "Illustrator"});
+  info.intro = getString({"intro", "Intro", "description", "Description", "desc", "Desc"});
 
   // The integer reader accepts numeric nodes (truncating fractions) and textual
   // node values; a value it cannot parse falls through to the next alias.
@@ -724,6 +789,7 @@ ChartInfo readInfoFromChartFile(const std::filesystem::path& chartFile) {
       "Musician"});
   info.charter = getNestedString(*meta, {"charter", "Charter", "designer", "Designer"});
   info.illustrator = getNestedString(*meta, {"illustrator", "Illustrator"});
+  info.intro = getNestedString(*meta, {"intro", "Intro", "description", "Description", "desc", "Desc"});
   return info;
 }
 
@@ -738,6 +804,7 @@ bool writeInfoJson(const std::filesystem::path& file, const ChartInfo& info) {
   root["composer"] = info.composer;
   root["charter"] = info.charter;
   root["illustrator"] = info.illustrator;
+  root["intro"] = info.intro;
   root["chartOffsetMs"] = info.chartOffsetMs;
   if (!info.rpeDialect.empty()) root["rpeDialect"] = info.rpeDialect;
   return platform::writeTextFile(file, root.dump(2));

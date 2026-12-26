@@ -1466,8 +1466,8 @@ int runSelfTest() {
       report(copied && firstThumb != 0 && secondThumb != 0 && firstThumb != secondThumb && budgetSpent &&
           firstBackdrop == firstThumb && secondBackdrop == secondThumb &&
           coverBackdropTexture(context, first) == firstThumb && coverBackdropTexture(context, missing) == 0 &&
-          !textures.textureReady(first.bgFile, 1024) && !textures.textureReady(second.bgFile, 1024),
-          "uncached detail backgrounds reuse the matching visible card without waiting for larger uploads");
+          !textures.textureReady(first.bgFile, 2048) && !textures.textureReady(second.bgFile, 2048),
+          "uncached detail backgrounds reuse the matching visible card while the sharp image loads");
       std::uint64_t firstLarge = 0, secondLarge = 0;
       bool noCrossedArtwork = true;
       for (int frame = 0; frame < 1000 && (firstLarge == 0 || secondLarge == 0); ++frame) {
@@ -1475,14 +1475,14 @@ int runSelfTest() {
         const auto a = coverBackdropTexture(context, first);
         const auto b = coverBackdropTexture(context, second);
         noCrossedArtwork &= a != secondThumb && b != firstThumb;
-        if (textures.textureReady(first.bgFile, 1024)) firstLarge = textures.textureFor(first.bgFile, 1024);
-        if (textures.textureReady(second.bgFile, 1024)) secondLarge = textures.textureFor(second.bgFile, 1024);
+        if (textures.textureReady(first.bgFile, 2048)) firstLarge = textures.textureFor(first.bgFile, 2048);
+        if (textures.textureReady(second.bgFile, 2048)) secondLarge = textures.textureFor(second.bgFile, 2048);
         if (firstLarge == 0 || secondLarge == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       report(noCrossedArtwork && firstLarge != 0 && secondLarge != 0 &&
           coverBackdropTexture(context, first) == firstLarge && coverBackdropTexture(context, second) == secondLarge &&
           textures.width(firstLarge) > textures.width(firstThumb),
-          "detail backdrops upgrade to completed larger pixels while keeping fast chart switches isolated");
+          "detail backdrops switch atomically to the shared sharp texture while keeping chart switches isolated");
       textures.reset();
       report(coverBackdropTexture(context, first) == 0 && !textures.textureReady(first.bgFile, 320),
           "a reset cannot reuse a stale detail backdrop handle");

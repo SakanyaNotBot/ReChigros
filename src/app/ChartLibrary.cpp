@@ -90,9 +90,14 @@ void ChartLibrary::foldWrapperDirectories(const std::filesystem::path& root) {
 namespace {
 
 std::string relativize(const std::filesystem::path& base, const std::filesystem::path& file) {
-  std::error_code error;
-  const auto relative = std::filesystem::relative(file, base, error);
-  if (error || relative.empty()) return platform::pathToUtf8(file.filename());
+  // Pack assets are usually paths constructed beneath the pack root. Avoid canonicalizing
+  // the root and every parent component of each asset just to serialize those paths.
+  auto relative = file.lexically_relative(base);
+  if (relative.empty() || std::find(relative.begin(), relative.end(), "..") != relative.end()) {
+    std::error_code error;
+    relative = std::filesystem::relative(file, base, error);
+    if (error || relative.empty()) return platform::pathToUtf8(file.filename());
+  }
   auto utf8 = platform::pathToUtf8(relative);
   std::replace(utf8.begin(), utf8.end(), '\\', '/');
   return utf8;
@@ -218,19 +223,22 @@ std::filesystem::path findPackImage(const std::filesystem::path& root,
 }
 
 
-std::filesystem::path findInfoFile(const std::filesystem::path& root) {
+bool isInfoName(const std::string& lowerName) {
+  return lowerName == "info.json" || lowerName == "info.yml" || lowerName == "info.yaml"
+      || lowerName == "info.txt" || lowerName == "info.csv";
+}
+
+template <typename Listing>
+std::filesystem::path findInfoFile(const std::filesystem::path& root, const Listing& listing) {
   static constexpr const char* kNames[] = {"info.json", "info.yml", "info.yaml", "info.txt",
       "info.csv"};
   for (const char* name : kNames) {
     const auto candidate = root / name;
     if (platform::fileExists(candidate)) return candidate;
   }
-  const auto files = listRegularFiles(root);
   std::vector<std::filesystem::path> found;
-  for (const auto& file : files) {
-    const std::string name = toLower(platform::pathToUtf8(file.filename()));
-    if (name == "info.json" || name == "info.yml" || name == "info.yaml" || name == "info.txt"
-        || name == "info.csv") {
+  for (const auto& file : listing()) {
+    if (isInfoName(toLower(platform::pathToUtf8(file.filename())))) {
       found.push_back(file);
     }
   }
@@ -367,11 +375,6 @@ std::string hashDirectory(const std::filesystem::path& directory) {
   char text[32];
   std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
   return text;
-}
-
-bool isInfoName(const std::string& lowerName) {
-  return lowerName == "info.json" || lowerName == "info.yml" || lowerName == "info.yaml"
-      || lowerName == "info.txt" || lowerName == "info.csv";
 }
 
 struct DetectedPack {
@@ -524,6 +527,53 @@ DetectedPack detectPack(const std::filesystem::path& root,
 
 } // namespace
 
+std::string readChartIntroduction(const ChartRecord& record) {
+  if (record.rootDir.empty()) return {};
+  const auto chartDir = record.chartFile.parent_path();
+  // Old indexes may contain an empty intro or the block indicator copied verbatim from YAML.
+  const auto read = [](const std::filesystem::path& file) {
+    auto intro = readInfoFile(file).intro;
+    if (intro.find_first_not_of(" \t\r\n") == std::string::npos || intro == "|" || intro == "|-"
+        || intro == "|+" || intro == ">" || intro == ">-" || intro == ">+") return std::string{};
+    return intro;
+  };
+  static constexpr std::array<std::string_view, 5> kNames{
+      "info.yml", "info.yaml", "info.json", "info.txt", "info.csv"};
+  // The authored YAML can still contain an intro missing from the installed info.json.
+  const auto readDirect = [&](std::string_view name) {
+    auto intro = read(record.rootDir / name);
+    if (intro.empty() && !chartDir.empty() && chartDir != record.rootDir) {
+      intro = read(chartDir / name);
+    }
+    return intro;
+  };
+  for (const auto name : {kNames[0], kNames[1]}) {
+    if (auto intro = readDirect(name); !intro.empty()) return intro;
+  }
+
+  // A wrapped pack may keep its original metadata in a sibling directory. Collect only the
+  // sidecars from one listing to retain the same format precedence for those files.
+  const auto files = listRegularFiles(record.rootDir);
+  std::array<std::vector<const std::filesystem::path*>, kNames.size()> nested;
+  for (const auto& file : files) {
+    const auto name = platform::pathToUtf8(file.filename());
+    const auto format = std::find(kNames.begin(), kNames.end(), toLower(name));
+    if (format == kNames.end()) continue;
+    const auto parent = file.parent_path();
+    if (name == *format && (parent == record.rootDir || parent == chartDir)) continue;
+    nested[static_cast<std::size_t>(format - kNames.begin())].push_back(&file);
+  }
+  for (std::size_t index = 0; index < kNames.size(); ++index) {
+    if (index >= 2) {
+      if (auto intro = readDirect(kNames[index]); !intro.empty()) return intro;
+    }
+    for (const auto* file : nested[index]) {
+      if (auto intro = read(*file); !intro.empty()) return intro;
+    }
+  }
+  return readInfoFromChartFile(record.chartFile).intro;
+}
+
 bool ChartRecord::complete() const noexcept {
   return platform::fileExists(chartFile) && platform::fileExists(musicFile)
       && platform::fileExists(bgFile);
@@ -594,8 +644,13 @@ void ChartLibrary::rebuildIndex() {
       if (!entry.is_directory(error)) continue;
       const std::string id = platform::pathToUtf8(entry.path().filename());
       if (id.size() > 4 && id.compare(id.size() - 4, 4, ".tmp") == 0) continue;
-      auto record = loadRecordInternal(id);
-      if (record && record->complete()) records.push_back(std::move(*record));
+      auto record = loadRecordInternal(id, true);
+      // Discovery has already validated these paths or obtained them from a regular-file listing.
+      if (record && !record->chartFile.empty() && !record->musicFile.empty()
+          && !record->bgFile.empty()) {
+        std::string{}.swap(record->info.intro);
+        records.push_back(std::move(*record));
+      }
     }
   }
   records_ = std::move(records);
@@ -669,22 +724,12 @@ std::string ChartLibrary::findIdForPath(const std::filesystem::path& path) {
   return platform::pathToUtf8(*relative.begin());
 }
 
-std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& id) {
+std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& id,
+    bool knownDirectory) {
   if (id.empty()) return std::nullopt;
   const auto root = packsRoot_ / platform::pathFromUtf8(id);
   std::error_code error;
-  if (!std::filesystem::is_directory(root, error)) return std::nullopt;
-
-  const auto infoFile = findInfoFile(root);
-  ChartInfo info = infoFile.empty() ? ChartInfo{} : readInfoFile(infoFile);
-  const bool infoDeclaredMusic = !info.music.empty();
-
-  auto chartFile = resolveRelative(root, info.chart);
-  if (!chartFile.empty() && !platform::fileExists(chartFile)) chartFile.clear();
-  auto musicFile = resolveRelative(root, info.music);
-  if (!musicFile.empty() && !platform::fileExists(musicFile)) musicFile.clear();
-  auto bgFile = resolveRelative(root, info.illustration);
-  if (!bgFile.empty() && !platform::fileExists(bgFile)) bgFile.clear();
+  if (!knownDirectory && !std::filesystem::is_directory(root, error)) return std::nullopt;
 
   // The referenced names handle a conventional pack without walking its asset tree. Only a
   // pack whose metadata leaves a reference out pays for one directory listing, and every
@@ -698,6 +743,18 @@ std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& i
     }
     return files;
   };
+
+  const auto canonicalInfo = root / "info.json";
+  const auto infoFile = findInfoFile(root, listing);
+  ChartInfo info = infoFile.empty() ? ChartInfo{} : readInfoFile(infoFile);
+  const bool infoDeclaredMusic = !info.music.empty();
+
+  auto chartFile = resolveRelative(root, info.chart);
+  if (!chartFile.empty() && !platform::fileExists(chartFile)) chartFile.clear();
+  auto musicFile = resolveRelative(root, info.music);
+  if (!musicFile.empty() && !platform::fileExists(musicFile)) musicFile.clear();
+  auto bgFile = resolveRelative(root, info.illustration);
+  if (!bgFile.empty() && !platform::fileExists(bgFile)) bgFile.clear();
   if (chartFile.empty()) chartFile = findByInfoNameIn(listing(), info.chart, isChartCandidate);
   if (musicFile.empty()) musicFile = findByInfoNameIn(listing(), info.music, isAudioCandidate);
   if (bgFile.empty()) bgFile = findByInfoNameIn(listing(), info.illustration, isImageCandidate);
@@ -705,20 +762,17 @@ std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& i
   if (musicFile.empty()) musicFile = findAudioFileIn(listing());
   if (bgFile.empty()) bgFile = findImageFileIn(listing());
 
-  const auto canonicalInfo = root / "info.json";
-  bool needsWrite = !platform::fileExists(canonicalInfo);
-  if (!chartFile.empty() && relativize(root, chartFile) != info.chart) {
-    info.chart = relativize(root, chartFile);
+  bool needsWrite = infoFile != canonicalInfo;
+  const auto normalizeReference = [&](const std::filesystem::path& file, std::string& reference) {
+    if (file.empty()) return;
+    auto relative = relativize(root, file);
+    if (relative == reference) return;
+    reference = std::move(relative);
     needsWrite = true;
-  }
-  if (!musicFile.empty() && relativize(root, musicFile) != info.music) {
-    info.music = relativize(root, musicFile);
-    needsWrite = true;
-  }
-  if (!bgFile.empty() && relativize(root, bgFile) != info.illustration) {
-    info.illustration = relativize(root, bgFile);
-    needsWrite = true;
-  }
+  };
+  normalizeReference(chartFile, info.chart);
+  normalizeReference(musicFile, info.music);
+  normalizeReference(bgFile, info.illustration);
   // The chart's own metadata block back-fills every field the metadata file left out, one
   // field at a time; it is not gated on the song name being absent. Only the fields the
   // list and the play action need justify parsing a whole chart: optional credits are
@@ -772,7 +826,6 @@ std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& i
   record.musicFile = musicFile;
   record.bgFile = bgFile;
   record.infoFile = canonicalInfo;
-  record.info = info;
   record.songName = info.name;
   record.difficulty = buildDifficultyLabel(info, chartFile);
   if (record.difficulty.empty()) record.difficulty = std::string("SP") + "\xE2\x80\x82" + "Lv.?";
@@ -782,6 +835,7 @@ std::optional<ChartRecord> ChartLibrary::loadRecordInternal(const std::string& i
   record.bestAcc = scores.bestAcc;
   record.lastPlayedAtMs = scores.lastPlayedAtMs;
   record.modifiedAtMs = recordModifiedAt(root, chartFile, musicFile, bgFile, canonicalInfo);
+  record.info = std::move(info);
   return record;
 }
 
@@ -862,6 +916,7 @@ ChartLibrary::ImportResult ChartLibrary::installDirectory(const std::filesystem:
   fill(info.composer, meta.composer);
   fill(info.charter, meta.charter);
   fill(info.illustrator, meta.illustrator);
+  fill(info.intro, meta.intro);
   if (info.name.empty()) info.name = fallbackName.empty() ? id : fallbackName;
   if (!pack.chartFile.empty()) info.chart = relativize(temporary, pack.chartFile);
   if (!pack.musicFile.empty()) info.music = relativize(temporary, pack.musicFile);
@@ -948,6 +1003,7 @@ bool ChartLibrary::updateLocalSettings(const std::string& id, int chartOffsetMs,
     for (auto& indexed : records_) {
       if (indexed.id != id) continue;
       indexed.info = info;
+      indexed.info.intro.clear();
       indexed.chartOffsetMs = info.chartOffsetMs;
       break;
     }

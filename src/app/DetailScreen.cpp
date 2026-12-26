@@ -8,6 +8,7 @@
 #include "rechigros/platform/FileSystem.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <future>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace rechigros::app {
 namespace {
@@ -29,12 +31,13 @@ constexpr float kCanvasHeight = 415.0F;
 // layout keeps a strip of unused viewport on the right rather than letterboxing both sides),
 // and the few unscaled corner controls hug the real window edges on top of it.
 constexpr float kTitleTop = 82.0F;
-constexpr float kTitleWidth = 342.0F;
 constexpr float kTitleHeight = 56.0F;
+constexpr float kChipBackLeft = 312.0F;
+constexpr float kTitleWidth = kChipBackLeft + kTitleHeight * kSkewSlope;
+constexpr float kContentInset = 18.0F;
 constexpr float kInfoTop = 138.0F;
 constexpr float kInfoWidth = 318.0F;
 constexpr float kInfoHeight = 120.0F;
-constexpr float kChipBackLeft = 312.0F;
 constexpr float kChipBackTop = 82.0F;
 constexpr float kChipBackWidth = 116.0F;
 constexpr float kChipBackHeight = 56.0F;
@@ -46,8 +49,6 @@ constexpr float kScoreWidth = 376.0F;
 constexpr float kScoreHeight = 62.0F;
 constexpr float kScoreBottom = 56.0F;
 constexpr float kGradeSize = 44.0F;
-constexpr float kCoverAlpha = 0.34F;
-
 // Glyph sizes. These labels sit inside the scaled canvas of the page, so their pixel
 // size is the layout value multiplied by the canvas scale. ui::TextStyle sizes are density units
 // and the canvas already carries the display scale, hence the conversion through kDensityRatio.
@@ -58,6 +59,7 @@ constexpr float kNameSize = 19.4F;
 constexpr float kInfoKeySize = 7.6F;
 constexpr float kInfoValueSize = 9.0F;
 constexpr float kChipTextSize = 20.0F;
+constexpr float kChipLineHeight = 31.0F;
 constexpr float kScoreTextSize = 36.0F;
 constexpr float kAccuracyTextSize = 20.0F;
 
@@ -70,11 +72,10 @@ ui::Canvas detailCanvas() {
 // Corner controls are laid out in real pixels (they live on the unscaled host
 // view), so their density values are converted into canvas design units instead of being scaled
 // with the canvas.
-constexpr float kHostUnit = ui::kDensityRatio;
-
-ui::Box hostBox(float leftDp, float topDp, float widthDp, float heightDp) {
-  return ui::Box{leftDp * kHostUnit, topDp * kHostUnit, (leftDp + widthDp) * kHostUnit,
-      (topDp + heightDp) * kHostUnit};
+ui::Box hostBox(const ui::Canvas& canvas, float leftDp, float topDp, float widthDp, float heightDp) {
+  const float unit = canvas.dp(1.0F) / canvas.scale;
+  return ui::Box{leftDp * unit, topDp * unit, (leftDp + widthDp) * unit,
+      (topDp + heightDp) * unit};
 }
 
 ui::Box shifted(const ui::Box& box, float dx, float dy = 0.0F) {
@@ -121,6 +122,95 @@ std::string fileNameOrUnknown(const std::filesystem::path& file) {
   return file.empty() ? std::string("Unkown") : platform::pathToUtf8(file.filename());
 }
 
+std::vector<std::string> wrapText(const std::string& text, std::size_t maxCharacters) {
+  std::vector<std::string> lines;
+  std::string line;
+  std::size_t count = 0;
+  for (std::size_t index = 0; index < text.size();) {
+    if (text[index] == '\n') {
+      lines.push_back(line);
+      line.clear();
+      count = 0;
+      ++index;
+      continue;
+    }
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    const std::size_t length = (lead & 0x80U) == 0 ? 1 : ((lead & 0xE0U) == 0xC0U ? 2
+        : ((lead & 0xF0U) == 0xE0U ? 3 : ((lead & 0xF8U) == 0xF0U ? 4 : 1)));
+    const std::size_t actual = std::min(length, text.size() - index);
+    if (count >= maxCharacters && !line.empty()) {
+      lines.push_back(line);
+      line.clear();
+      count = 0;
+    }
+    line.append(text, index, actual);
+    index += actual;
+    ++count;
+  }
+  if (!line.empty() || lines.empty()) lines.push_back(line);
+  return lines;
+}
+
+void drawChipDifficulty(ui::Paint* drawList, const ui::Canvas& canvas, const ui::Box& box,
+    const std::string& difficulty, double nowSec) {
+  const std::string label = plainSpaces(difficulty);
+  if (label.empty()) return;
+  auto style = canvasFitTextStyle(kChipTextSize, true, ui::color(5, 7, 10, 255));
+  style.align = ui::HAlign::Center;
+  const std::string_view labelView(label);
+  std::array lines{labelView, std::string_view{}};
+  int count = 1;
+  // Each line stays inside both slanted edges of the chip over the full height of its row.
+  constexpr float inset = 3.0F;
+  const float width = box.width() - (box.height() + kChipLineHeight) * kSkewSlope - 2.0F * inset;
+  const float originalWidth = ui::labelWidth(canvas, label, style.sizeDp, style.bold);
+  // Keep ordinary single-line levels together when they only need a small adjustment.
+  if (originalWidth > width * 1.15F) {
+    auto split = label.find(" Lv.");
+    std::size_t skip = 1;
+    if (split == std::string::npos) {
+      split = label.size() / 2;
+      const auto space = label.find(' ', label.size() / 3);
+      if (space != std::string::npos && space < label.size() - label.size() / 3) {
+        split = space;
+      } else {
+        skip = 0;
+        while (split > 0 && (static_cast<unsigned char>(label[split]) & 0xC0U) == 0x80U) --split;
+      }
+    }
+    if (split > 0 && split + skip < label.size()) {
+      lines = {labelView.substr(0, split), labelView.substr(split + skip)};
+      count = 2;
+    }
+  }
+  const auto widestLine = [&](float size) {
+    const float first = ui::labelWidth(canvas, lines[0], size, style.bold);
+    return count == 1 ? first : std::max(first, ui::labelWidth(canvas, lines[1], size, style.bold));
+  };
+  const auto fits = [&](float size) {
+    return widestLine(size) <= width && ui::labelLineHeight(canvas, size) <= kChipLineHeight;
+  };
+  if (!fits(style.sizeDp)) {
+    float low = 0.0F;
+    float high = style.sizeDp;
+    for (int step = 0; step < 10; ++step) {
+      const float middle = (low + high) * 0.5F;
+      if (fits(middle)) low = middle;
+      else high = middle;
+    }
+    style.sizeDp = low;
+  }
+  const float top = box.centerY() - static_cast<float>(count) * kChipLineHeight * 0.5F;
+  for (int index = 0; index < count; ++index) {
+    const float y0 = top + static_cast<float>(index) * kChipLineHeight;
+    const float y1 = y0 + kChipLineHeight;
+    ui::drawLabel(drawList, canvas,
+        {box.x0 + (box.y1 - y0) * kSkewSlope + inset, y0,
+            box.x1 - (y1 - box.y0) * kSkewSlope - inset, y1},
+        lines[index], style, nowSec);
+  }
+}
+
 std::uint64_t assetTextureSized(
     AppContext& context, const std::string& path, int maxSize, int& width, int& height) {
   const std::uint64_t texture = assetTexture(context, path, maxSize);
@@ -133,15 +223,15 @@ std::uint64_t assetTextureSized(
 // helper offsets that variant's strip by the skew; every other variant keeps its own accent.
 void drawIconOnPlate(AppContext& context, ui::Paint* drawList, const ui::Canvas& canvas,
     const ui::Box& box, const ui::PanelStyle& style, const std::string& asset,
-    bool keepAccent = false) {
+    bool keepAccent = false, float paddingXDp = 16.0F, float paddingYDp = 10.0F) {
   int textureWidth = 0;
   int textureHeight = 0;
   const std::uint64_t texture =
       assetTextureSized(context, asset, 128, textureWidth, textureHeight);
   ui::PanelStyle plate = style;
   if (!keepAccent) plate.accentEdge = 0;
-  ui::drawIconPlate(drawList, canvas, box, plate, texture, textureWidth, textureHeight, 16.0F,
-      10.0F, 3.0F);
+  ui::drawIconPlate(drawList, canvas, box, plate, texture, textureWidth, textureHeight,
+      paddingXDp, paddingYDp, 3.0F);
 }
 
 // Accent strip along the slanted leading edge of a top-wider plate. The shared panel helper draws
@@ -203,199 +293,103 @@ ui::PanelStyle topPlateStyle() {
   return style;
 }
 
-double dialogEase(double startSec, double nowSec) {
-  if (startSec <= 0.0) return 1.0;
-  const float t = std::clamp(static_cast<float>((nowSec - startSec) / 0.2), 0.0F, 1.0F);
-  const float k = 1.0F - t;
-  return static_cast<double>(1.0F - k * k * k);
-}
+constexpr std::string_view kInfoDialogModal = "##detail_info_dialog";
 
-// The information dialog: one 75 degree parallelogram carrying the title and the record
-// details, with a black action strip along the bottom. The panel is as tall as the maximum
-// dialog height (86% of the window) and the message block expands to fill the content
-// area; the panel eases in from 65% size over 200 ms, back out over 140 ms, and
-// dims the page behind it to half black.
-// Returns false once the close animation has finished.
-bool drawInfoDialog(AppContext& context, ui::Paint* drawList, const ui::Canvas& canvas,
-    const ChartRecord& record, double startSec, double& closeStartSec, ui::Point viewport) {
-  const bool closing = closeStartSec > 0.0;
-  float linear = 1.0F;
-  if (closing) {
-    const float elapsed = static_cast<float>(context.nowSec - closeStartSec);
-    if (elapsed >= 0.14F) return false;
-    linear = 1.0F - elapsed / 0.14F;
-  } else if (startSec > 0.0) {
-    linear = std::clamp(static_cast<float>((context.nowSec - startSec) / 0.2), 0.0F, 1.0F);
-  }
-  const float k = 1.0F - linear;
-  const float eased = 1.0F - k * k * k;
-  const float panelScale = 0.65F + 0.35F * eased;
-  drawList->fillRect(ui::Point(0.0F, 0.0F), viewport,
-      ui::color(0, 0, 0, static_cast<int>(std::lround(127.5F * eased))));
+struct DetailInfoDialog {
+  std::string chartId;
+  std::vector<std::string> intro;
+  ui::Dialog::Scroll scroll;
+  std::future<std::string> task;
+  std::uint64_t request{};
+  std::uint64_t runningRequest{};
+  double openedAt{-1.0};
+  double closingAt{-1.0};
+  bool loading{};
 
-  // The dialog lives on the unscaled window: density values become design units here, while the
-  // text keeps its plain density size.
-  const float design = kHostUnit;
-  const float viewWidth = viewport.x / canvas.scale;
-  const float viewHeight = viewport.y / canvas.scale;
-  const float padH = 26.0F * design;
-  const float padTop = 22.0F * design;
-  const float padBottom = 16.0F * design;
-  const float stripHeight = 52.0F * design;
-  const float accentWidth = 3.0F * design;
+  [[nodiscard]] bool open() const { return openedAt >= 0.0; }
 
-  const char* const keys[] = {"曲名: ", "难度: ", "谱师: ", "曲师: ", "画师: ", "音乐: ", "谱面: "};
-  const std::string values[] = {record.songName, record.difficulty,
-      orUnknown(record.info.charter), orUnknown(record.info.composer),
-      orUnknown(record.info.illustrator), fileNameOrUnknown(record.musicFile),
-      fileNameOrUnknown(record.chartFile)};
-  constexpr int kLineCount = 7;
-
-  const float titleLine = ui::labelLineHeight(canvas, 22.0F);
-  const float messageLine = ui::labelLineHeight(canvas, 17.0F);
-  const float titleBlock = titleLine + 2.0F * design;
-  const float ruleBlock = 6.0F * design + 2.0F * design + 12.0F * design;
-  const float messageSpacing = 4.0F * design;
-  const float messagePad = 4.0F * design;
-  // The panel is measured against the maximum dialog height: the message scroll
-  // expands to fill whatever the title and rule leave over.
-  const float totalHeight = std::max(stripHeight * 3.0F, viewHeight * 0.86F);
-  const float contentHeight = totalHeight - stripHeight;
-
-  const float panelWidth =
-      std::max(std::min(340.0F * design, viewWidth * 0.92F),
-          std::min(viewWidth * 0.58F, 620.0F * design));
-  const float panelLeft = (viewWidth - panelWidth) * 0.5F;
-  const float panelTop = (viewHeight - totalHeight) * 0.5F;
-  const float centerX = panelLeft + panelWidth * 0.5F;
-  const float centerY = panelTop + totalHeight * 0.5F;
-  const auto fit = [&](float x, float y) {
-    return ui::Point(centerX + (x - centerX) * panelScale, centerY + (y - centerY) * panelScale);
-  };
-  const auto toScreen = [&](float x, float y) {
-    const ui::Point fitted = fit(x, y);
-    return canvas.point(fitted.x, fitted.y);
-  };
-
-  const float slant = totalHeight * kSkewSlope;
-  const float stripSlant = stripHeight * kSkewSlope;
-  const float stripTop = panelTop + contentHeight;
-  const float panelBottom = panelTop + totalHeight;
-
-  ui::Point contentPoints[4] = {
-      toScreen(panelLeft + slant, panelTop),
-      toScreen(panelLeft + panelWidth, panelTop),
-      toScreen(panelLeft + panelWidth - contentHeight * kSkewSlope, stripTop),
-      toScreen(panelLeft + stripSlant, stripTop),
-  };
-  ui::Point stripPoints[4] = {
-      toScreen(panelLeft + stripSlant, stripTop),
-      toScreen(panelLeft + panelWidth - contentHeight * kSkewSlope, stripTop),
-      toScreen(panelLeft + panelWidth - slant, panelBottom),
-      toScreen(panelLeft, panelBottom),
-  };
-  ui::Point accentPoints[4] = {
-      toScreen(panelLeft + slant, panelTop),
-      toScreen(panelLeft + slant + accentWidth, panelTop),
-      toScreen(panelLeft + stripSlant + accentWidth, stripTop),
-      toScreen(panelLeft + stripSlant, stripTop),
-  };
-  const auto alpha = [&](float value) {
-    return static_cast<int>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F * eased));
-  };
-  drawList->fillPolygon(contentPoints, 4, ui::color(32, 36, 41, alpha(240.0F / 255.0F)));
-  drawList->fillPolygon(stripPoints, 4, ui::color(0, 0, 0, alpha(217.0F / 255.0F)));
-  drawList->fillPolygon(accentPoints, 4, ui::color(255, 255, 255, alpha(1.0F)));
-
-  const float contentLeft = panelLeft + stripSlant + padH;
-  const float contentWidth = panelWidth - totalHeight * kSkewSlope - padH * 2.0F;
-  const auto rowShift = [&](float rowTop, float rowHeight) {
-    return (stripTop - (rowTop + rowHeight * 0.5F)) * kSkewSlope;
-  };
-  const auto drawRow = [&](float rowTop, float rowHeight, float shift, const std::string& label,
-                           float sizeDp, ui::Color color) {
-    const ui::Point origin = fit(contentLeft + shift, rowTop);
-    ui::TextStyle style;
-    style.sizeDp = sizeDp;
-    style.bold = false;
-    style.color = color;
-    style.ellipsize = true;
-    style.valign = ui::VAlign::Top;
-    ui::drawLabel(drawList, canvas,
-        ui::Box{origin.x, origin.y, origin.x + contentWidth, origin.y + rowHeight}, label, style,
-        context.nowSec);
-  };
-
-  const float titleTop = panelTop + padTop;
-  drawRow(titleTop, titleBlock, rowShift(titleTop, titleBlock), "详细信息", 22.0F,
-      ui::color(255, 255, 255, alpha(1.0F)));
-  const float ruleTop = titleTop + titleBlock + 6.0F * design;
-  {
-    const ui::Point ruleTopLeft = toScreen(contentLeft + rowShift(ruleTop, 2.0F * design), ruleTop);
-    drawList->fillRect(ruleTopLeft,
-        ui::Point(ruleTopLeft.x + canvas.units(44.0F * design),
-            ruleTopLeft.y + canvas.units(2.0F * design)),
-        ui::color(255, 255, 255, alpha(153.0F / 255.0F)));
-  }
-  // The message block scrolls as one unit: it is shifted by the strip inset only,
-  // while the title and rule follow the slanted edge at their own height.
-  const float messageLeft = contentLeft + padBottom * kSkewSlope;
-  float cursor = titleTop + titleBlock + ruleBlock + messagePad;
-  for (int index = 0; index < kLineCount; ++index) {
-    const std::string line = std::string(keys[index]) + values[index];
-    const ui::Point origin = fit(messageLeft, cursor);
-    ui::TextStyle style;
-    style.sizeDp = 17.0F;
-    style.bold = false;
-    style.color = ui::color(230, 255, 255, alpha(1.0F));
-    style.ellipsize = true;
-    style.valign = ui::VAlign::Top;
-    ui::drawLabel(drawList, canvas,
-        ui::Box{origin.x, origin.y, origin.x + contentWidth - padBottom * kSkewSlope,
-            origin.y + messageLine},
-        line, style, context.nowSec);
-    cursor += messageLine + messageSpacing;
+  void begin(const ChartRecord& record, double nowSec) {
+    chartId = record.id;
+    intro.clear();
+    scroll = {};
+    ++request;
+    openedAt = nowSec;
+    closingAt = -1.0;
+    loading = true;
+    ui::openModal(kInfoDialogModal);
   }
 
-  // The strip carries the single confirm action, centred in its parallelogram cell.
-  {
-    const float cellWidth = panelWidth - slant + stripSlant;
-    const ui::Point cellFitted = fit(panelLeft + cellWidth * 0.5F, stripTop + stripHeight * 0.5F);
-    ui::TextStyle style;
-    style.sizeDp = 18.0F;
-    style.bold = false;
-    style.color = ui::color(255, 255, 255, alpha(1.0F));
-    style.fitWidth = true;
-    style.align = ui::HAlign::Center;
-    style.valign = ui::VAlign::Middle;
-    ui::drawLabel(drawList, canvas,
-        ui::Box{cellFitted.x - cellWidth * 0.5F, cellFitted.y - stripHeight * 0.5F,
-            cellFitted.x + cellWidth * 0.5F, cellFitted.y + stripHeight * 0.5F},
-        "确定", style, context.nowSec);
+  void close() {
+    openedAt = closingAt = -1.0;
+    intro.clear();
+    if (ui::modalOpen(kInfoDialogModal)) ui::closeModal();
   }
 
-  // One modal hit layer: taps outside the panel cancel the dialog, taps on the panel itself are
-  // swallowed, and a tap in the confirm cell closes it.
-  bool requestedClose = false;
-  if (!closing) {
-    const auto backdrop = ui::control("##detail_dialog_backdrop", {{0, 0}, viewport});
-    const bool released = backdrop.pressed;
-    if (released) {
-      const ui::Point mouse = ui::input().pointer;
-      const ui::PxRect panelRect = ui::toPixels(canvas,
-          ui::Box{panelLeft, panelTop, panelLeft + panelWidth, panelBottom});
-      const float cellWidth = panelWidth - slant + stripSlant;
-      const ui::PxRect cellRect = ui::toPixels(canvas,
-          ui::Box{panelLeft, stripTop, panelLeft + cellWidth, stripTop + stripHeight});
-      const bool insidePanel = mouse.x >= panelRect.min.x && mouse.x <= panelRect.max.x
-          && mouse.y >= panelRect.min.y && mouse.y <= panelRect.max.y;
-      const bool insideCell = mouse.x >= cellRect.min.x && mouse.x <= cellRect.max.x
-          && mouse.y >= cellRect.min.y && mouse.y <= cellRect.max.y;
-      if (insideCell || !insidePanel) requestedClose = true;
+  void loadIntroduction(const ChartRecord& record) {
+    if (task.valid() && task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      std::string text;
+      try {
+        text = task.get();
+      } catch (...) {
+        // The rest of the details are still available if the source cannot be read.
+      }
+      if (runningRequest == request) {
+        if (!text.empty()) {
+          intro = wrapText(text, 30);
+          intro.front().insert(0, "简介: ");
+        }
+        loading = false;
+      }
+    }
+    if (loading && closingAt < 0.0 && !task.valid()) {
+      runningRequest = request;
+      try {
+        task = std::async(std::launch::async, [record] { return readChartIntroduction(record); });
+      } catch (...) {
+        loading = false;
+      }
     }
   }
-  if (requestedClose) closeStartSec = context.nowSec;
-  return true;
+};
+
+DetailInfoDialog& infoDialog() {
+  static DetailInfoDialog dialog;
+  return dialog;
+}
+
+void drawInfoDialog(DetailInfoDialog& state, const ChartRecord& record, double nowSec) {
+  const bool closing = state.closingAt >= 0.0;
+  const float linear = closing ? 1.0F - static_cast<float>((nowSec - state.closingAt) / 0.14)
+                               : static_cast<float>((nowSec - state.openedAt) / 0.20);
+  if (closing && linear <= 0.0F) {
+    state.close();
+    return;
+  }
+  if (!closing) state.loadIntroduction(record);
+  const float eased = ui::interpolate(ui::Interp::EaseOutCubic, linear);
+  const std::array lines = {"曲名: " + record.songName,
+      "难度: " + record.difficulty, "谱师: " + orUnknown(record.info.charter),
+      "曲师: " + orUnknown(record.info.composer), "画师: " + orUnknown(record.info.illustrator),
+      "音乐: " + fileNameOrUnknown(record.musicFile), "谱面: " + fileNameOrUnknown(record.chartFile)};
+  constexpr float rowHeight = 28.0F;
+  constexpr float introRowHeight = 22.0F;
+  constexpr auto textColor = 0xE6FFFFFFU;
+  const int visibleIntro = state.loading ? 1 : static_cast<int>(std::min(state.intro.size(), std::size_t{4}));
+  ui::Dialog dialog("详细信息", rowHeight * static_cast<float>(lines.size())
+      + introRowHeight * static_cast<float>(visibleIntro), eased);
+  float top = 0.0F;
+  for (const auto& line : lines) {
+    dialog.label(top, rowHeight, line, 16.0F, ui::argb(textColor));
+    top += rowHeight;
+  }
+  if (state.loading) {
+    dialog.label(top, introRowHeight, "正在读取简介…", 16.0F, ui::argb(textColor));
+  } else {
+    dialog.scrollingLabels(top, introRowHeight, visibleIntro, state.intro, state.scroll, 16.0F,
+        ui::argb(textColor));
+  }
+  const bool confirm = dialog.action("##detail_info_ok", "确定", 0, 1);
+  if (!closing && (confirm || dialog.dismissed())) state.closingAt = nowSec;
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +431,7 @@ constexpr char kLocalSettingsModal[] = "##detail_local_settings";
 struct LocalSettingsState {
   bool open{};
   bool justOpened{};
+  double openSec{-1.0};
   bool offsetActive{};
   std::string chartId;
 
@@ -547,61 +542,22 @@ void openLocalSettings(LocalSettingsState& state, const ChartRecord& record) {
 void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
   LocalSettingsState& state = localSettings();
   const bool opening = state.justOpened || !ui::modalOpen(kLocalSettingsModal);
-  if (opening) ui::openModal(kLocalSettingsModal);
-  state.justOpened = false;
+  if (opening) {
+    state.openSec = context.nowSec;
+    ui::openModal(kLocalSettingsModal);
+    state.justOpened = false;
+  }
 
   const bool done = state.classify == LocalSettingsState::Classify::Done;
   const bool showDialect = done && state.formatInfo.isRpe && state.formatInfo.ambiguous;
-  constexpr float width = 440.0F;
-  const float height = 422.0F + (showDialect ? 64.0F : 0.0F);
-  const ui::Point viewport = ui::metrics().size;
-  const float scale = std::max(0.01F, std::min({
-      std::clamp(ui::canvas().scale * 0.62F, 0.7F, 1.6F),
-      viewport.x * 0.92F / width, viewport.y * 0.92F / height}));
-  // Cancel the modal helper's scaling so both the panel and its controls fit the viewport.
-  const float modalScale = std::max(0.7F,
-      std::min(viewport.x / 1280.0F, viewport.y / 720.0F));
-  if (!ui::beginModal(kLocalSettingsModal, {width * scale / modalScale, height * scale / modalScale})) {
-    return;
-  }
-  const ui::Rect box = ui::modalBounds();
-  ui::Paint* drawList = ui::paint();
-  drawList->pushClip(box.min, box.max);
-  const auto point = [&](float x, float y) {
-    return ui::Point{box.min.x + x * scale, box.min.y + y * scale};
-  };
-  const auto text = [&](float x, float y, float size, ui::Color tint, std::string_view value) {
-    drawList->text(point(x, y), size * scale, tint, value);
-  };
-  const auto primary = ui::argb(ui::kTextPrimary);
-  const auto secondary = ui::argb(ui::kTextSecondary);
-  const auto button = [&](const char* id, const char* label, float x, float y,
-                          float buttonWidth, float buttonHeight, bool enabled = true,
-                          bool selected = false) {
-    const ui::Point minimum = point(x, y);
-    const ui::Point maximum = point(x + buttonWidth, y + buttonHeight);
-    const auto fill = ui::argb(selected ? ui::kPanelPressed : ui::kChip);
-    const auto border = ui::argb(selected ? ui::kAccent : ui::kPanelBorderStrong);
-    if (enabled) {
-      return ui::skewButton(id, label, minimum, {buttonWidth * scale, buttonHeight * scale},
-          16.0F * scale, -1.0F, fill, border);
-    }
-    ui::drawPanel(drawList, minimum, maximum, buttonHeight * scale * ui::kSkewRatio,
-        ui::fade(fill, 0.45F), ui::fade(border, 0.45F), scale);
-    ui::drawTextCentered(drawList, point(x + buttonWidth * 0.5F, y + buttonHeight * 0.5F),
-        16.0F * scale, ui::fade(primary, 0.45F), label);
-    return false;
-  };
-
-  text(18.0F, 18.0F, 22.0F, primary, "谱面设置");
-  text(18.0F, 44.0F, 15.0F, secondary, record.songName);
-  drawList->line(point(18.0F, 70.0F), point(width - 18.0F, 70.0F),
-      ui::argb(ui::kPanelBorderStrong), scale);
-  text(18.0F, 80.0F, 18.0F, primary, "延迟 (ms)");
-  text(18.0F, 104.0F, 15.0F, secondary, "正值 = 谱面延后");
-  const auto field = ui::textField("##detail_local_offset", {point(18.0F, 124.0F),
-      point(width - 18.0F, 164.0F)}, state.offsetText, sizeof(state.offsetText),
-      20.0F * scale, true, opening);
+  const float globalTop = showDialect ? 274.0F : 228.0F;
+  const float eased = ui::progress(state.openSec, 0.20F, ui::Interp::EaseOutCubic, context.nowSec);
+  ui::Dialog dialog("谱面设置", globalTop + 38.0F, eased);
+  const auto secondary = ui::argb(0xBFFFFFFFU);
+  dialog.label(0.0F, 26.0F, record.songName, 16.0F, secondary);
+  dialog.label(32.0F, 26.0F, "延迟 (ms)", 18.0F);
+  const auto field = dialog.input("##detail_local_offset", 62.0F, 42.0F, state.offsetText,
+      sizeof(state.offsetText), true, opening);
   if (field.changed || field.submitted || (state.offsetActive && !field.active)) {
     int parsed = 0;
     state.offsetValid = parseChartOffsetMs(state.offsetText, parsed);
@@ -612,54 +568,45 @@ void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
   }
   state.offsetActive = field.active;
   if (!state.offsetValid) {
-    text(18.0F, 168.0F, 14.0F, ui::argb(ui::kDanger), "请输入整数毫秒（可带正负号）");
+    dialog.label(108.0F, 24.0F, "请输入整数毫秒（可带正负号）", 14.0F, ui::argb(ui::kDanger));
+  } else {
+    dialog.label(108.0F, 24.0F, "正值表示谱面延后", 14.0F, secondary);
   }
 
-  constexpr float gap = 8.0F;
-  constexpr float actionWidth = (width - 36.0F - gap * 2.0F) / 3.0F;
   static constexpr int steps[] = {-50, -5, -1, 1, 5, 50};
   static constexpr const char* stepLabels[] = {"-50", "-5", "-1", "+1", "+5", "+50"};
   static constexpr const char* stepIds[] = {"##detail_offset_minus50", "##detail_offset_minus5",
       "##detail_offset_minus1", "##detail_offset_plus1", "##detail_offset_plus5", "##detail_offset_plus50"};
   for (int index = 0; index < 6; ++index) {
-    if (button(stepIds[index], stepLabels[index], 18.0F + (index % 3) * (actionWidth + gap),
-            188.0F + (index / 3) * 44.0F, actionWidth, 38.0F)) {
+    const float top = 138.0F + static_cast<float>(index / 3) * 42.0F;
+    if (dialog.button(stepIds[index], stepLabels[index], top, 36.0F, index % 3, 3)) {
       const long long next = static_cast<long long>(state.offsetMs) + steps[index];
       state.offsetMs = static_cast<int>(
           std::clamp<long long>(next, -kChartOffsetLimitMs, kChartOffsetLimitMs));
+      ui::cancelPointer();
       syncOffsetText(state);
     }
   }
 
-  if (state.classify == LocalSettingsState::Classify::Loading) {
-    text(18.0F, 280.0F, 15.0F, secondary, "正在检测谱面格式…");
-  } else if (state.classify == LocalSettingsState::Classify::Failed) {
-    text(18.0F, 280.0F, 15.0F, secondary, "无法检测谱面格式");
-  }
-  float cursor = 308.0F;
   if (showDialect) {
-    text(18.0F, cursor, 17.0F, primary, "RPE 特性");
-    if (button("##detail_local_dialect", dialectLabel(state.dialect), 18.0F, cursor + 24.0F,
-            150.0F, 32.0F)) {
+    const std::string label = std::string("RPE 特性　") + dialectLabel(state.dialect);
+    if (dialog.button("##detail_local_dialect", label, 228.0F, 38.0F)) {
       state.dialect = nextDialect(state.dialect);
     }
-    text(180.0F, cursor + 31.0F, 14.0F, secondary, "点击切换解析特性");
-    cursor += 64.0F;
+  } else if (!done) {
+    const bool loading = state.classify == LocalSettingsState::Classify::Loading;
+    dialog.label(108.0F, 24.0F, loading ? "正在检测谱面格式…" : "无法检测谱面格式",
+        14.0F, secondary, ui::HAlign::Right);
   }
-
-  bool close = ui::keyPressed(SDLK_ESCAPE) || ui::keyPressed(SDLK_AC_BACK);
-  // Defaults remain a draft until the player saves them.
-  if (button("##detail_local_defaults", "恢复默认", 18.0F, height - 106.0F, actionWidth, 40.0F)) {
+  const bool globalSettings = dialog.button("##detail_local_global", "打开全局设置", globalTop, 38.0F);
+  if (dialog.action("##detail_local_defaults", "恢复默认", 0, 3, false)) {
     state.offsetMs = 0;
     state.dialect.clear();
+    ui::cancelPointer();
     syncOffsetText(state);
   }
-  if (button("##detail_local_cancel", "取消", 18.0F + actionWidth + gap,
-          height - 106.0F, actionWidth, 40.0F)) {
-    close = true;
-  }
-  if (button("##detail_local_save", "保存", 18.0F + (actionWidth + gap) * 2.0F,
-          height - 106.0F, actionWidth, 40.0F, state.offsetValid)) {
+  bool close = dialog.action("##detail_local_cancel", "取消", 1, 3, false) || dialog.dismissed();
+  if (dialog.action("##detail_local_save", "保存", 2, 3, true, state.offsetValid)) {
     if (context.library.updateLocalSettings(record.id, state.offsetMs, state.dialect)) {
       notify(context, "已保存谱面设置");
       close = true;
@@ -667,10 +614,6 @@ void drawLocalSettingsDialog(AppContext& context, const ChartRecord& record) {
       notify(context, "保存失败");
     }
   }
-  const bool globalSettings = button("##detail_local_global", "打开全局设置", 18.0F,
-      height - 56.0F, width - 36.0F, 38.0F);
-  drawList->popClip();
-  ui::endModal();
   if (close || globalSettings) closeDetailSettings();
   if (globalSettings) {
     context.settingsTab = 0;
@@ -699,6 +642,10 @@ void drawDetailScreen(AppContext& context) {
 
   const auto record = context.library.find(context.activeChartId);
   LocalSettingsState& local = localSettings();
+  DetailInfoDialog& info = infoDialog();
+  if (info.open() && (!record || info.chartId != record->id || !ui::modalOpen(kInfoDialogModal))) {
+    info.close();
+  }
   if (local.open && (!record || local.chartId != record->id)) {
     closeDetailSettings();
   }
@@ -715,7 +662,8 @@ void drawDetailScreen(AppContext& context) {
                                       viewport.y / canvas.scale},
         "谱面不存在或已删除", message, context.nowSec);
     const ui::PanelStyle backStyle = ui::edgePlate(true);
-    const ui::Box backBox = hostBox(0.0F, 8.0F, 78.0F, 48.0F);
+    const ui::Box backBox = hostBox(canvas, 0.0F, ui::kCornerPlateGapDp,
+        ui::kCornerPlateWidthDp, ui::kCornerPlateHeightDp);
     const ui::Interaction back = ui::panelInteraction("##detail_back", canvas, backBox, backStyle);
     drawBackPlate(context, drawList, canvas, backBox, backStyle);
 
@@ -723,10 +671,7 @@ void drawDetailScreen(AppContext& context) {
     return;
   }
 
-  static bool dialogOpen = false;
-  static double dialogStartSec = -1.0;
-  static double dialogCloseSec = -1.0;
-  const bool dialogWasOpen = dialogOpen;
+  const bool dialogWasOpen = info.open();
 
   pollClassification(local);
   const bool localWasOpen = local.open;
@@ -738,36 +683,31 @@ void drawDetailScreen(AppContext& context) {
   const float contentWidth = viewport.x / canvas.scale;
   const float contentHeight = viewport.y / canvas.scale;
   drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(0x46000000U));
-  // The large copy decodes on the worker; until it lands, the card-sized copy the list
-  // already uploaded keeps the page from opening on an empty frame.
-  std::uint64_t cover = coverTexture(context, *record, 2048);
-  if (cover == 0) cover = coverBackdropTexture(context, *record);
-  if (cover != 0) {
-    const int coverWidth = static_cast<int>(context.textures.width(cover));
-    const int coverHeight = static_cast<int>(context.textures.height(cover));
-    ui::drawImage(drawList, ui::PxRect{ui::Point(0.0F, 0.0F), viewport}, cover, coverWidth,
-        coverHeight, ui::ImageFit::CenterCrop,
-        ui::color(255, 255, 255, static_cast<int>(std::lround(255.0F * kCoverAlpha))));
-  }
+  // The GPU backdrop above this page owns the artwork. Drawing another copy here used a
+  // different image size and crop, which caused a small apparent shift when the sharp image
+  // replaced the list thumbnail.
   drawList->fillRect(ui::Point(0.0F, 0.0F), viewport, ui::argb(ui::kDetailCoverShade));
 
   // Corner controls are real-pixel plates on the unscaled host.
   const ui::PanelStyle backStyle = ui::edgePlate(true);
   const ui::PanelStyle topStyle = topPlateStyle();
   const ui::PanelStyle sideStyle = ui::edgePlate(false);
-  const ui::Box backBox = hostBox(0.0F, 8.0F, 78.0F, 48.0F);
-  const ui::Box infoBox = ui::Box{contentWidth - 78.0F * kHostUnit, 18.0F * kHostUnit,
-      contentWidth, 66.0F * kHostUnit};
-  const ui::Box settingsBox = ui::Box{contentWidth - 78.0F * kHostUnit, 88.0F * kHostUnit,
-      contentWidth, 136.0F * kHostUnit};
-  const ui::Box startBox = ui::Box{contentWidth - 78.0F * kHostUnit,
-      contentHeight - 66.0F * kHostUnit - 48.0F * kHostUnit, contentWidth,
-      contentHeight - 66.0F * kHostUnit};
+  const float hostUnit = canvas.dp(1.0F) / canvas.scale;
+  const float plateWidth = ui::kCornerPlateWidthDp * hostUnit;
+  const float plateHeight = ui::kCornerPlateHeightDp * hostUnit;
+  const float plateGap = ui::kCornerPlateGapDp * hostUnit;
+  const ui::Box backBox = hostBox(canvas, 0.0F, ui::kCornerPlateGapDp,
+      ui::kCornerPlateWidthDp, ui::kCornerPlateHeightDp);
+  const ui::Box infoBox{contentWidth - plateWidth, plateGap,
+      contentWidth, plateGap + plateHeight};
+  const ui::Box settingsBox{contentWidth - plateWidth, infoBox.y1 + plateGap,
+      contentWidth, infoBox.y1 + plateGap + plateHeight};
+  const ui::Box startBox{contentWidth - plateWidth,
+      contentHeight - plateGap - plateHeight, contentWidth, contentHeight - plateGap};
   // The recording button sits directly above the start plate at the same width, so the two read as
   // a pair of actions on the chart rather than as unrelated controls.
-  const ui::Box renderBox = ui::Box{contentWidth - 78.0F * kHostUnit,
-      startBox.y0 - 8.0F * kHostUnit - 40.0F * kHostUnit, contentWidth,
-      startBox.y0 - 8.0F * kHostUnit};
+  const ui::Box renderBox{contentWidth - plateWidth,
+      startBox.y0 - plateGap - plateHeight, contentWidth, startBox.y0 - plateGap};
 
   bool backPressed = false;
   bool infoPressed = false;
@@ -810,9 +750,8 @@ void drawDetailScreen(AppContext& context) {
     style.strokeWidthDp = 0.0F;
     const ui::Box box{0.0F, kTitleTop, kTitleWidth, kTitleTop + kTitleHeight};
     ui::drawPanelShape(drawList, canvas, box, style);
-    ui::TextStyle text = canvasTextStyle(kNameSize, true, ui::argb(ui::kTextPrimary));
-    text.ellipsize = true;
-    text.paddingLeftDp = 2.0F * kCanvasTextScale;
+    ui::TextStyle text = canvasFitTextStyle(kNameSize, true, ui::argb(ui::kTextPrimary));
+    text.paddingLeftDp = kContentInset * kCanvasTextScale;
     text.paddingRightDp = 28.0F * kCanvasTextScale;
     ui::drawLabel(drawList, canvas, box, record->songName, text, context.nowSec);
   }
@@ -824,19 +763,25 @@ void drawDetailScreen(AppContext& context) {
     style.strokeWidthDp = 0.0F;
     const ui::Box box{0.0F, kInfoTop, kInfoWidth, kInfoTop + kInfoHeight};
     ui::drawPanelShape(drawList, canvas, box, style);
-    const float left = 2.0F;
-    const float right = kInfoWidth - 28.0F;
+    const float left = kContentInset;
+    const float right = kInfoWidth - kInfoHeight * kSkewSlope - kContentInset;
     const char* const keys[] = {"charter", "composer"};
     const std::string values[] = {record->info.charter, record->info.composer};
     for (int index = 0; index < 2; ++index) {
       const float rowTop = kInfoTop + 9.0F + static_cast<float>(index) * 49.0F;
       ui::TextStyle key = canvasFitTextStyle(kInfoKeySize, false, ui::argb(0xB8FFFFFFU));
-      ui::drawLabel(drawList, canvas, ui::Box{left, rowTop, right, rowTop + 22.0F}, keys[index],
+      ui::drawLabel(drawList, canvas, ui::Box{left, rowTop, right, rowTop + 19.0F}, keys[index],
           key, context.nowSec);
-      ui::TextStyle value = canvasTextStyle(kInfoValueSize, false, ui::argb(ui::kTextPrimary));
-      value.ellipsize = true;
-      ui::drawLabel(drawList, canvas, ui::Box{left, rowTop + 22.0F, right, rowTop + 48.0F},
-          orUnknown(values[index]), value, context.nowSec);
+      const auto wrapped = wrapText(orUnknown(values[index]), 29);
+      const float valueTop = rowTop + 20.0F;
+      const float lineHeight = wrapped.size() > 1 ? 14.0F : 26.0F;
+      for (std::size_t line = 0; line < wrapped.size() && line < 2; ++line) {
+        ui::TextStyle value = canvasFitTextStyle(kInfoValueSize, false, ui::argb(ui::kTextPrimary));
+        ui::drawLabel(drawList, canvas,
+            ui::Box{left, valueTop + static_cast<float>(line) * lineHeight, right,
+                valueTop + static_cast<float>(line + 1) * lineHeight},
+            wrapped[line], value, context.nowSec);
+      }
     }
   }
 
@@ -852,11 +797,7 @@ void drawDetailScreen(AppContext& context) {
     plate.strokeWidthDp = 0.0F;
     const ui::Box box{kChipLeft, kChipTop, kChipLeft + kChipWidth, kChipTop + kChipHeight};
     ui::drawPanelShape(drawList, canvas, box, plate);
-    ui::TextStyle text = canvasFitTextStyle(kChipTextSize, true, ui::color(5, 7, 10, 255));
-    text.align = ui::HAlign::Center;
-    text.paddingLeftDp = 16.0F * kCanvasTextScale;
-    text.paddingRightDp = 16.0F * kCanvasTextScale;
-    ui::drawLabel(drawList, canvas, box, plainSpaces(record->difficulty), text, context.nowSec);
+    drawChipDifficulty(drawList, canvas, box, record->difficulty, context.nowSec);
   }
 
   // Best score plate along the bottom-left.
@@ -897,27 +838,17 @@ void drawDetailScreen(AppContext& context) {
   drawIconOnPlate(context, drawList, canvas, settingsBox, topStyle, "res/settings.png");
   drawTopWiderAccent(drawList, canvas, infoBox, topStyle);
   drawTopWiderAccent(drawList, canvas, settingsBox, topStyle);
-  drawIconOnPlate(context, drawList, canvas, renderBox, sideStyle, "res/render.png", true);
+  drawIconOnPlate(context, drawList, canvas, renderBox, sideStyle, "res/render.png", true,
+      25.0F, 15.0F);
   drawIconOnPlate(context, drawList, canvas, startBox, sideStyle, "res/start.png", true);
 
   // ---- information dialog ----
-  if (dialogOpen) {
-    dialogOpen =
-        drawInfoDialog(context, drawList, canvas, *record, dialogStartSec, dialogCloseSec, viewport);
-    if (!dialogOpen) {
-      dialogStartSec = -1.0;
-      dialogCloseSec = -1.0;
-    }
-  }
+  if (info.open()) drawInfoDialog(info, *record, context.nowSec);
 
   // ---- per-chart settings dialog ----
   if (local.open) drawLocalSettingsDialog(context, *record);
 
-  if (infoPressed) {
-    dialogOpen = true;
-    dialogStartSec = context.nowSec;
-    dialogCloseSec = -1.0;
-  }
+  if (infoPressed) info.begin(*record, context.nowSec);
   if (backPressed) navigateTo(context, Screen::Library);
   if (settingsPressed) {
     openLocalSettings(local, *record);

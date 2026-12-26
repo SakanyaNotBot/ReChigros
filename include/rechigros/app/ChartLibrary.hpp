@@ -41,6 +41,10 @@ struct ChartRecord {
   [[nodiscard]] const char* bestGradeName() const noexcept;
 };
 
+// Reads the selected pack's original sidecars (and, as a fallback, its chart metadata).
+// This is independent of the library index and can run on a worker when the dialog opens.
+[[nodiscard]] std::string readChartIntroduction(const ChartRecord& record);
+
 class ChartLibrary final {
 public:
   ChartLibrary(std::filesystem::path packsRoot, std::filesystem::path scoreFile);
@@ -114,7 +118,8 @@ private:
   void rebuildIndex();
   void finishWarmUp();
   void updateIndexedScore(const std::string& id);
-  [[nodiscard]] std::optional<ChartRecord> loadRecordInternal(const std::string& id);
+  [[nodiscard]] std::optional<ChartRecord> loadRecordInternal(const std::string& id,
+      bool knownDirectory = false);
   [[nodiscard]] ImportResult installDirectory(const std::filesystem::path& temporary,
       const std::string& id, const std::string& fallbackName, bool requireComplete);
   void loadScores();

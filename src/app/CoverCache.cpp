@@ -199,6 +199,8 @@ TextureCache::Decoded TextureCache::decode(const Pending& task) {
     decoded.failed = true;
     return decoded;
   }
+  decoded.sourceWidth = image.width;
+  decoded.sourceHeight = image.height;
   // The renderer's large-image sidecar may be premultiplied and stored as gray/alpha pairs.
   // MVC uses straight-alpha blending, so normalize that representation before the UI uploads it.
   if (image.dualChannel) render::asset::expandChannels(image);
@@ -324,6 +326,13 @@ int TextureCache::height(std::uint64_t texture) const {
   return iterator == sizes_.end() ? 0 : iterator->second.height;
 }
 
+float TextureCache::sourceAspectRatio(std::uint64_t texture) const {
+  const auto iterator = sizes_.find(texture);
+  if (iterator == sizes_.end() || iterator->second.sourceHeight <= 0) return 0.0F;
+  return static_cast<float>(iterator->second.sourceWidth)
+      / static_cast<float>(iterator->second.sourceHeight);
+}
+
 void TextureCache::accountUploadTime(double elapsedMs) {
   uploadMsRemaining_ = std::max(0.0, uploadMsRemaining_ - elapsedMs);
 }
@@ -394,7 +403,8 @@ void TextureCache::publishUpload(const std::string& key, Upload& upload) {
   entry.width = upload.decoded.width;
   entry.height = upload.decoded.height;
   entry.failed = upload.decoded.failed || entry.texture == 0;
-  if (!entry.failed) sizes_[entry.texture] = Size{entry.width, entry.height};
+  if (!entry.failed) sizes_[entry.texture] = Size{entry.width, entry.height,
+      upload.decoded.sourceWidth, upload.decoded.sourceHeight};
   entries_[key] = entry;
   upload.texture = 0;
   retirePixels(upload.decoded.pixels);

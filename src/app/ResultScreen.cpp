@@ -35,19 +35,19 @@ constexpr float kCanvasTextScale = 1.0F / ui::kDensityRatio;
 // Layout sizes, in canvas design units. The glyph sizes are calibrated so the rendered
 // ink matches the captured page, which draws this page's text noticeably smaller than the
 // layout numbers suggest, and not by a constant factor.
-constexpr float kScoreTextSize = 19.5F;
-constexpr float kComboValueSize = 10.0F;
-constexpr float kComboLabelSize = 4.9F;
-constexpr float kStdValueSize = 10.4F;
-constexpr float kStdLabelSize = 4.9F;
-constexpr float kAccValueSize = 10.5F;
-constexpr float kAccLabelSize = 4.65F;
-constexpr float kCountValueSize = 11.5F;
-constexpr float kCountLabelSize = 5.5F;
-constexpr float kEarlyValueSize = 6.3F;
-constexpr float kEarlyLabelSize = 6.3F;
-constexpr float kSongTextSize = 14.0F;
-constexpr float kDifficultyTextSize = 8.8F;
+constexpr float kScoreTextSize = 27.0F;
+constexpr float kComboValueSize = 15.0F;
+constexpr float kComboLabelSize = 8.0F;
+constexpr float kStdValueSize = 14.0F;
+constexpr float kStdLabelSize = 8.0F;
+constexpr float kAccValueSize = 14.0F;
+constexpr float kAccLabelSize = 8.0F;
+constexpr float kCountValueSize = 16.0F;
+constexpr float kCountLabelSize = 8.0F;
+constexpr float kEarlyValueSize = 9.0F;
+constexpr float kEarlyLabelSize = 8.0F;
+constexpr float kSongTextSize = 19.0F;
+constexpr float kDifficultyTextSize = 12.0F;
 constexpr float kModeTagTextSize = 11.5F;
 
 constexpr std::uint32_t kPanelFill = 0x80000000U;
@@ -590,20 +590,22 @@ void drawResultScreen(AppContext& context) {
     }
     drawPanelScrim(drawList, content, cardPixels);
     // Song name and difficulty sit in the clear band above the judgement board.
-    char nameBuffer[192];
-    std::snprintf(nameBuffer, sizeof(nameBuffer), "%.64s", context.play.songName.c_str());
-    ui::TextStyle song = boardText(kSongTextSize, ui::color(255, 255, 255, 255), ui::HAlign::Left,
+    constexpr float captionLeft = 79.5F;
+    constexpr float captionRight = 464.0F;
+    constexpr float songWidth = (captionRight - captionLeft) * 0.75F;
+    constexpr float difficultyLeft = captionLeft + songWidth + 6.0F;
+    const ui::TextStyle song = boardText(kSongTextSize, 0xFFFFFFFFU, ui::HAlign::Left,
+        ui::VAlign::Bottom, false, true);
+    ui::drawLabel(drawList, content,
+        shifted(box(captionLeft, 354.0F, songWidth, 50.0F), settlement.cardDx),
+        context.play.songName, song, context.nowSec);
+    ui::TextStyle difficulty = boardText(kDifficultyTextSize, 0xFFFFFFFFU, ui::HAlign::Right,
         ui::VAlign::Bottom, false, false);
-    song.marquee = true;
+    difficulty.marquee = true;
+    difficulty.fadingEdgeDp = 18.0F;
     ui::drawLabel(drawList, content,
-        shifted(box(79.5F, 360.6F, 282.0F, 40.0F), settlement.cardDx), nameBuffer, song,
-        context.nowSec);
-    ui::TextStyle difficulty = boardText(kDifficultyTextSize, ui::color(255, 255, 255, 255),
-        ui::HAlign::Right, ui::VAlign::Bottom, false, true);
-    ui::drawLabel(drawList, content,
-        shifted(box(363.0F, 377.0F, 101.0F, 26.0F), settlement.cardDx),
-        plainSpaces(context.play.difficulty),
-        difficulty, context.nowSec);
+        shifted(box(difficultyLeft, 374.0F, captionRight - difficultyLeft, 30.0F), settlement.cardDx),
+        plainSpaces(context.play.difficulty), difficulty, staged ? sinceStart : context.nowSec);
   }
 
   // ---- upper board: score, rule and grade ----
@@ -616,7 +618,7 @@ void drawResultScreen(AppContext& context) {
 
     ui::TextStyle score = boardText(kScoreTextSize,
         whiteAlpha(settlement.scoreAlpha), ui::HAlign::Left, ui::VAlign::Bottom, false, true);
-    ui::drawLabel(drawList, content, shifted(box(561.0F, 150.7F, 220.0F, 58.0F), settlement.upperDx),
+    ui::drawLabel(drawList, content, shifted(box(561.0F, 144.0F, 220.0F, 68.0F), settlement.upperDx),
         formatScore(result.score), score, context.nowSec);
 
     const ui::PxRect rule = ui::toPixels(content,
@@ -646,12 +648,12 @@ void drawResultScreen(AppContext& context) {
     ui::TextStyle combo = boardText(kComboValueSize, comboColor, ui::HAlign::Left,
         ui::VAlign::Bottom, false, true);
     ui::drawLabel(drawList, content,
-        shifted(box(530.5F, 288.2F, 104.0F, 30.0F), settlement.middleDx),
+        shifted(box(530.5F, 294.0F, 104.0F, 28.0F), settlement.middleDx),
         std::to_string(result.maxCombo), combo, context.nowSec);
     ui::TextStyle comboLabel = boardText(kComboLabelSize, labelColor, ui::HAlign::Left,
         ui::VAlign::Middle, false, true);
     ui::drawLabel(drawList, content,
-        shifted(box(531.0F, 334.0F, 104.0F, 15.0F), settlement.middleDx), "MAX COMBO", comboLabel,
+        shifted(box(531.0F, 330.0F, 104.0F, 19.0F), settlement.middleDx), "MAX COMBO", comboLabel,
         context.nowSec);
 
     char deviation[48];
@@ -659,23 +661,23 @@ void drawResultScreen(AppContext& context) {
     ui::TextStyle std = boardText(kStdValueSize, valueColor, ui::HAlign::Center,
         ui::VAlign::Bottom, false, true);
     ui::drawLabel(drawList, content,
-        shifted(box(627.5F, 288.75F, 124.0F, 30.0F), settlement.middleDx), deviation, std,
+        shifted(box(627.5F, 294.0F, 124.0F, 28.0F), settlement.middleDx), deviation, std,
         context.nowSec);
     ui::TextStyle stdLabel = boardText(kStdLabelSize, labelColor, ui::HAlign::Center,
         ui::VAlign::Middle, false, true);
     ui::drawLabel(drawList, content,
-        shifted(box(627.0F, 334.0F, 124.0F, 15.0F), settlement.middleDx), "STD DEVIATION",
+        shifted(box(627.0F, 330.0F, 124.0F, 19.0F), settlement.middleDx), "STD DEVIATION",
         stdLabel, context.nowSec);
 
     ui::TextStyle accuracy = boardText(kAccValueSize, valueColor, ui::HAlign::Right,
         ui::VAlign::Bottom, false, true);
     ui::drawLabel(drawList, content,
-        shifted(box(737.0F, 288.25F, 104.5F, 30.0F), settlement.middleDx),
+        shifted(box(737.0F, 294.0F, 104.5F, 28.0F), settlement.middleDx),
         formatAccuracy(result.judgedAccuracyPercent()), accuracy, context.nowSec);
     ui::TextStyle accuracyLabel = boardText(kAccLabelSize, labelColor, ui::HAlign::Right,
         ui::VAlign::Middle, false, true);
     ui::drawLabel(drawList, content,
-        shifted(box(737.0F, 334.0F, 104.0F, 15.0F), settlement.middleDx), "ACCURACY",
+        shifted(box(737.0F, 330.0F, 104.0F, 19.0F), settlement.middleDx), "ACCURACY",
         accuracyLabel, context.nowSec);
   }
 
@@ -706,12 +708,12 @@ void drawResultScreen(AppContext& context) {
       ui::TextStyle value = boardText(kCountValueSize, valueColor, ui::HAlign::Center,
           ui::VAlign::Bottom, false, true);
       ui::drawLabel(drawList, content,
-          shifted(box(entry.x, 371.9F, entry.w, 30.0F), settlement.lowerDx),
+          shifted(box(entry.x, 374.0F, entry.w, 29.0F), settlement.lowerDx),
           std::to_string(entry.value), value, context.nowSec);
       ui::TextStyle label = boardText(kCountLabelSize, labelColor, ui::HAlign::Center,
           ui::VAlign::Middle, false, true);
       ui::drawLabel(drawList, content,
-          shifted(box(entry.x, 414.0F, entry.w, 16.0F), settlement.lowerDx), entry.label, label,
+          shifted(box(entry.x, 412.0F, entry.w, 19.0F), settlement.lowerDx), entry.label, label,
           context.nowSec);
     }
     const ui::PxRect divider = ui::toPixels(content,
@@ -726,19 +728,19 @@ void drawResultScreen(AppContext& context) {
       float valueX;
     };
     const EarlyLate rows[] = {
-        {"EARLY", result.goodEarly, 386.0F, 385.0F, 789.0F},
-        {"LATE", result.goodLate, 405.0F, 404.0F, 785.0F},
+        {"EARLY", result.goodEarly, 382.0F, 382.0F, 789.0F},
+        {"LATE", result.goodLate, 407.0F, 407.0F, 785.0F},
     };
     for (const EarlyLate& row : rows) {
       ui::TextStyle label = boardText(kEarlyLabelSize, labelColor, ui::HAlign::Left,
           ui::VAlign::Middle, false, true);
       ui::drawLabel(drawList, content,
-          shifted(box(747.0F, row.labelY, 46.0F, 16.0F), settlement.lowerDx), row.label, label,
+          shifted(box(747.0F, row.labelY, 46.0F, 20.0F), settlement.lowerDx), row.label, label,
           context.nowSec);
       ui::TextStyle value = boardText(kEarlyValueSize, valueColor, ui::HAlign::Right,
           ui::VAlign::Middle, false, true);
       ui::drawLabel(drawList, content,
-          shifted(box(row.valueX, row.valueY, 36.0F, 17.0F), settlement.lowerDx),
+          shifted(box(row.valueX, row.valueY, 36.0F, 20.0F), settlement.lowerDx),
           std::to_string(row.value), value, context.nowSec);
     }
   }
@@ -789,9 +791,9 @@ void drawResultScreen(AppContext& context) {
   host.origin = {0.0F, 0.0F};
   const float width = viewport.x / host.scale;
   const float height = viewport.y / host.scale;
-  constexpr float plateWidth = 78.0F * ui::kDensityRatio;
-  constexpr float plateHeight = 48.0F * ui::kDensityRatio;
-  constexpr float gap = 8.0F * ui::kDensityRatio;
+  const float plateWidth = host.dp(ui::kCornerPlateWidthDp) / host.scale;
+  const float plateHeight = host.dp(ui::kCornerPlateHeightDp) / host.scale;
+  const float gap = host.dp(ui::kCornerPlateGapDp) / host.scale;
   const bool replayActions = context.lastRunHasReplay && !context.play.replayMode;
   const float travel = replayActions ? 3 * plateWidth + 2 * gap : plateWidth;
   const auto button = [&](const char* id, const char* icon, const ui::Box& bounds,

@@ -436,6 +436,210 @@ float drawLabel(ui::Paint* drawList, const Canvas& c, const Box& designBox, std:
   return textWidth / c.scale;
 }
 
+namespace {
+constexpr float kDialogPadding = 26.0F;
+constexpr float kDialogTitleTop = 22.0F;
+constexpr float kDialogTitleHeight = 28.0F;
+constexpr float kDialogRuleTop = kDialogTitleTop + kDialogTitleHeight + 6.0F;
+constexpr float kDialogBodyTop = kDialogRuleTop + 2.0F + 12.0F;
+constexpr float kDialogBottomPadding = 16.0F;
+constexpr float kDialogActionHeight = 52.0F;
+}
+
+Dialog::Dialog(std::string_view title, float bodyHeightDp, float opacity)
+    : canvas_(canvas()), opacity_(std::clamp(opacity, 0.0F, 1.0F)) {
+  const auto viewport = canvas_.viewport;
+  heightDp_ = kDialogBodyTop + bodyHeightDp + kDialogBottomPadding + kDialogActionHeight;
+  canvas_.scale *= std::min(1.0F, viewport.y * 0.86F / canvas_.dp(heightDp_));
+  const float available = viewport.x / canvas_.dp(1.0F);
+  const float width = std::min(available * 0.92F, std::clamp(available * 0.58F, 340.0F, 620.0F));
+  widthDp_ = width - heightDp_ * kSkewRatio;
+  animationScale_ = 0.65F + 0.35F * opacity_;
+  canvas_.scale *= animationScale_;
+  canvas_.origin = {(viewport.x - canvas_.dp(width)) * 0.5F,
+      (viewport.y - canvas_.dp(heightDp_)) * 0.5F};
+
+  const auto shield = control("##dialog-shield", {{}, viewport});
+  const auto outside = [&](Point point) {
+    const float vertical = (point.y - canvas_.origin.y) / canvas_.dp(1.0F);
+    const float left = project(0.0F, vertical).x;
+    return vertical < 0.0F || vertical > heightDp_ || point.x < left
+        || point.x > left + canvas_.dp(widthDp_);
+  };
+  backdropPressed_ = shield.pressed && pagePressOwned() && outside(ui::input().pressOrigin)
+      && outside(ui::input().pointer);
+  paint()->fillRect({}, viewport, fade(argb(0x80000000U), opacity_));
+  const float stripTop = heightDp_ - kDialogActionHeight;
+  fill({0.0F, 0.0F, widthDp_, stripTop}, argb(0xF0202429U));
+  fill({0.0F, stripTop, widthDp_, heightDp_}, argb(0xD9000000U));
+  fill({0.0F, 0.0F, 3.0F, stripTop}, 0xFFFFFFFFU);
+  drawText({kDialogPadding, kDialogTitleTop, widthDp_ - kDialogPadding,
+      kDialogTitleTop + kDialogTitleHeight}, title, 22.0F, 0xFFFFFFFFU);
+  fill({kDialogPadding, kDialogRuleTop, kDialogPadding + 44.0F, kDialogRuleTop + 2.0F},
+      argb(0x99FFFFFFU));
+}
+
+Point Dialog::project(float horizontalDp, float verticalDp) const {
+  return {canvas_.origin.x + canvas_.dp(horizontalDp + (heightDp_ - verticalDp) * kSkewRatio),
+      canvas_.origin.y + canvas_.dp(verticalDp)};
+}
+
+std::array<Point, 4> Dialog::corners(const Box& box) const {
+  return {project(box.x0, box.y0), project(box.x1, box.y0), project(box.x1, box.y1),
+      project(box.x0, box.y1)};
+}
+
+Box Dialog::textBox(const Box& box, float paddingDp) const {
+  const float unit = canvas_.dp(1.0F) / canvas_.scale;
+  const float shift = (heightDp_ - box.centerY()) * kSkewRatio;
+  return {(box.x0 + shift + paddingDp) * unit, box.y0 * unit,
+      (box.x1 + shift - paddingDp) * unit, box.y1 * unit};
+}
+
+Box Dialog::bodyRow(float topDp, float heightDp) const {
+  const float top = kDialogBodyTop + topDp;
+  return {kDialogPadding, top, widthDp_ - kDialogPadding, top + heightDp};
+}
+
+void Dialog::fill(const Box& box, Color tint) const {
+  const auto points = corners(box);
+  paint()->fillPolygon(points.data(), 4, fade(tint, opacity_));
+}
+
+void Dialog::drawText(const Box& box, std::string_view text, float sizeDp, Color tint,
+    HAlign align, bool fitWidth) const {
+  TextStyle style;
+  style.sizeDp = sizeDp / animationScale_;
+  style.color = fade(tint, opacity_);
+  style.align = align;
+  style.fitWidth = fitWidth;
+  style.ellipsize = false;
+  drawLabel(paint(), canvas_, textBox(box), text, style, time());
+}
+
+void Dialog::label(float topDp, float heightDp, std::string_view text, float sizeDp, Color tint,
+    HAlign align) const {
+  drawText(bodyRow(topDp, heightDp), text, sizeDp, tint, align);
+}
+
+void Dialog::scrollingLabels(float topDp, float rowHeightDp, int visibleRows,
+    std::span<const std::string> lines, Scroll& scroll, float sizeDp, Color tint) const {
+  if (lines.empty() || visibleRows <= 0) return;
+  const Box region = bodyRow(topDp, rowHeightDp * static_cast<float>(visibleRows));
+  const auto points = corners(region);
+  const float totalHeight = rowHeightDp * static_cast<float>(lines.size());
+  const float maxScroll = std::max(0.0F, totalHeight - region.height());
+  Box row = bodyRow(topDp, rowHeightDp);
+  if (maxScroll > 0.0F) {
+    row.x1 -= 8.0F;
+    const auto inside = [&](Point pointer) {
+      if (pointer.y < points[0].y || pointer.y > points[2].y) return false;
+      const float localY = (pointer.y - canvas_.origin.y) / canvas_.dp(1.0F);
+      const float left = project(region.x0, localY).x;
+      return pointer.x >= left && pointer.x <= left + canvas_.dp(region.width());
+    };
+    const auto& input = ui::input();
+    if (input.pressed) {
+      scroll.dragging = pagePressOwned() && inside(input.pressOrigin);
+      scroll.offsetAtPressDp = scroll.offsetDp;
+    }
+    if (input.cancelled || !input.down) scroll.dragging = false;
+    if (scroll.dragging) {
+      scroll.offsetDp = scroll.offsetAtPressDp
+          - (input.pointer.y - input.pressOrigin.y) / canvas_.dp(1.0F);
+    } else if (inside(input.pointer)) {
+      scroll.offsetDp -= input.wheel.y * rowHeightDp * 2.0F;
+    }
+    scroll.offsetDp = std::clamp(scroll.offsetDp, 0.0F, maxScroll);
+    const float thumbHeight = region.height() * (region.height() / totalHeight);
+    const float thumbTop = region.y0
+        + (region.height() - thumbHeight) * (scroll.offsetDp / maxScroll);
+    fill({region.x1 - 2.0F, thumbTop, region.x1, thumbTop + thumbHeight}, argb(0x66FFFFFFU));
+  } else {
+    scroll = {};
+  }
+  paint()->pushClip({points[3].x, points[0].y}, {points[1].x, points[2].y}, true);
+  const auto first = static_cast<std::size_t>(scroll.offsetDp / rowHeightDp);
+  row.y0 += static_cast<float>(first) * rowHeightDp - scroll.offsetDp;
+  for (std::size_t index = first; index < lines.size() && row.y0 < region.y1; ++index) {
+    row.y1 = row.y0 + rowHeightDp;
+    drawText(row, lines[index], sizeDp, tint, HAlign::Left, true);
+    row.y0 = row.y1;
+  }
+  paint()->popClip();
+}
+
+TextResult Dialog::input(std::string_view id, float topDp, float heightDp, char* buffer,
+    std::size_t capacity, bool decimal, bool focus, std::string_view placeholder) const {
+  Box row = bodyRow(topDp, heightDp);
+  fill(row, argb(0x24FFFFFFU));
+  fill({row.x0, row.y1 - 2.0F, row.x1, row.y1}, argb(0xCCFFFFFFU));
+  row.x0 += 14.0F;
+  row.x1 -= 14.0F;
+  const auto bounds = toPixels(canvas_, textBox(row, 14.0F / animationScale_));
+  const auto result = textField(id, {bounds.min, bounds.max}, buffer, capacity,
+      canvas_.dp(18.0F) / animationScale_,
+      decimal, focus, fade(0xFFFFFFFFU, opacity_));
+  if (*buffer == '\0' && !placeholder.empty()) {
+    drawText(row, placeholder, 18.0F, argb(0x80FFFFFFU));
+  }
+  return result;
+}
+
+void Dialog::progressBar(float topDp, float heightDp, float fraction) const {
+  Box track = bodyRow(topDp, heightDp);
+  fill(track, argb(0x33FFFFFFU));
+  if (fraction > 0.0F) {
+    track.x1 = track.x0 + track.width() * std::min(fraction, 1.0F);
+    fill(track, 0xFFFFFFFFU);
+  }
+}
+
+bool Dialog::press(std::string_view id, const Box& box) const {
+  const auto points = corners(box);
+  const auto state = control(id, {{points[3].x, points[0].y}, {points[1].x, points[2].y}}, points);
+  if (!pagePressOwned() || opacity_ <= 0.0F) return false;
+  if (state.active && state.hovered) fill(box, argb(0x33FFFFFFU));
+  return state.pressed;
+}
+
+bool Dialog::button(std::string_view id, std::string_view text, float topDp, float heightDp,
+    int index, int count) const {
+  constexpr float gap = 6.0F;
+  Box cell = bodyRow(topDp, heightDp);
+  const float stride = (cell.width() + gap) / static_cast<float>(count);
+  cell.x0 += stride * static_cast<float>(index);
+  cell.x1 = cell.x0 + stride - gap;
+  fill(cell, argb(0x24FFFFFFU));
+  const bool pressed = press(id, cell);
+  drawText(cell, text, 16.0F, 0xFFFFFFFFU, HAlign::Center);
+  return pressed;
+}
+
+bool Dialog::action(std::string_view id, std::string_view text, int index, int count, bool primary,
+    bool enabled) const {
+  const auto boundary = [&](int edge) {
+    return widthDp_ * (static_cast<float>(edge) / static_cast<float>(count));
+  };
+  Box cell{boundary(index), heightDp_ - kDialogActionHeight, boundary(index + 1), heightDp_};
+  const bool pressed = enabled && press(id, cell);
+  HAlign align = HAlign::Center;
+  if (count > 1 && index == 0) {
+    cell.x0 += kDialogPadding;
+    align = HAlign::Left;
+  } else if (count > 1 && index == count - 1) {
+    cell.x1 -= kDialogPadding;
+    align = HAlign::Right;
+  }
+  const Color tint = primary ? 0xFFFFFFFFU : argb(0xD9FFFFFFU);
+  drawText(cell, text, 18.0F, enabled ? tint : fade(tint, 0.45F), align);
+  return pressed;
+}
+
+bool Dialog::dismissed() const {
+  return backdropPressed_ || keyPressed(SDLK_ESCAPE) || keyPressed(SDLK_AC_BACK);
+}
+
 void drawImage(ui::Paint* drawList, const PxRect& box, std::uint64_t texture, int textureWidth,
     int textureHeight, ImageFit fit, ui::Color tint) {
   if (drawList == nullptr || texture == 0 || textureWidth <= 0 || textureHeight <= 0) return;

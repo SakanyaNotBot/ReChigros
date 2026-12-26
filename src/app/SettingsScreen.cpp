@@ -231,6 +231,7 @@ struct DialogState {
   bool skinSelectOpen{};
   bool skinImportOpen{};
   bool replayImportOpen{};
+  double editStartSec{-1.0};
   char aspectText[32]{};
   char skinPath[512]{};
   char replayPath[512]{};
@@ -247,6 +248,7 @@ struct DialogState {
   bool skinScrollDragging{};
   float skinPressY{};
   float skinScrollAtPress{};
+  int skinPressedButton{-1};
   std::vector<std::string> skinNames;
   std::filesystem::path skinRoot;
 };
@@ -1109,7 +1111,6 @@ void drawEdit(const DrawContext& draw, const Block& block, float left, float top
     DialogState& dialogs = dialogState();
     dialogs.aspectOpen = true;
     std::snprintf(dialogs.aspectText, sizeof(dialogs.aspectText), "%s", block.value.c_str());
-    ui::openModal("##settings_aspect");
   }
 
   drawTextPx(draw.drawList, m, left, centerY, draw.rowWidth - editWidth, 18.0F, false,
@@ -1282,9 +1283,8 @@ void drawEmpty(const DrawContext& draw, const Block& block, float left, float to
 // ---------------------------------------------------------------------------
 
 // The dialog surface: one 75 degree parallelogram whose content area sits above a
-// 52 dp black action strip. The skin list is a list dialog, so the strip carries no actions;
-// the panel scales in from 65% over 200 ms, shrinks out over 140 ms and dims the page behind
-// it to half black.
+// 52 dp black action strip. The panel scales in from 65% over 200 ms, shrinks out over
+// 140 ms and dims the page behind it to half black.
 constexpr std::uint32_t kDialogContentFill = 0xF0202429U;
 constexpr std::uint32_t kDialogStripFill = 0xD9000000U;
 constexpr std::uint32_t kDialogAccentFill = 0xFFFFFFFFU;
@@ -1423,6 +1423,7 @@ float skinDialogProgress(DialogState& dialogs, double nowSec) {
         dialogs.skinPhase = DialogState::SkinPhase::Closed;
         dialogs.skinSelectOpen = false;
         dialogs.skinPressedRow = -1;
+        dialogs.skinPressedButton = -1;
         dialogs.skinScrollDragging = false;
         return 0.0F;
       }
@@ -1469,8 +1470,9 @@ void drawSkinSelectDialog(
       ui::color(0, 0, 0,
           static_cast<int>(std::lround(255.0F * kDialogBackdropDim * eased))));
 
-  // Panel: content parallelogram, empty action strip below it and the white edge accent.
-  const float stripTop = layout.panelTop + layout.panelHeight - layout.strip;
+  // Panel: content parallelogram, action strip and the white edge accent.
+  const float panelBottom = layout.panelTop + layout.panelHeight;
+  const float stripTop = panelBottom - layout.strip;
   const ui::Point contentPoints[4] = {
       fit(layout.panelLeft + layout.slant, layout.panelTop),
       fit(layout.panelLeft + layout.panelWidth, layout.panelTop),
@@ -1498,12 +1500,45 @@ void drawSkinSelectDialog(
   };
   drawList->fillPolygon(accentPoints, 4, fadeColor(kDialogAccentFill, eased));
 
+  const float panelBodyWidth = layout.panelWidth - layout.slant;
+  const float buttonWidth = panelBodyWidth * 0.5F;
+  const auto panelLeftAt = [&](float y) {
+    return layout.panelLeft + (panelBottom - y) * kSlope;
+  };
+  const auto buttonAtPosition = [&](ui::Point position) -> int {
+    if (position.y < stripTop || position.y > panelBottom) return -1;
+    const float x = position.x - panelLeftAt(position.y);
+    if (x < 0.0F || x > panelBodyWidth) return -1;
+    return x < buttonWidth ? 0 : 1;
+  };
+  const PointerSnapshot pointer = pointerSnapshot();
+  const ui::Point local = inverseFit(pointer.position);
+  const float buttonCenterY = stripTop + layout.strip * 0.5F;
+  const float buttonPad = m.dp(kDialogPadHDp);
+  for (int button = 0; button < 2; ++button) {
+    const float offset = button * buttonWidth;
+    if (pointer.down && dialogs.skinPressedButton == button && buttonAtPosition(local) == button) {
+      const float topLeft = panelLeftAt(stripTop) + offset;
+      const float bottomLeft = panelLeftAt(panelBottom) + offset;
+      const ui::Point highlight[4] = {fit(topLeft, stripTop),
+          fit(topLeft + buttonWidth, stripTop), fit(bottomLeft + buttonWidth, panelBottom),
+          fit(bottomLeft, panelBottom)};
+      drawList->fillPolygon(highlight, 4, fadeColor(0x33FFFFFFU, eased));
+    }
+    const char* label = button == 0 ? "恢复默认" : "取消";
+    const float textLeft = panelLeftAt(buttonCenterY) + offset + (button == 0 ? buttonPad : 0.0F);
+    const ui::Point textOrigin = fit(textLeft, buttonCenterY);
+    drawTextPx(drawList, m, textOrigin.x, textOrigin.y, (buttonWidth - buttonPad) * panelScale,
+        18.0F, false, fadeColor(button == 0 ? 0xFFFFFFFFU : 0xD9FFFFFFU, eased), label, false,
+        button == 0 ? ui::HAlign::Left : ui::HAlign::Right);
+  }
+
   // Title and its rule follow the slanted left edge at their own height.
   const float titleCenterY = layout.panelTop + layout.padTop + layout.titleLine * 0.5F;
   const float titleShift = (layout.contentBottom - titleCenterY) * kSlope;
   const ui::Point titleCenter = fit(layout.contentLeft + titleShift, titleCenterY);
   drawTextPx(drawList, m, titleCenter.x, titleCenter.y,
-      std::max(1.0F, layout.contentWidth * panelScale), kDialogTitleDp * panelScale, false,
+      std::max(1.0F, layout.contentWidth), kDialogTitleDp, false,
       fadeColor(kDialogTitleText, eased), "选择皮肤", true);
   const float ruleShift = (layout.contentBottom - (layout.ruleTop + m.dp(1.0F))) * kSlope;
   const ui::Point ruleTopLeft = fit(layout.contentLeft + ruleShift, layout.ruleTop);
@@ -1538,9 +1573,11 @@ void drawSkinSelectDialog(
       };
       drawList->fillPolygon(pressedPoints, 4, fadeColor(kDialogRowPressedFill, eased));
     }
-    const ui::Point rowTextCenter = fit(rowLeft, rowCenter);
-    drawTextPx(drawList, m, rowTextCenter.x, rowTextCenter.y,
-        std::max(1.0F, layout.contentWidth * panelScale), kDialogRowTextDp * panelScale, false,
+    const float textInset = m.dp(10.0F);
+    const ui::Point rowTextOrigin = fit(rowLeft + rowSlant * 0.5F + textInset, rowCenter);
+    const float textWidth = std::max(1.0F, layout.contentWidth - rowSlant - textInset * 2.0F);
+    drawTextPx(drawList, m, rowTextOrigin.x, rowTextOrigin.y, textWidth,
+        kDialogRowTextDp, false,
         fadeColor(kDialogRowText, eased), names[static_cast<std::size_t>(index)], true);
   }
   drawList->popClip();
@@ -1551,11 +1588,10 @@ void drawSkinSelectDialog(
   const bool interactive = eased > 0.2F;
   if (!interactive) return;
   // The dialog is cancelable: the back key closes it like an outside tap.
-  if (ui::keyPressed(SDLK_ESCAPE)) beginSkinDialogClose(nowSec);
-  const PointerSnapshot pointer = pointerSnapshot();
-  const ui::Point local = inverseFit(pointer.position);
-  const bool insidePanel = pointInside(local, layout.panelLeft, layout.panelTop,
-      layout.panelLeft + layout.panelWidth, layout.panelTop + layout.panelHeight);
+  if (ui::keyPressed(SDLK_ESCAPE) || ui::keyPressed(SDLK_AC_BACK)) beginSkinDialogClose(nowSec);
+  const float panelLeft = panelLeftAt(local.y);
+  const bool insidePanel = pointInside(local, panelLeft, layout.panelTop,
+      panelLeft + panelBodyWidth, panelBottom);
   const bool insideList = pointInside(local, layout.contentLeft, layout.listTop,
       layout.contentLeft + layout.contentWidth, layout.listTop + layout.listViewport);
   const auto rowAtPosition = [&](ui::Point position) -> int {
@@ -1580,7 +1616,9 @@ void drawSkinSelectDialog(
   };
 
   if (pointer.clicked) {
-    const int row = rowAtPosition(local);
+    const int button = buttonAtPosition(local);
+    const int row = button >= 0 ? -1 : rowAtPosition(local);
+    dialogs.skinPressedButton = button;
     dialogs.skinPressedRow = row;
     dialogs.skinScrollDragging = false;
     dialogs.skinPressOutside = !insidePanel;
@@ -1604,7 +1642,16 @@ void drawSkinSelectDialog(
     dialogs.skinScroll = std::clamp(dialogs.skinScroll - wheel * m.dp(60.0F), 0.0F, maxScroll);
   }
   if (pointer.released) {
-    if (dialogs.skinPressedRow >= 0 && !dialogs.skinScrollDragging) {
+    if (dialogs.skinPressedButton >= 0) {
+      const int button = buttonAtPosition(local);
+      if (button == dialogs.skinPressedButton) {
+        if (button == 0) {
+          context.settings.selectedSkin.clear();
+          markChanged(context);
+        }
+        beginSkinDialogClose(nowSec);
+      }
+    } else if (dialogs.skinPressedRow >= 0 && !dialogs.skinScrollDragging) {
       const int row = rowAtPosition(local);
       if (row == dialogs.skinPressedRow) {
         context.settings.selectedSkin = row == 0 ? std::string{}
@@ -1616,6 +1663,7 @@ void drawSkinSelectDialog(
       beginSkinDialogClose(nowSec);
     }
     dialogs.skinPressedRow = -1;
+    dialogs.skinPressedButton = -1;
     dialogs.skinScrollDragging = false;
     dialogs.skinPressOutside = false;
   }
@@ -1646,6 +1694,7 @@ void openSkinDialog(double nowSec) {
   dialogs.skinPhaseStart = nowSec;
   dialogs.skinScroll = 0.0F;
   dialogs.skinPressedRow = -1;
+  dialogs.skinPressedButton = -1;
   dialogs.skinScrollDragging = false;
   dialogs.skinPressOutside = false;
   dialogs.skinNames.clear();
@@ -1666,9 +1715,9 @@ struct BackButtonLayout {
 BackButtonLayout backButtonLayout(const Metrics& m) {
   BackButtonLayout layout;
   layout.x = 0.0F;
-  layout.y = m.dp(8.0F);
-  layout.width = m.dp(78.0F);
-  layout.height = m.dp(48.0F);
+  layout.y = m.dp(ui::kCornerPlateGapDp);
+  layout.width = m.dp(ui::kCornerPlateWidthDp);
+  layout.height = m.dp(ui::kCornerPlateHeightDp);
   layout.skew = std::min(std::tan(15.0F * 3.14159265358979323846F / 180.0F) * layout.height,
       layout.width * 0.42F);
   return layout;
@@ -1816,20 +1865,22 @@ void drawDialogs(AppContext& context, const Metrics& m, const BackButtonLayout& 
   const auto editDialog = [&](const char* id, const char* title, char* buffer,
       std::size_t capacity, bool decimal, const char* confirm) -> int {
     const bool opening = !ui::modalOpen(id);
-    if (opening) ui::openModal(id);
-    if (!ui::beginModal(id, {460.0F, 190.0F})) return 0;
-    const auto box = ui::modalBounds();
-    ui::paint()->text({box.min.x + 18, box.min.y + 14}, 20, ui::argb(ui::kTextPrimary), title);
-    const auto input = ui::textField(std::string(id) + ":input",
-        {{box.min.x + 18, box.min.y + 54}, {box.max.x - 18, box.min.y + 100}},
-        buffer, capacity, 20, decimal, opening);
-    const bool accepted = ui::skewButton((std::string(id) + ":ok").c_str(), confirm,
-        {box.min.x + 18, box.max.y - 60}, {180, 42}, 18);
-    const bool cancelled = ui::skewButton((std::string(id) + ":cancel").c_str(), "取消",
-        {box.max.x - 198, box.max.y - 60}, {180, 42}, 18) || ui::keyPressed(SDLK_ESCAPE);
-    ui::endModal();
-    if (accepted || input.submitted || cancelled) ui::closeModal();
-    return cancelled ? -1 : accepted || input.submitted ? 1 : 0;
+    if (opening) {
+      ui::openModal(id);
+      dialogs.editStartSec = context.nowSec;
+    }
+    const float eased = ui::progress(dialogs.editStartSec, 0.20F,
+        ui::Interp::EaseOutCubic, context.nowSec);
+    ui::Dialog dialog(title, 54.0F, eased);
+    const auto input = dialog.input(std::string(id) + ":input", 6.0F, 48.0F, buffer,
+        capacity, decimal, opening);
+    const bool cancelPressed = dialog.action(std::string(id) + ":cancel", "取消", 0, 2, false);
+    const bool acceptPressed = dialog.action(std::string(id) + ":ok", confirm, 1, 2);
+    const bool accepted = !opening && acceptPressed;
+    const bool submitted = !opening && input.submitted;
+    const bool cancelled = !opening && (cancelPressed || dialog.dismissed());
+    if (accepted || submitted || cancelled) ui::closeModal();
+    return cancelled ? -1 : accepted || submitted ? 1 : 0;
   };
 
   // Aspect ratio editor.

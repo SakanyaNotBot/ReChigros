@@ -44,8 +44,6 @@ constexpr std::uint32_t kSearchStroke = 0x7EFFFFFFU;
 constexpr std::uint32_t kPageFill = 0x99E2E6EBU;
 constexpr std::uint32_t kPageStroke = 0x70FFFFFFU;
 constexpr std::uint32_t kCheckFill = 0xFFFFFFFFU;
-constexpr std::uint32_t kDialogContent = 0xF0202429U;
-constexpr std::uint32_t kDialogStrip = 0xD9000000U;
 constexpr int kCoverAlpha = 184; // 0.72 * 255
 constexpr int kGridColumns = 4;
 constexpr int kOnlinePageSize = 16;
@@ -108,11 +106,6 @@ struct ScreenMap {
   style.valign = valign;
   style.fitWidth = true;
   return style;
-}
-
-// Height in pixels of a one-line label at a density-unit size.
-[[nodiscard]] float lineHeightPixels(const ScreenMap& map, float sizeDp) {
-  return ui::labelLineHeight(map.canvas, sizeDp) * map.scale;
 }
 
 [[nodiscard]] bool insideRect(float x0, float y0, float x1, float y1, ui::Point point) {
@@ -428,8 +421,8 @@ struct PlateMetrics {
 
 PlateMetrics sidePlateMetrics(const ScreenMap& map) {
   PlateMetrics metrics;
-  metrics.width = map.rpx(78.0F);
-  metrics.height = map.rpx(48.0F);
+  metrics.width = map.rpx(ui::kCornerPlateWidthDp);
+  metrics.height = map.rpx(ui::kCornerPlateHeightDp);
   return metrics;
 }
 
@@ -443,10 +436,12 @@ bool drawSidePlate(const ScreenMap& map, AppContext& context, const char* id, co
   int y0 = 0;
   int y1 = 0;
   if (topAligned) {
-    y0 = map.rpx(static_cast<float>(bottomMarginDp));
+    y0 = std::max(map.rpx(static_cast<float>(bottomMarginDp)),
+        map.rpx(ui::kCornerPlateGapDp));
     y1 = y0 + metrics.height;
   } else {
-    y1 = viewportHeight - (map.rpx(static_cast<float>(bottomMarginDp)) + map.rpx(8.0F));
+    y1 = viewportHeight - (map.rpx(static_cast<float>(bottomMarginDp))
+        + map.rpx(ui::kCornerPlateGapDp));
     y0 = y1 - metrics.height;
   }
   const int x0 = x1 - metrics.width;
@@ -497,9 +492,9 @@ bool drawPagePlate(const ScreenMap& map, int page, int pageCount, bool interacti
 
 bool drawBackPlate(const ScreenMap& map, AppContext& context, bool interactive) {
   const int x0 = 0;
-  const int y0 = map.rpx(8.0F);
-  const int x1 = map.rpx(78.0F);
-  const int y1 = y0 + map.rpx(48.0F);
+  const int y0 = map.rpx(ui::kCornerPlateGapDp);
+  const int x1 = map.rpx(ui::kCornerPlateWidthDp);
+  const int y1 = y0 + map.rpx(ui::kCornerPlateHeightDp);
   ui::PanelStyle style = ui::glassPanel(ui::argb(kPlateFill), 0x00FFFFFFU);
   style.strokeWidthDp = 0.0F;
   style.straightLeft = true;
@@ -513,8 +508,8 @@ bool drawBackPlate(const ScreenMap& map, AppContext& context, bool interactive) 
     interaction = ui::panelInteraction("##library_back", map.canvas, box, style);
   }
   // The visible arrow is centred on the parallelogram's centroid, not its bounding box.
-  const float widthDp = 78.0F;
-  const float heightDp = 48.0F;
+  const float widthDp = ui::kCornerPlateWidthDp;
+  const float heightDp = ui::kCornerPlateHeightDp;
   const float skewDp = std::min(heightDp * kSlope, widthDp * 0.42F);
   const float imageSizeDp = std::min(widthDp - 32.0F, heightDp - 20.0F);
   const float translateXDp = -skewDp * 0.25F + imageSizeDp * (0.5F - 87.337F / 200.0F);
@@ -769,373 +764,100 @@ GridInputResult updateGridInput(const ScreenMap& map, const GridGeometry& grid, 
 // Dialogs
 // ---------------------------------------------------------------------------
 
-struct DialogButton {
-  const char* label;
-  bool primary;
-  int action; // 0 cancel, 1 neutral/clear, 2 confirm
-};
-
 void beginDialog(DialogState& dialog, DialogState::Kind kind, double nowSec) {
+  ui::openModal("##library_dialog");
   dialog.kind = kind;
   dialog.openSec = nowSec;
   dialog.focusPending = true;
 }
 
 void closeDialog(DialogState& dialog) {
-  dialog.kind = DialogState::Kind::None;
-  dialog.openSec = -1.0;
-  dialog.buffer[0] = '\0';
+  ui::closeModal();
+  dialog = {};
 }
 
-// Draws one of the dialogs: a slanted plate over a dimmed backdrop with a title,
-// a slanted input box and a black action strip along the bottom.
-void drawDialog(const ScreenMap& map, AppContext& context, int pageCount) {
+void drawDialog(AppContext& context, int pageCount) {
   ListState& current = state();
   DialogState& dialog = current.dialog;
-  if (dialog.kind == DialogState::Kind::None) return;
-  ui::Paint* drawList = ui::paint();
-  const double nowSec = context.nowSec;
-  const bool justOpened = nowSec <= dialog.openSec;
-  const float eased = justOpened ? 0.0F
-                                 : ui::progress(dialog.openSec,
-                                       static_cast<float>(kDialogEnterSeconds),
-                                       ui::Interp::EaseOutCubic, nowSec);
-
-  const int viewportWidth = static_cast<int>(std::lround(map.viewport.x));
-  const int viewportHeight = static_cast<int>(std::lround(map.viewport.y));
-  // Panel width: 58% of the available width capped at 620 dp, never below 340 dp.
-  const int widthTarget = static_cast<int>(std::lround(
-      std::min(static_cast<float>(viewportWidth) * 0.58F, map.px(620.0F))));
-  const int widthMinimum = std::min(map.rpx(340.0F),
-      static_cast<int>(std::lround(static_cast<float>(viewportWidth) * 0.92F)));
-  const int panelWidth = std::max(widthMinimum, widthTarget);
-
-  const int padHorizontal = map.rpx(26.0F);
-  const int padTop = map.rpx(22.0F);
-  const int padBottom = map.rpx(16.0F);
-  const int stripHeight = map.rpx(52.0F);
-  const int accentWidth = map.rpx(3.0F);
-  const bool messageKind = dialog.kind == DialogState::Kind::ImportSource
-      || dialog.kind == DialogState::Kind::DeleteConfirm;
-  const int titleBand = static_cast<int>(std::lround(lineHeightPixels(map, 22.0F)))
-      + map.rpx(2.0F);
-  const int ruleHeight = map.rpx(2.0F);
-  const int ruleTop = map.rpx(6.0F);
-  const int ruleBottom = map.rpx(12.0F);
-  const int inputHeight = messageKind
-      ? static_cast<int>(std::lround(lineHeightPixels(map, 17.0F))) + map.rpx(16.0F) * 2
-      : std::max(map.rpx(48.0F),
-            static_cast<int>(std::lround(lineHeightPixels(map, 18.0F))) + map.rpx(10.0F) * 2);
-  const int inputTop = map.rpx(6.0F);
-  const int inputBottom = map.rpx(6.0F);
-  const int contentHeight = padTop + titleBand + ruleTop + ruleHeight + ruleBottom + inputTop
-      + inputHeight + inputBottom;
-  const int totalHeight = contentHeight + padBottom + stripHeight;
-  const float panelLeft = static_cast<float>((viewportWidth - panelWidth) / 2);
-  const float panelTop = static_cast<float>((viewportHeight - totalHeight) / 2);
-  const float centerX = panelLeft + static_cast<float>(panelWidth) * 0.5F;
-  const float centerY = panelTop + static_cast<float>(totalHeight) * 0.5F;
-  const float zoom = 0.65F + 0.35F * eased;
-  const float panelAlpha = eased;
-
-  const auto point = [&](float x, float y) {
-    return ui::Point(centerX + (x - centerX) * zoom, centerY + (y - centerY) * zoom);
-  };
-  const auto transformBox = [&](float x0, float y0, float x1, float y1) {
-    return map.box(centerX + (x0 - centerX) * zoom, centerY + (y0 - centerY) * zoom,
-        centerX + (x1 - centerX) * zoom, centerY + (y1 - centerY) * zoom);
-  };
-  const auto fadeColor = [&](std::uint32_t color) {
-    return ui::fade(ui::argb(color), panelAlpha);
-  };
-
-  // Dimmed backdrop behind the panel.
-  const int backdropAlpha = static_cast<int>(std::lround(0.5F * panelAlpha * 255.0F));
-  drawList->fillRect(ui::Point(0.0F, 0.0F), ui::Point(map.viewport.x, map.viewport.y),
-      ui::color(0, 0, 0, std::clamp(backdropAlpha, 0, 255)));
-
-  const float slant = static_cast<float>(totalHeight) * kSlope;
-  const float stripSlant = static_cast<float>(stripHeight) * kSlope;
-  const float contentBottom = panelTop + static_cast<float>(contentHeight);
-  ui::Point contentPoints[4];
-  contentPoints[0] = point(panelLeft + slant, panelTop);
-  contentPoints[1] = point(panelLeft + static_cast<float>(panelWidth), panelTop);
-  contentPoints[2] = point(panelLeft + static_cast<float>(panelWidth)
-          - static_cast<float>(contentHeight) * kSlope,
-      contentBottom);
-  contentPoints[3] = point(panelLeft + stripSlant, contentBottom);
-  drawList->fillPolygon(contentPoints, 4, fadeColor(kDialogContent));
-
-  ui::Point stripPoints[4];
-  stripPoints[0] = point(panelLeft + stripSlant, contentBottom);
-  stripPoints[1] = point(panelLeft + static_cast<float>(panelWidth)
-          - static_cast<float>(contentHeight) * kSlope,
-      contentBottom);
-  stripPoints[2] = point(panelLeft + static_cast<float>(panelWidth) - slant,
-      panelTop + static_cast<float>(totalHeight));
-  stripPoints[3] = point(panelLeft, panelTop + static_cast<float>(totalHeight));
-  drawList->fillPolygon(stripPoints, 4, fadeColor(kDialogStrip));
-
-  ui::Point accentPoints[4];
-  accentPoints[0] = point(panelLeft + slant, panelTop);
-  accentPoints[1] = point(panelLeft + slant + static_cast<float>(accentWidth), panelTop);
-  accentPoints[2] = point(panelLeft + stripSlant + static_cast<float>(accentWidth), contentBottom);
-  accentPoints[3] = point(panelLeft + stripSlant, contentBottom);
-  drawList->fillPolygon(accentPoints, 4, fadeColor(0xFFFFFFFFU));
-
-  // Content rows follow the slanted left edge, shifted by their own centre height.
-  const float contentLeft = panelLeft + static_cast<float>(std::lround(stripSlant))
-      + static_cast<float>(padHorizontal);
-  const float contentWidth = std::max(1.0F, static_cast<float>(panelWidth)
-          - static_cast<float>(std::lround(slant)) - static_cast<float>(padHorizontal) * 2.0F);
-  const auto rowShift = [&](float rowTop, float rowHeight) {
-    const float center = static_cast<float>(padTop) + rowTop + rowHeight * 0.5F;
-    return static_cast<float>(std::lround((static_cast<float>(contentHeight) - center) * kSlope));
-  };
-  const auto textSize = [&](float sizeDp) { return sizeDp * zoom; };
-
-  // Title.
-  {
-    const float shift = rowShift(0.0F, static_cast<float>(titleBand));
-    const ui::Box box = transformBox(contentLeft + shift, panelTop + static_cast<float>(padTop),
-        contentLeft + shift + contentWidth,
-        panelTop + static_cast<float>(padTop + titleBand));
-    ui::TextStyle style = labelStyle(textSize(22.0F), false, fadeColor(0xFFFFFFFFU));
-    style.color = fadeColor(0xFFFFFFFFU);
-    const char* title = "搜索曲名";
-    switch (dialog.kind) {
-      case DialogState::Kind::Search: title = "搜索曲名"; break;
-      case DialogState::Kind::PageJump: title = "跳转页号"; break;
-      case DialogState::Kind::ImportSource: title = "导入谱面"; break;
-      case DialogState::Kind::DeleteConfirm: title = "确认删除"; break;
-      case DialogState::Kind::None: break;
-    }
-    ui::drawLabel(drawList, map.canvas, box, title, style, nowSec);
-  }
-  // Rule under the title.
-  {
-    const float shift = rowShift(static_cast<float>(titleBand + ruleTop),
-        static_cast<float>(ruleHeight));
-    const float ruleY = panelTop + static_cast<float>(padTop + titleBand + ruleTop);
-    const ui::Point min(centerX + (contentLeft + shift - centerX) * zoom,
-        centerY + (ruleY - centerY) * zoom);
-    const ui::Point max(centerX + (contentLeft + shift + map.px(44.0F) - centerX) * zoom,
-        centerY + (ruleY + static_cast<float>(ruleHeight) - centerY) * zoom);
-    drawList->fillRect(min, max, fadeColor(0x99FFFFFFU));
-  }
-
-  // Slanted input box with a bright underline; the message-only dialogs use the same band
-  // for their text instead.
-  const float inputTopY = panelTop + static_cast<float>(padTop + titleBand + ruleTop + ruleHeight
-      + ruleBottom + inputTop);
-  if (messageKind) {
-    const float shift = rowShift(static_cast<float>(padTop + titleBand + ruleTop + ruleHeight
-                                    + ruleBottom + inputTop),
-        static_cast<float>(inputHeight));
-    std::string message;
-    if (dialog.kind == DialogState::Kind::ImportSource) {
-      message = "选择要导入的来源";
-    } else {
-      message = "确定要删除选中的 " + std::to_string(context.selectedIds.size()) + " 个谱面吗？";
-    }
-    ui::TextStyle style = labelStyle(textSize(17.0F), false, fadeColor(0xE6FFFFFFU));
-    style.fitWidth = true;
-    ui::drawLabel(drawList, map.canvas,
-        transformBox(contentLeft + shift, inputTopY, contentLeft + shift + contentWidth,
-            inputTopY + static_cast<float>(inputHeight)),
-        message, style, nowSec);
-  } else {
-    const float shift = rowShift(static_cast<float>(padTop + titleBand + ruleTop + ruleHeight
-                                    + ruleBottom + inputTop),
-        static_cast<float>(inputHeight));
-    const float left = contentLeft + shift;
-    const float right = left + contentWidth;
-    const float inputSlant = static_cast<float>(inputHeight) * kSlope;
-    ui::Point points[4];
-    points[0] = point(left + inputSlant, inputTopY);
-    points[1] = point(right, inputTopY);
-    points[2] = point(right - inputSlant, inputTopY + static_cast<float>(inputHeight));
-    points[3] = point(left, inputTopY + static_cast<float>(inputHeight));
-    drawList->fillPolygon(points, 4, fadeColor(0x24FFFFFFU));
-    const float lineHeight = std::max(1.0F, static_cast<float>(inputHeight) * 0.045F);
-    ui::Point linePoints[4];
-    linePoints[0] = point(left, inputTopY + static_cast<float>(inputHeight) - lineHeight);
-    linePoints[1] = point(right - inputSlant, inputTopY + static_cast<float>(inputHeight)
-            - lineHeight);
-    linePoints[2] = point(right - inputSlant, inputTopY + static_cast<float>(inputHeight));
-    linePoints[3] = point(left, inputTopY + static_cast<float>(inputHeight));
-    drawList->fillPolygon(linePoints, 4, fadeColor(0xCCFFFFFFU));
-
-    const float textPadX = static_cast<float>(map.rpx(14.0F) + map.rpx(6.0F));
-    const float textPadY = static_cast<float>(map.rpx(10.0F));
-    const ui::Point inputMin = point(left + textPadX, inputTopY + textPadY);
-    const ui::Point inputMax = point(right - textPadX, inputTopY + inputHeight - textPadY);
-    const bool decimal = dialog.kind == DialogState::Kind::PageJump;
-    (void)ui::textField("##library_dialog_input", {inputMin, inputMax}, dialog.buffer,
-        sizeof(dialog.buffer), map.px(18.0F) * zoom, decimal, dialog.focusPending, fadeColor(0xFFFFFFFFU));
-    dialog.focusPending = false;
-    if (dialog.buffer[0] == '\0') {
-      ui::TextStyle inputStyle = labelStyle(textSize(18.0F), true, fadeColor(0x80FFFFFFU));
-      ui::drawLabel(drawList, map.canvas,
-          transformBox(left + textPadX, inputTopY + textPadY, right - textPadX,
-              inputTopY + static_cast<float>(inputHeight) - textPadY),
-          "输入曲名", inputStyle, nowSec);
-    }
-  }
-
-  // Action strip buttons.
-  std::array<DialogButton, 3> buttons{};
-  int buttonCount = 0;
+  const float eased = ui::progress(dialog.openSec, static_cast<float>(kDialogEnterSeconds),
+      ui::Interp::EaseOutCubic, context.nowSec);
+  const char* title = nullptr;
+  std::string message;
+  std::array<const char*, 3> labels{};
+  int buttonCount = 2;
+  using Kind = DialogState::Kind;
   switch (dialog.kind) {
-    case DialogState::Kind::Search:
-      buttons[0] = DialogButton{"取消", false, 0};
-      buttons[1] = DialogButton{"显示全部", false, 1};
-      buttons[2] = DialogButton{"搜索", true, 2};
+    case Kind::Search:
+      title = "搜索曲名";
+      labels = {"取消", "显示全部", "搜索"};
       buttonCount = 3;
       break;
-    case DialogState::Kind::PageJump:
-      buttons[0] = DialogButton{"取消", false, 0};
-      buttons[1] = DialogButton{"确定", true, 2};
-      buttonCount = 2;
+    case Kind::PageJump:
+      title = "跳转页号";
+      labels = {"取消", "确定"};
       break;
-    case DialogState::Kind::ImportSource:
-      buttons[buttonCount++] = DialogButton{"压缩包", true, 1};
+    case Kind::ImportSource:
+      title = "导入谱面";
+      message = "选择要导入的来源";
+      labels = {"压缩包", "散文件"};
       if (platform::FileDialog::supportsChartFolder()) {
-        buttons[buttonCount++] = DialogButton{"文件夹", true, 2};
+        labels = {"压缩包", "文件夹", "散文件"};
+        buttonCount = 3;
       }
-      buttons[buttonCount++] = DialogButton{"散文件", true, 3};
       break;
-    case DialogState::Kind::DeleteConfirm:
-      buttons[0] = DialogButton{"取消", false, 0};
-      buttons[1] = DialogButton{"删除", true, 2};
-      buttonCount = 2;
+    case Kind::DeleteConfirm:
+      title = "确认删除";
+      message = "确定要删除选中的 " + std::to_string(context.selectedIds.size()) + " 个谱面吗？";
+      labels = {"取消", "删除"};
       break;
-    case DialogState::Kind::None:
-      break;
-  }
-  const float stripBase = static_cast<float>(panelWidth) - slant;
-  const float step = stripBase / static_cast<float>(buttonCount);
-  const float cellWidth = static_cast<float>(std::lround(stripBase / static_cast<float>(
-      buttonCount)))
-      + stripSlant + 1.0F;
-  const float labelPad = stripSlant + map.px(22.0F);
-  int pressedButton = -1;
-  const bool interactionsAllowed = !justOpened && eased > 0.0F;
-  // A dialog belongs to the page under it: a press that arrived while another page was up
-  // cannot press its actions.
-  const bool pageOwned = ui::pagePressOwned();
-  for (int index = 0; index < buttonCount; ++index) {
-    const float cellLeft = panelLeft + static_cast<float>(std::lround(static_cast<float>(index)
-        * (stripBase / static_cast<float>(buttonCount))));
-    const float cellTop = contentBottom;
-    const float cellRight = cellLeft + cellWidth;
-    const float cellBottom = cellTop + static_cast<float>(stripHeight);
-    const float cellL = centerX + (cellLeft - centerX) * zoom;
-    const float cellT = centerY + (cellTop - centerY) * zoom;
-    const float cellR = centerX + (cellRight - centerX) * zoom;
-    const float cellB = centerY + (cellBottom - centerY) * zoom;
-    bool hovered = false;
-    if (interactionsAllowed) {
-      hovered = insideRect(cellL, cellT, cellR, cellB, ui::input().pointer);
-      if (hovered && ui::input().down) {
-        ui::Point points[4];
-        points[0] = point(cellLeft + stripSlant, cellTop);
-        points[1] = point(cellRight, cellTop);
-        points[2] = point(cellRight - stripSlant, cellBottom);
-        points[3] = point(cellLeft, cellBottom);
-        drawList->fillPolygon(points, 4, fadeColor(0x33FFFFFFU));
-      }
-      // Both ends of the gesture have to sit in this cell: releasing over a button after
-      // pressing the dimmed backdrop is not a press of the button.
-      if (pageOwned && hovered
-          && insideRect(cellL, cellT, cellR, cellB,
-              ui::input().pressOrigin)
-          && ui::input().released) {
-        pressedButton = index;
-      }
-    }
-    ui::HAlign align = ui::HAlign::Center;
-    if (buttonCount == 1) {
-      align = ui::HAlign::Center;
-    } else if (index == 0) {
-      align = ui::HAlign::Left;
-    } else if (index == buttonCount - 1) {
-      align = ui::HAlign::Right;
-    }
-    ui::TextStyle style = labelStyle(textSize(18.0F), false,
-        fadeColor(buttons[static_cast<std::size_t>(index)].primary ? 0xFFFFFFFFU
-                                                                   : 0xD9FFFFFFU),
-        align);
-    style.fitWidth = true;
-    const float textLeft = centerX
-        + (cellLeft + labelPad - centerX) * zoom;
-    const float textRight = centerX
-        + (cellRight - labelPad - centerX) * zoom;
-    const ui::Box box = map.box(textLeft, centerY + (cellTop - centerY) * zoom, textRight,
-        centerY + (cellBottom - centerY) * zoom);
-    ui::drawLabel(drawList, map.canvas, box,
-        buttons[static_cast<std::size_t>(index)].label, style, nowSec);
+    case Kind::None: return;
   }
 
-  if (!interactionsAllowed) return;
-  bool cancelRequested = false;
-  if (pressedButton >= 0) {
-    const DialogButton& button = buttons[static_cast<std::size_t>(pressedButton)];
-    if (dialog.kind == DialogState::Kind::ImportSource) {
-      // The picker is opened after the frame so it does not re-enter the draw list.
-      current.pendingImport = button.action;
-      cancelRequested = true;
-    } else if (button.action == 0) {
-      cancelRequested = true;
-    } else if (button.action == 1) {
-      context.searchQuery.clear();
-      current.grid.scroll = 0;
-      current.onlinePage = 0;
-      cancelRequested = true;
-    } else if (dialog.kind == DialogState::Kind::DeleteConfirm) {
-      const auto ids = context.selectedIds;
-      context.library.remove(ids);
-      context.selectedIds.clear();
-      context.manageMode = false;
-      cancelRequested = true;
-    } else if (dialog.kind == DialogState::Kind::Search) {
-      std::string query = dialog.buffer;
-      while (!query.empty() && std::isspace(static_cast<unsigned char>(query.front()))) {
-        query.erase(query.begin());
-      }
-      while (!query.empty() && std::isspace(static_cast<unsigned char>(query.back()))) {
-        query.pop_back();
-      }
-      context.searchQuery = query;
-      current.grid.scroll = 0;
-      current.onlinePage = 0;
-      cancelRequested = true;
-    } else {
-      const int target = std::atoi(dialog.buffer);
-      current.onlinePage = std::clamp(target - 1, 0, std::max(0, pageCount - 1));
-      current.grid.scroll = 0;
-      cancelRequested = true;
+  ui::Dialog panel(title, 54.0F, eased);
+  if (message.empty()) {
+    const bool pageJump = dialog.kind == Kind::PageJump;
+    panel.input("##library_dialog_input", 6.0F, 48.0F, dialog.buffer, sizeof(dialog.buffer),
+        pageJump, dialog.focusPending, pageJump ? "输入页号" : "输入曲名");
+    dialog.focusPending = false;
+  } else {
+    panel.label(0.0F, 54.0F, message, 17.0F, ui::argb(0xE6FFFFFFU));
+  }
+
+  int pressedButton = -1;
+  for (int index = 0; index < buttonCount; ++index) {
+    const bool primary = dialog.kind == Kind::ImportSource || index == buttonCount - 1;
+    if (panel.action(labels[index], labels[index], index, buttonCount, primary)) {
+      pressedButton = index;
     }
   }
-  if (!cancelRequested) {
-    // A tap outside the panel dismisses the dialog, like a modal. The press has to
-    // start outside as well, so dragging out of a dialog button does not count as a backdrop
-    // tap, and a press left over from the page before this one is ignored.
-    const auto outsidePanel = [&](ui::Point point) {
-      return !insideRect(centerX + (panelLeft - centerX) * zoom,
-          centerY + (panelTop - centerY) * zoom,
-          centerX + (panelLeft + static_cast<float>(panelWidth) - centerX) * zoom,
-          centerY + (panelTop + static_cast<float>(totalHeight) - centerY) * zoom, point);
-    };
-    const bool pressedOutside =
-        outsidePanel(ui::input().pressOrigin);
-    if (pageOwned && pressedOutside && outsidePanel(ui::input().pointer)
-        && ui::input().released) {
-      cancelRequested = true;
-    }
-    if (ui::keyPressed(SDLK_ESCAPE)) cancelRequested = true;
+  if (pressedButton < 0) {
+    if (panel.dismissed()) closeDialog(dialog);
+    return;
   }
-  if (cancelRequested) closeDialog(dialog);
+  if (dialog.kind == Kind::ImportSource) {
+    current.pendingImport = pressedButton == buttonCount - 1 ? 3 : pressedButton + 1;
+  } else if (dialog.kind == Kind::Search && pressedButton > 0) {
+    std::string query = pressedButton == 1 ? "" : dialog.buffer;
+    while (!query.empty() && std::isspace(static_cast<unsigned char>(query.front()))) {
+      query.erase(query.begin());
+    }
+    while (!query.empty() && std::isspace(static_cast<unsigned char>(query.back()))) {
+      query.pop_back();
+    }
+    context.searchQuery = query;
+    current.grid.scroll = 0;
+    current.onlinePage = 0;
+  } else if (dialog.kind == Kind::DeleteConfirm && pressedButton == 1) {
+    const auto ids = context.selectedIds;
+    context.library.remove(ids);
+    context.selectedIds.clear();
+    context.manageMode = false;
+  } else if (dialog.kind == Kind::PageJump && pressedButton == 1) {
+    const int target = std::atoi(dialog.buffer);
+    current.onlinePage = std::clamp(target - 1, 0, std::max(0, pageCount - 1));
+    current.grid.scroll = 0;
+  }
+  closeDialog(dialog);
 }
 
 } // namespace
@@ -1326,7 +1048,7 @@ void drawLibraryScreen(AppContext& context) {
 
   // Modal dialogs and the library import/delete confirmations.
   if (dialogOpen) {
-    drawDialog(map, context, onlinePageCount);
+    drawDialog(context, onlinePageCount);
   }
 
 

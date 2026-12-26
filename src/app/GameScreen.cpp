@@ -2519,7 +2519,8 @@ void drawLoadingPanel(const AppContext& context) {
   drawList->fillGradient(ui::Point(0.0F, half), ui::Point(size.x, size.y), middle, middle,
       bottom, bottom);
 
-  const float density = std::max(1.0F, context.displayDpi / 96.0F);
+  const float density = std::min({std::max(1.0F, context.displayDpi / 96.0F),
+      size.x / ui::kDesignWidth, size.y / ui::kDesignHeight});
   const float panelWidth = 280.0F * density;
   const float panelHeight = 132.0F * density;
   const ui::Point centre(size.x * 0.5F, size.y * 0.5F);

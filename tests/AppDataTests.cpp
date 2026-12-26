@@ -418,6 +418,9 @@ void testInfoFileFormats() {
       "designer: Charter\n"
       "illustrator: Illustrator\n"
       "chart_offset_ms: -120\n"
+      "intro: |-\n"
+      "  First line\n"
+      "  Name: still part of the introduction\n"
       "music_volume: 10\n");
   const auto yaml = readInfoFile(directory / "info.yml");
   requireEqual(yaml.name, "YAML Song", "yml name alias");
@@ -428,6 +431,7 @@ void testInfoFileFormats() {
   requireEqual(yaml.composer, "Composer", "yml artist alias for composer");
   requireEqual(yaml.charter, "Charter", "yml designer alias for charter");
   requireEqual(yaml.illustrator, "Illustrator", "yml illustrator");
+  requireEqual(yaml.intro, "First line\nName: still part of the introduction", "yml literal intro");
   require(yaml.hasChartOffset && yaml.chartOffsetMs == -120, "yml offset alias is read");
   require(yaml.difficulty.empty(), "an unknown key does not fill difficulty");
 
@@ -555,7 +559,8 @@ void testChartLibraryPackDetection() {
   const auto alpha = packs / "alpha";
   makeFile(alpha / "info.yml",
       "name: Alpha\nchart: data/chart.json\nmusic: audio/song.ogg\n"
-      "illustration: art/cover.png\nlevel: IN 13\nchart_offset_ms: 42\n");
+      "illustration: art/cover.png\nlevel: IN 13\nchart_offset_ms: 42\n"
+      "intro: |-\n  First line\n  Second line\n");
   makeFile(alpha / "data" / "chart.json",
       chartJson("Alpha", "13", "art/cover.png", "audio/song.ogg"));
   makeFile(alpha / "audio" / "song.ogg", "OggS");
@@ -656,7 +661,16 @@ void testChartLibraryPackDetection() {
   bool sawAlpha = false;
   for (const auto& record : records) {
     if (record.id == "delta") sawDelta = true;
-    if (record.id == "alpha") sawAlpha = true;
+    if (record.id == "alpha") {
+      sawAlpha = true;
+      require(record.info.intro.empty(), "the index omits the introduction");
+      // Older installations have a canonical sidecar with no authored description.
+      auto canonical = readInfoFile(record.infoFile);
+      canonical.intro.clear();
+      writeInfoJson(record.infoFile, canonical);
+      requireEqual(readChartIntroduction(record), "First line\nSecond line",
+          "details recover the authored introduction for a previously installed pack");
+    }
   }
   require(!sawDelta, "incomplete packs stay out of the indexed list");
   require(sawAlpha, "complete packs appear in the indexed list");
